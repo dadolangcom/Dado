@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.1 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:ir
 
@@ -10,7 +10,7 @@ with its family.
 
 ## Declarations
 
-135 declarations, 129 public.
+137 declarations, 130 public.
 
 * `u32 konst(u32 c)`
 * `bool is_const(u32 opd)`
@@ -138,6 +138,7 @@ with its family.
 * `const u8 H_BROKEN = 8` — Its check raised an error: analysis skips it.
 * `type Fn` — One function's IR. `node` is item-relative (from the item's first node),…
 * `void Fn.free(^self)`
+* `void fit(^Fn f)` — A function's arrays at their own lengths, once its body is built: grown…
 * `const [22][]const char8 FIELDS = ("n--", "npn", "pnn", "n--", "n--", "p--", "pnn", "p--", "p--", "pp-", "pnn", "pp-", "p--", "nnp", "pnp", "nnn", "nn-", "p--", "n--", "ppp", "pn-", "p--")` — What `a`, `b` and `c` of each op hold, one letter each: `p` an operand (a…
 * `char8 field_kind(u8 o, i64 k)` — The letter for field `k` (0 `a`, 1 `b`, 2 `c`) of op `o`.
 * `void print(^Fn f, ^ref []char8 out)`

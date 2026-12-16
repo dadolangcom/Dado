@@ -1,0 +1,640 @@
+// DadoVM's interpreter: a VM over one validated image, its instances, its
+// strings, and the loop that runs a function. Dispatch is a plain `switch`
+// (L23 stays open). Registers are untagged 8-byte words, one per IR slot;
+// each frame's are a window of one register stack, so a call is a push and
+// recursion never deepens the C stack.
+//
+// The API mirrors `core:script`'s private engine layer (`arg_*`,
+// `construct`, `call_method`, `get_on`/`put_on`, `result_*`), so WP4 can
+// branch to it at those points. A call that fails answers one of the codes
+// in host.dado; a script's own failure is `FAILED`, after `Host.fault` has
+// the report.
+//
+// Integer semantics are rung 1's `U_RT` (lower/rung1.dado) row by row:
+// i64 `+ - *` and unary `-` wrap; `/` and `%` by zero fault with 70 and
+// "integer division by zero"; `x / -1` is `-x` wrapping (so INT64_MIN / -1
+// is INT64_MIN) and `x % -1` is 0; a shift count outside 0..63 gives 0
+// (`<<`) or 0 / -1 by sign (`>>`); `int(float)` is 0 for NaN and saturates.
+// Floats are IEEE f64, with `%` as `fmod` (`core:math.remainder`).
+// `ops_test.dado` holds every row against digests computed by U_RT's own
+// C (see there).
+package vm
+
+import "core:math"
+import "core:mem"
+
+private cunion Bits: (f64 f, u64 u)
+
+private f64 as_f(u64 u):
+    Bits b = Bits(u)
+    return b.f
+
+private u64 as_u(f64 f):
+    Bits b = Bits(f)
+    return b.u
+
+// One script instance: its class and its fields, untagged. `live` is false
+// once released; its index is never reused.
+type Instance: (u32 class, bool live, ref []u64 fields)
+
+// One activation: the function, the instruction after the one running (for
+// a caller, after its CALL), the first register in the stack, and the
+// caller's register the answer goes to (NONE: none).
+type Frame: (u32 func, u32 pc, u64 base, u32 dest)
+
+type Vm:
+    Host host
+    Image img
+    Texts texts
+    // Per constant: the string a K_STR one loads as.
+    ref []u64 kstr
+    ref []u64 regs
+    ref []Frame frames
+    ref []Instance insts
+    // The arguments the next call takes, pushed by `arg_*`.
+    ref []u64 args
+    ref []u8 arg_kinds
+    // The last call's answer.
+    u8 res_kind
+    u64 res
+    // Text being written: a PRINT's line, `result_string`'s answer.
+    ref []char8 out
+    // Jumps and calls left before the run faults, or -1 for no limit. A
+    // test's guard against a hand-made image that loops; 0 is not a limit
+    // the host ever sets (Q5 is the depth limit, not this).
+    i64 budget
+
+// ── Lifetime ──────────────────────────────────────────────────────────────
+
+// A VM over `bytes`, which are read once and not kept. Fails with
+// `BAD_IMAGE`, after handing `Host.fault` the reason, for a malformed image;
+// `vm` then holds nothing.
+!void create(^Vm vm, []const u8 bytes, Host h):
+    vm.host = h
+    Refusal r
+    if !load(&vm.img, bytes, h.alloc, &r):
+        image_free(&vm.img)
+        ref []char8 msg = #make([]char8, 0, h.alloc)
+        msg = #append(msg, .."DadoVM: malformed image: ")
+        msg = #append(msg, ..r.why)
+        if r.at >= 0:
+            [24]char8 digits
+            i32 n = render_int(r.at, digits[:])
+            msg = #append(msg, .." (at ")
+            msg = #append(msg, ..digits[0..<n])
+            msg = #append(msg, ..")")
+        host_fault(&vm.host, FAULT_CODE, msg[:], Text8(""), Text8(""))
+        #delete(msg)
+        fail BAD_IMAGE
+    texts_init(&vm.texts, h.alloc)
+    vm.kstr = #make([]u64, 0, h.alloc)
+    vm.regs = #make([]u64, 0, h.alloc)
+    vm.frames = #make([]Frame, 0, h.alloc)
+    vm.insts = #make([]Instance, 0, h.alloc)
+    vm.args = #make([]u64, 0, h.alloc)
+    vm.arg_kinds = #make([]u8, 0, h.alloc)
+    vm.out = #make([]char8, 0, h.alloc)
+    vm.res_kind = K_VOID
+    vm.res = 0
+    vm.budget = -1
+    for c in vm.img.consts:
+        u64 id = 0
+        if c.kind == K_STR:
+            id = add_units(&vm.texts, vm.img.units[i64(c.bits)..<i64(c.bits) + i64(c.len)])
+        vm.kstr = #append(vm.kstr, id)
+
+// Everything the VM holds, back to `Host.alloc`.
+void destroy(^Vm vm):
+    for k in 0..<#len(vm.insts):
+        #delete(vm.insts[k].fields)
+    #delete(vm.insts)
+    image_free(&vm.img)
+    texts_free(&vm.texts)
+    #delete(vm.kstr)
+    #delete(vm.regs)
+    #delete(vm.frames)
+    #delete(vm.args)
+    #delete(vm.arg_kinds)
+    #delete(vm.out)
+
+// ── Names ─────────────────────────────────────────────────────────────────
+
+// The class named `name` (`pkg/Class`), or NONE.
+u32 find_class(^Vm vm, []const char8 name):
+    for k in 0..<#len(vm.img.classes):
+        Class c = vm.img.classes[k]
+        if name_text(&vm.img, c.name, c.name_len) == name:
+            return u32(k)
+    return NONE
+
+// The function named `name`, or NONE.
+u32 find_function(^Vm vm, []const char8 name):
+    for k in 0..<#len(vm.img.funcs):
+        Func f = vm.img.funcs[k]
+        if name_text(&vm.img, f.name, f.name_len) == name:
+            return u32(k)
+    return NONE
+
+private u32 find_method(^Vm vm, u32 class, []const char8 name):
+    Class c = vm.img.classes[i64(class)]
+    for k in 0..<i64(c.method_n):
+        u32 fi = vm.img.lists[i64(c.method_lo) + k]
+        Func f = vm.img.funcs[i64(fi)]
+        if name_text(&vm.img, f.name, f.name_len) == name:
+            return fi
+    return NONE
+
+private u32 find_field(^Vm vm, u32 class, []const char8 name):
+    Class c = vm.img.classes[i64(class)]
+    for k in 0..<i64(c.field_n):
+        Field f = vm.img.fields[i64(c.field_lo) + k]
+        if name_text(&vm.img, f.name, f.name_len) == name:
+            return u32(k)
+    return NONE
+
+// ── Arguments and answers ─────────────────────────────────────────────────
+
+private void push_arg(^Vm vm, u8 kind, u64 bits):
+    vm.args = #append(vm.args, bits)
+    vm.arg_kinds = #append(vm.arg_kinds, kind)
+
+void arg_int(^Vm vm, i64 v):
+    push_arg(vm, K_INT, u64(v))
+
+void arg_float(^Vm vm, f64 v):
+    push_arg(vm, K_FLOAT, as_u(v))
+
+void arg_bool(^Vm vm, bool v):
+    push_arg(vm, K_BOOL, 1 if v else 0)
+
+// A string from UTF-8 text, decoded into the VM's strings.
+void arg_string(^Vm vm, []const char8 s):
+    push_arg(vm, K_STR, add_utf8(&vm.texts, s))
+
+private void clear_args(^Vm vm):
+    #truncate(vm.args, 0)
+    #truncate(vm.arg_kinds, 0)
+
+// The pending argument `k` as a value of `want`: as it is, or an int taken
+// as a float (a script's number). False when it is neither.
+private bool coerce(^Vm vm, i64 k, u8 want, ^u64 into):
+    u8 have = vm.arg_kinds[k]
+    if have == want:
+        into^ = vm.args[k]
+        return true
+    if have == K_INT && want == K_FLOAT:
+        into^ = as_u(f64(i64(vm.args[k])))
+        return true
+    return false
+
+// The kind of the last answer: K_VOID when the call answered nothing.
+u8 result_kind(^Vm vm):
+    return vm.res_kind
+
+!i64 result_int(^Vm vm):
+    if vm.res_kind != K_INT:
+        fail WRONG_KIND
+    return i64(vm.res)
+
+!f64 result_float(^Vm vm):
+    if vm.res_kind == K_INT:
+        return f64(i64(vm.res))
+    if vm.res_kind != K_FLOAT:
+        fail WRONG_KIND
+    return as_f(vm.res)
+
+!bool result_bool(^Vm vm):
+    if vm.res_kind != K_BOOL:
+        fail WRONG_KIND
+    return vm.res != 0
+
+// The answer as UTF-8 (a lone surrogate as U+FFFD): a view, valid until the
+// VM's next call.
+![]const char8 result_string(^Vm vm):
+    if vm.res_kind != K_STR || !text_ok(&vm.texts, vm.res):
+        fail WRONG_KIND
+    #truncate(vm.out, 0)
+    put_utf8(&vm.out, text_of(&vm.texts, vm.res))
+    return vm.out[:]
+
+// The answer's UTF-16 units: a view, valid until the VM's next call.
+![]const char16 result_units(^Vm vm):
+    if vm.res_kind != K_STR || !text_ok(&vm.texts, vm.res):
+        fail WRONG_KIND
+    return text_of(&vm.texts, vm.res)
+
+// ── Instances ─────────────────────────────────────────────────────────────
+
+private bool live(^Vm vm, u64 inst):
+    return inst < u64(#len(vm.insts)) && vm.insts[i64(inst)].live
+
+// Whether `s` is a live instance with a field `k`: r0 is untagged, so a
+// self-field access asks first.
+private bool field_ok(^Vm vm, u64 s, u32 k):
+    if !live(vm, s):
+        return false
+    ^Instance it = &vm.insts[i64(s)]
+    return i64(k) < #len(it.fields)
+
+// A new instance of `class`: its fields zero (a string field ""), its
+// prologue (the field initialisers) run, then its `init` with the pending
+// arguments. Answers its handle.
+!u32 construct(^Vm vm, u32 class):
+    if u64(class) >= u64(#len(vm.img.classes)):
+        clear_args(vm)
+        fail NO_SUCH
+    Class c = vm.img.classes[i64(class)]
+    if c.init == NONE && #len(vm.args) > 0:
+        clear_args(vm)
+        fail BAD_ARGS
+    vm.insts = #append(vm.insts, Instance(class, true, #make([]u64, i64(c.field_n), vm.host.alloc)))
+    u32 h = u32(#len(vm.insts) - 1)
+    if c.prologue != NONE:
+        try invoke(vm, c.prologue, true, u64(h), false) else code:
+            clear_args(vm)
+            release(vm, h)
+            fail code
+    if c.init != NONE:
+        try invoke(vm, c.init, true, u64(h), true) else code:
+            release(vm, h)
+            fail code
+    vm.res_kind = K_VOID
+    return h
+
+// The instance is gone; its handle names nothing from here.
+void release(^Vm vm, u32 inst):
+    if live(vm, u64(inst)):
+        vm.insts[i64(inst)].live = false
+        #delete(vm.insts[i64(inst)].fields)
+
+// Method `name` of the instance, with the pending arguments; the answer is
+// read with `result_*`.
+!void call_method(^Vm vm, u32 inst, []const char8 name):
+    if !live(vm, u64(inst)):
+        clear_args(vm)
+        fail STALE
+    u32 fi = find_method(vm, vm.insts[i64(inst)].class, name)
+    if fi == NONE:
+        clear_args(vm)
+        fail NO_SUCH
+    try invoke(vm, fi, true, u64(inst), true)
+
+// Function `fi` (one of no class, or a method with `inst` as self).
+!void call_function(^Vm vm, u32 fi, u32 inst):
+    if u64(fi) >= u64(#len(vm.img.funcs)):
+        clear_args(vm)
+        fail NO_SUCH
+    bool method = vm.img.funcs[i64(fi)].class != NONE
+    if method && !live(vm, u64(inst)):
+        clear_args(vm)
+        fail STALE
+    try invoke(vm, fi, method, u64(inst), true)
+
+// Field `name` of the instance, as the answer.
+!void get_field(^Vm vm, u32 inst, []const char8 name):
+    if !live(vm, u64(inst)):
+        fail STALE
+    Instance it = vm.insts[i64(inst)]
+    u32 k = find_field(vm, it.class, name)
+    if k == NONE:
+        fail NO_SUCH
+    Class c = vm.img.classes[i64(it.class)]
+    vm.res_kind = vm.img.fields[i64(c.field_lo) + i64(k)].kind
+    vm.res = it.fields[i64(k)]
+
+// Field `name` of the instance takes the one pending argument.
+!void put_field(^Vm vm, u32 inst, []const char8 name):
+    if !live(vm, u64(inst)):
+        clear_args(vm)
+        fail STALE
+    Instance it = vm.insts[i64(inst)]
+    u32 k = find_field(vm, it.class, name)
+    if k == NONE:
+        clear_args(vm)
+        fail NO_SUCH
+    Class c = vm.img.classes[i64(it.class)]
+    u64 v = 0
+    if #len(vm.args) != 1 || !coerce(vm, 0, vm.img.fields[i64(c.field_lo) + i64(k)].kind, &v):
+        clear_args(vm)
+        fail BAD_ARGS
+    clear_args(vm)
+    vm.insts[i64(inst)].fields[i64(k)] = v
+    vm.res_kind = K_VOID
+
+// ── Running ───────────────────────────────────────────────────────────────
+
+// Function `fi`, with `self` first when `method`, then the pending
+// arguments (or none, when `take` is false: the prologue's).
+private !void invoke(^Vm vm, u32 fi, bool method, u64 self, bool take):
+    Func f = vm.img.funcs[i64(fi)]
+    i64 first = 1 if method else 0
+    i64 given = #len(vm.args) if take else 0
+    if i64(f.params) != first + given || (method && f.class == NONE) || (!method && f.class != NONE):
+        clear_args(vm)
+        fail BAD_ARGS
+    u64 base = u64(#len(vm.regs))
+    for _ in 0..<i64(f.regs):
+        vm.regs = #append(vm.regs, 0)
+    if method:
+        vm.regs[i64(base)] = self
+    for k in 0..<given:
+        u8 want = u8(vm.img.lists[i64(f.param_lo) + first + k])
+        u64 v = 0
+        if !coerce(vm, k, want, &v):
+            #truncate(vm.regs, i64(base))
+            clear_args(vm)
+            fail BAD_ARGS
+        vm.regs[i64(base) + first + k] = v
+    if take:
+        clear_args(vm)
+    i64 entry = #len(vm.frames)
+    vm.frames = #append(vm.frames, Frame(fi, 0, base, NONE))
+    try run(vm, entry)
+
+// Where instruction `pc - 1` of frame `fr` was written: `file:line:col`.
+private void put_where(^Vm vm, ^ref []char8 o, Frame fr):
+    Func f = vm.img.funcs[i64(fr.func)]
+    Line l = vm.img.lines[i64(f.code_lo) + i64(fr.pc) - 1]
+    [24]char8 digits
+    o^ = #append(o^, ..name_text(&vm.img, l.file, l.file_len))
+    o^ = #append(o^, ':')
+    i32 n = render_int(i64(l.line), digits[:])
+    o^ = #append(o^, ..digits[0..<n])
+    o^ = #append(o^, ':')
+    n = render_int(i64(l.col), digits[:])
+    o^ = #append(o^, ..digits[0..<n])
+
+// A fault at instruction `pc - 1` of the top frame: the report to
+// `Host.fault`, every frame of this run dropped, and the call fails.
+private !void fault(^Vm vm, i64 entry, u32 pc, []const char8 message):
+    i64 top = #len(vm.frames) - 1
+    vm.frames[top].pc = pc
+    ref []char8 loc = #make([]char8, 0, vm.host.alloc)
+    ref []char8 trace = #make([]char8, 0, vm.host.alloc)
+    put_where(vm, &loc, vm.frames[top])
+    i64 k = top
+    i64 last = top - TRACE_FRAMES + 1
+    if last < entry:
+        last = entry
+    for k >= last:
+        Frame fr = vm.frames[k]
+        Func f = vm.img.funcs[i64(fr.func)]
+        trace = #append(trace, .."  at ")
+        put_where(vm, &trace, fr)
+        trace = #append(trace, .." (")
+        trace = #append(trace, ..name_text(&vm.img, f.display, f.display_len))
+        trace = #append(trace, ..")\n")
+        k -= 1
+    // The depth limit's report, DadoVM's own text, says what it left out; any
+    // other stops at the innermost frames as QuickJS-ng's does, saying nothing.
+    if last > entry && message == TOO_DEEP:
+        [24]char8 digits
+        i32 n = render_int(last - entry, digits[:])
+        trace = #append(trace, .."  ... ")
+        trace = #append(trace, ..digits[0..<n])
+        trace = #append(trace, .." more frames\n")
+    #truncate(vm.regs, i64(vm.frames[entry].base))
+    #truncate(vm.frames, entry)
+    vm.res_kind = K_VOID
+    host_fault(&vm.host, FAULT_CODE, Text8(message), loc[:], trace[:])
+    #delete(loc)
+    #delete(trace)
+    fail FAILED
+
+// The frames a fault's trace shows, innermost first: QuickJS-ng's default
+// `Error.stackTraceLimit` (10), so a fault deeper than that reads the same on
+// both engines.
+const i64 TRACE_FRAMES = 10
+
+private const []const char8 NOT_A_STRING = "DadoVM: a register read as a string holds none"
+private const []const char8 NOT_AN_INSTANCE = "DadoVM: self is not a live instance with that field"
+private const []const char8 OUT_OF_BUDGET = "DadoVM: the instruction budget ran out"
+
+private bool spend(^Vm vm):
+    if vm.budget < 0:
+        return true
+    if vm.budget == 0:
+        return false
+    vm.budget -= 1
+    return true
+
+// Run the frames from `entry` (already pushed) until it returns.
+private !void run(^Vm vm, i64 entry):
+    i64 top = #len(vm.frames) - 1
+    Frame fr = vm.frames[top]
+    Func fn = vm.img.funcs[i64(fr.func)]
+    i64 lo = i64(fn.code_lo)
+    i64 b0 = i64(fr.base)
+    u32 pc = fr.pc
+    [32]char8 digits
+    for:
+        Inst i = vm.img.code[lo + i64(pc)]
+        pc += 1
+        i64 d = b0 + i64(i.d)
+        i64 a = b0 + i64(i.a)
+        i64 b = b0 + i64(i.b)
+        switch i.op:
+            // ── int ──
+            case ADD_I64:
+                vm.regs[d] = vm.regs[a] + vm.regs[b]
+            case SUB_I64:
+                vm.regs[d] = vm.regs[a] - vm.regs[b]
+            case MUL_I64:
+                vm.regs[d] = vm.regs[a] * vm.regs[b]
+            case DIV_I64_JS:
+                i64 y = i64(vm.regs[b])
+                if y == 0:
+                    try fault(vm, entry, pc, DIVISION_BY_ZERO)
+                if y == -1:
+                    vm.regs[d] = 0 - vm.regs[a]
+                else:
+                    vm.regs[d] = u64(i64(vm.regs[a]) / y)
+            case REM_I64_JS:
+                i64 y = i64(vm.regs[b])
+                if y == 0:
+                    try fault(vm, entry, pc, DIVISION_BY_ZERO)
+                if y == -1:
+                    vm.regs[d] = 0
+                else:
+                    vm.regs[d] = u64(i64(vm.regs[a]) % y)
+            case AND_I64:
+                vm.regs[d] = vm.regs[a] & vm.regs[b]
+            case OR_I64:
+                vm.regs[d] = vm.regs[a] | vm.regs[b]
+            case XOR_I64:
+                vm.regs[d] = vm.regs[a] ~ vm.regs[b]
+            case SHL_I64_JS:
+                i64 n = i64(vm.regs[b])
+                vm.regs[d] = 0 if n < 0 || n >= 64 else vm.regs[a] << u64(n)
+            case SHR_I64_JS:
+                i64 n = i64(vm.regs[b])
+                i64 x = i64(vm.regs[a])
+                if n < 0 || n >= 64:
+                    vm.regs[d] = 0xFFFFFFFFFFFFFFFF if x < 0 else 0
+                else:
+                    vm.regs[d] = u64(x >> n)
+            case NEG_I64:
+                vm.regs[d] = 0 - vm.regs[a]
+            case NOT_I64:
+                vm.regs[d] = ~vm.regs[a]
+            case EQ_I64:
+                vm.regs[d] = 1 if vm.regs[a] == vm.regs[b] else 0
+            case NE_I64:
+                vm.regs[d] = 1 if vm.regs[a] != vm.regs[b] else 0
+            case LT_I64:
+                vm.regs[d] = 1 if i64(vm.regs[a]) < i64(vm.regs[b]) else 0
+            case LE_I64:
+                vm.regs[d] = 1 if i64(vm.regs[a]) <= i64(vm.regs[b]) else 0
+            case GT_I64:
+                vm.regs[d] = 1 if i64(vm.regs[a]) > i64(vm.regs[b]) else 0
+            case GE_I64:
+                vm.regs[d] = 1 if i64(vm.regs[a]) >= i64(vm.regs[b]) else 0
+            // ── float ──
+            case ADD_F64:
+                vm.regs[d] = as_u(as_f(vm.regs[a]) + as_f(vm.regs[b]))
+            case SUB_F64:
+                vm.regs[d] = as_u(as_f(vm.regs[a]) - as_f(vm.regs[b]))
+            case MUL_F64:
+                vm.regs[d] = as_u(as_f(vm.regs[a]) * as_f(vm.regs[b]))
+            case DIV_F64:
+                vm.regs[d] = as_u(as_f(vm.regs[a]) / as_f(vm.regs[b]))
+            case REM_F64:
+                vm.regs[d] = as_u(math.remainder(as_f(vm.regs[a]), as_f(vm.regs[b])))
+            case NEG_F64:
+                vm.regs[d] = vm.regs[a] ~ 0x8000000000000000
+            case EQ_F64:
+                vm.regs[d] = 1 if as_f(vm.regs[a]) == as_f(vm.regs[b]) else 0
+            case NE_F64:
+                vm.regs[d] = 1 if as_f(vm.regs[a]) != as_f(vm.regs[b]) else 0
+            case LT_F64:
+                vm.regs[d] = 1 if as_f(vm.regs[a]) < as_f(vm.regs[b]) else 0
+            case LE_F64:
+                vm.regs[d] = 1 if as_f(vm.regs[a]) <= as_f(vm.regs[b]) else 0
+            case GT_F64:
+                vm.regs[d] = 1 if as_f(vm.regs[a]) > as_f(vm.regs[b]) else 0
+            case GE_F64:
+                vm.regs[d] = 1 if as_f(vm.regs[a]) >= as_f(vm.regs[b]) else 0
+            // ── bool and string ──
+            case EQ_B:
+                vm.regs[d] = 1 if (vm.regs[a] != 0) == (vm.regs[b] != 0) else 0
+            case NE_B:
+                vm.regs[d] = 1 if (vm.regs[a] != 0) != (vm.regs[b] != 0) else 0
+            case NOT_B:
+                vm.regs[d] = 1 if vm.regs[a] == 0 else 0
+            case CAT_S:
+                if !text_ok(&vm.texts, vm.regs[a]) || !text_ok(&vm.texts, vm.regs[b]):
+                    try fault(vm, entry, pc, NOT_A_STRING)
+                vm.regs[d] = cat(&vm.texts, vm.regs[a], vm.regs[b])
+            case EQ_S, NE_S:
+                if !text_ok(&vm.texts, vm.regs[a]) || !text_ok(&vm.texts, vm.regs[b]):
+                    try fault(vm, entry, pc, NOT_A_STRING)
+                bool eq = same(&vm.texts, vm.regs[a], vm.regs[b])
+                vm.regs[d] = 1 if eq == (i.op == EQ_S) else 0
+            // ── conversions ──
+            case I2F:
+                vm.regs[d] = as_u(f64(i64(vm.regs[a])))
+            case F2I_JS:
+                vm.regs[d] = u64(float_to_int(as_f(vm.regs[a])))
+            case I2S:
+                i32 n = render_int(i64(vm.regs[a]), digits[:])
+                vm.regs[d] = add_ascii(&vm.texts, digits[0..<n])
+            case F2S:
+                i32 n = render_float(as_f(vm.regs[a]), digits[:])
+                vm.regs[d] = add_ascii(&vm.texts, digits[0..<n])
+            case B2S:
+                vm.regs[d] = S_TRUE if vm.regs[a] != 0 else S_FALSE
+            // ── moves and loads ──
+            case MOV:
+                vm.regs[d] = vm.regs[a]
+            case LDK:
+                Const c = vm.img.consts[i64(i.a)]
+                vm.regs[d] = vm.kstr[i64(i.a)] if c.kind == K_STR else c.bits
+            case LDF:
+                u64 s = vm.regs[b0]
+                if !field_ok(vm, s, i.a):
+                    try fault(vm, entry, pc, NOT_AN_INSTANCE)
+                vm.regs[d] = vm.insts[i64(s)].fields[i64(i.a)]
+            case STF:
+                u64 s = vm.regs[b0]
+                if !field_ok(vm, s, i.d):
+                    try fault(vm, entry, pc, NOT_AN_INSTANCE)
+                vm.insts[i64(s)].fields[i64(i.d)] = vm.regs[a]
+            // ── control ──
+            case JMP:
+                if !spend(vm):
+                    try fault(vm, entry, pc, OUT_OF_BUDGET)
+                pc = i.d
+            case JZ:
+                if vm.regs[a] == 0:
+                    if !spend(vm):
+                        try fault(vm, entry, pc, OUT_OF_BUDGET)
+                    pc = i.d
+            case CALL:
+                if #len(vm.frames) >= MAX_DEPTH:
+                    try fault(vm, entry, pc, TOO_DEEP)
+                if !spend(vm):
+                    try fault(vm, entry, pc, OUT_OF_BUDGET)
+                Func g = vm.img.funcs[i64(i.a)]
+                vm.frames[top].pc = pc
+                i64 nb = #len(vm.regs)
+                for _ in 0..<i64(g.regs):
+                    vm.regs = #append(vm.regs, 0)
+                for k in 0..<i64(i.x):
+                    vm.regs[nb + k] = vm.regs[b0 + i64(vm.img.lists[i64(i.b) + k])]
+                vm.frames = #append(vm.frames, Frame(i.a, 0, u64(nb), i.d))
+                top += 1
+                fn = g
+                lo = i64(fn.code_lo)
+                b0 = nb
+                pc = 0
+            case RET, RETV:
+                u64 v = vm.regs[a] if i.op == RETV else 0
+                u32 dest = vm.frames[top].dest
+                #truncate(vm.regs, b0)
+                #truncate(vm.frames, top)
+                if top == entry:
+                    vm.res_kind = fn.ret
+                    vm.res = v
+                    return
+                top -= 1
+                fr = vm.frames[top]
+                fn = vm.img.funcs[i64(fr.func)]
+                lo = i64(fn.code_lo)
+                b0 = i64(fr.base)
+                pc = fr.pc
+                if dest != NONE:
+                    vm.regs[b0 + i64(dest)] = v
+            case PRINT:
+                #truncate(vm.out, 0)
+                for k in 0..<i64(i.x):
+                    u8 kind = u8(vm.img.lists[i64(i.a) + 2 * k])
+                    u64 v = vm.regs[b0 + i64(vm.img.lists[i64(i.a) + 2 * k + 1])]
+                    if kind == K_INT:
+                        i32 n = render_int(i64(v), digits[:])
+                        vm.out = #append(vm.out, ..digits[0..<n])
+                    else if kind == K_FLOAT:
+                        i32 n = render_float(as_f(v), digits[:])
+                        vm.out = #append(vm.out, ..digits[0..<n])
+                    else if kind == K_BOOL:
+                        vm.out = #append(vm.out, ..bool_text(v != 0))
+                    else:
+                        if !text_ok(&vm.texts, v):
+                            try fault(vm, entry, pc, NOT_A_STRING)
+                        put_utf8(&vm.out, text_of(&vm.texts, v))
+                if i.b == 1:
+                    vm.out = #append(vm.out, '\n')
+                host_out(&vm.host, vm.out[:])
+            else:
+                // `load` refuses every other opcode; this is unreachable.
+                try fault(vm, entry, pc, "DadoVM: an instruction of no opcode")
+
+// `int(x)` of a script: U_RT's `dado_u_of_float`. NaN is 0; at or past
+// either end of i64 the end.
+i64 float_to_int(f64 x):
+    if x != x:
+        return 0
+    if x >= 9223372036854775808.0:
+        return 9223372036854775807
+    if x < -9223372036854775808.0:
+        return -9223372036854775807 - 1
+    return i64(x)

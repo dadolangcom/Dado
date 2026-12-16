@@ -10,6 +10,38 @@ is under **Breaking** (a removal is under **Removed**, and breaks a program that
 the old name or signature, the new one, and what to write instead. Diagnostic codes are the
 ones `dado explain` describes.
 
+## 1.0.0-rc.11.1 (2026-12-16)
+
+A point release for memory and for one Windows fix. The language and the standard library are unchanged from rc.11: a program that compiled under rc.11 compiles and runs the same.
+
+### Fixed
+
+- **An install has the `vm:` collection again.** rc.11's export to the public repository left out `collections/vm` (DadoVM, new in rc.11), and `core:script` imports it, so on an rc.11 install a program that uses DadoScript did not build. The export now carries it, and the release's cold-install test refuses a collection the export leaves out.
+- **`dado test collections/core/strings` compiles on Windows.** Only `core:strings` may turn a `cstring` into text, and the checker knew the package, when it was named by its directory, by comparing paths split at `/` alone; a Windows path (`D:\a\…\core\strings`) never matched, so `strings.from_cstring` was refused inside `core:strings` itself (`ERR0504` at `strings.dado:798`). Paths are now compared with `\` read as `/` where the host separates with it. Imports of `core:strings` were never affected.
+- **`dado check` runs the compiler once.** The driver asks `dadoc --help` whether it can check in one run (`--emit=check`), and looked for the phases written on one line (`… | explained | check`); the help lists them a line each, so every check took the older way: a first run for the diagnostics and, whenever there was a warning to count, a second that lowered the whole program to C and threw it away. A check now costs what checking costs: one run, where there were two.
+- **`dado upgrade` no longer refuses an install because of a `.DS_Store`.** macOS's Finder writes one into any folder it shows, and the upgrade counted the untracked file in the install's checkout as a change of the user's own. Untracked `.DS_Store` files are now passed over; any other change still stops the upgrade.
+- **Lowering frees the texts it makes for the C.** Every piece of C lowering formatted (a statement, a `#line`, each operation's `file:line:col`) was kept to the end of the compilation, though it had already been copied into the output: on `tools/dadoc`, 3.3 million texts. Those it copies are now freed as they are written.
+- **The C is let go once it is written, and the one-file C is never built whole.** A build kept each unit's C twice (its bodies, then the unit with its header) and the one-file C twice more, until the compiler exited; each unit is now freed as soon as it is on disk, and the one-file C is written a unit at a time.
+- **Texts the compiler keeps are packed.** The names, spellings and messages a compilation keeps to its end (millions on a large program) each had an allocation and a slot of their own; they are now copied into large blocks, and a short one kept already is shared.
+- **Tokens, trees, each function's intermediate form and each unit's C are held at their own size**, not with the room they grew into.
+- `DADOC_MEM=1` makes `dadoc` print, at each phase, its memory and what it holds.
+
+Together, the peak memory of the `dadoc` that `dado` starts (x86-64 Linux, `/usr/bin/time`, the same tree before and after; `DADOC_MEM=1` prints what each phase holds):
+
+| | rc.11 | rc.11.1 | |
+|---|---|---|---|
+| `dado build tools/dadoc` | 699 MB | 230 MB | −67% |
+| `dado build vendor:veneer/tools/view` | 597 MB | 179 MB | −70% |
+| `dado test vendor:veneer/live` | 574 MB | 171 MB | −70% |
+| `dado check tools/dadoc` | 581 MB | 149 MB | −74% |
+| `dado check vendor:veneer/tools/view` | 484 MB | 120 MB | −75% |
+| `dado check vendor:veneer/live` | 313 MB | 102 MB | −67% |
+| the corpus (38 programs), largest | 22 MB | 15 MB | −32% |
+
+### Tooling
+
+- **A test program that outlives its time limit is ended, threads and all.** The oracle's `p3-run` cases (`port/p3/run-old.sh`), `scripts/cases-run.sh` and the crash oracle run each program under `timeout -k`, which signals the program's whole process group at the limit and kills it if it is still there 5 s later. When the oracle stopped a case at its limit it ended the script around the program and not the program: a busy-waiting stress case went on spinning for half an hour, and several drove a 2-core gate machine to a load of 60.
+
 ## 1.0.0-rc.11 (2026-12-15)
 
 Text is a run of `char8`, `char16` or `char32` units, viewed as `[]const charN` and owned as `ref []charN`: `string8`, `string16` and `string32` are removed. A string literal takes its type from where it is placed; runs order lexicographically and key maps; `core:chars` is the one decoder and `core:strings` works at every width, with code points and width conversion; text reaches C only as a literal or an owned run with a 0 after its length, and comes back through `strings.from_cstring`; text crosses to and from DadoScript by one table, a script's answer arriving at the width that receives it; and DadoScript gains `s.count()`, `s.chars()`, `bool(x)` and `LNT1310`. Grapheme clusters are not there yet. The release also fixes the reported bugs in the compiler, the driver and the collections, closes issues raised by programs built on Dado, brings back the editor's completion, rename and quick fixes, and adds a DadoVM prototype behind a flag. A program that compiled under rc.10.3 compiles unchanged except for the refusals under **Breaking**.

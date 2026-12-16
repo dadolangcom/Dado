@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11 -->
+<!-- dadoc 1.0.0-rc.11.1 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:lower
 
@@ -7,7 +7,7 @@ The ambient allocator's ops (`check/alloc.dado`): `dado_context` is
 
 ## Declarations
 
-535 declarations, 121 public.
+536 declarations, 121 public.
 
 * `[]const char8 ambient(^C c, ^ir.Fn f, u32 x)` — Operand `x` as a `dado_alloc`: a rung constant, or the two words.
 * `void alloc_op(^C c, ^ir.Fn f, u32 i)`
