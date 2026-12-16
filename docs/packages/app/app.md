@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:app
 
 app:app — the runtime's engine room.
@@ -106,7 +106,7 @@ fills none of them still runs.
 
 77 declarations, 46 public.
 
-* `@const string8 ROLE = "standalone"` — The composite client/server split is a build constant the driver swaps with…
+* `@const []const char8 ROLE = "standalone"` — The composite client/server split is a build constant the driver swaps with…
 * `type ReadyFn: !void()` — The only hooks. `process` and `draw` are the safe region for touching the…
 * `type ProcessFn: !void(f32)`
 * `type DrawFn: !void()`

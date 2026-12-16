@@ -86,7 +86,13 @@ export function serve(dir, { port = 8000, host = "127.0.0.1", csp = null, header
     }
     const server = http.createServer((request, response) => {
         const url = new URL(request.url, "http://localhost");
-        let pathname = decodeURIComponent(url.pathname);
+        let pathname;
+        try {
+            pathname = decodeURIComponent(url.pathname);
+        } catch {
+            response.writeHead(400).end();
+            return;
+        }
         const asked = pathname;
         if (pathname.endsWith("/")) {
             pathname += "index.html";

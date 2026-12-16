@@ -1,0 +1,1142 @@
+package editing
+
+// The editing operations over the DOM (FORMS.md "contenteditable"):
+// paragraphs, deleting, inserting text, Enter, line breaks, and the
+// clean-up Chrome does after each (empty inline elements removed, a
+// placeholder `<br>` in an emptied paragraph, spaces rebalanced).
+//
+// # Paragraphs
+//
+// A *paragraph* is a run of inline-level siblings in a block (a block
+// element by tag, or the editing host): from the node after a block or a
+// `<br>` to the next block (exclusive) or `<br>` (inclusive: a `<br>` ends
+// its line's paragraph). `abc<div>def</div>` holds two: the run `abc` in
+// the host and the run `def` in the `<div>`; `a<br>b` holds two too (as
+// Chrome's list commands see them). The *leaves* of the content are
+// non-empty text nodes (white space between blocks excluded), `<br>` and
+// `<img>`; caret moves and deletions step over leaves.
+
+import "core:strings"
+import unicode "vendor:veneer/unicode"
+import lexbor "vendor:lexbor"
+
+// What a command works on: the editing host and how it edits.
+type Ctx:
+    lexbor.Node host
+    // Not `plaintext-only`: formatting, paragraphs as elements.
+    bool rich
+    // The host's white-space collapses: spaces are rebalanced (U+00A0).
+    bool collapse
+
+// A run of inline siblings of `block` (`first ..= last`; nil, nil: empty).
+type Para:
+    lexbor.Node block
+    lexbor.Node first
+    lexbor.Node last
+
+// The U+00A0 NO-BREAK SPACE in UTF-8.
+const []const char8 NBSP = "\xC2\xA0"
+
+// ── leaves and paragraphs ───────────────────────────────────────────────────
+
+bool is_br(lexbor.Node n):
+    return is_tag(n, "br")
+
+// Whether `n` is a leaf (see the file comment).
+bool is_leaf(lexbor.Node n):
+    if is_text(n):
+        return length(n) > 0 && !ignorable(n)
+    return is_br(n) || is_tag(n, "img")
+
+// The deepest last descendant of `n` (itself when it has no children).
+lexbor.Node deepest_last(lexbor.Node n):
+    lexbor.Node x = n
+    for lexbor.last_child(x) != nil:
+        x = lexbor.last_child(x)
+    return x
+
+// The last leaf before position `p` within `host`, or nil.
+lexbor.Node leaf_before(lexbor.Node host, Pos p):
+    lexbor.Node x = nil
+    if is_text(p.node) || lexbor.first_child(p.node) == nil:
+        x = prev_node(p.node, host)
+    else if p.offset < length(p.node):
+        x = prev_node(child_at(p.node, p.offset), host)
+    else:
+        x = deepest_last(p.node)
+    for x != nil:
+        if is_leaf(x):
+            return x
+        x = prev_node(x, host)
+    return nil
+
+// The first leaf after position `p` within `host`, or nil.
+lexbor.Node leaf_after(lexbor.Node host, Pos p):
+    lexbor.Node x = nil
+    if is_text(p.node):
+        x = next_skipping(p.node, host)
+    else if p.offset < length(p.node):
+        x = child_at(p.node, p.offset)
+    else:
+        x = next_skipping(p.node, host)
+    for x != nil:
+        if is_leaf(x):
+            return x
+        x = next_node(x, host)
+    return nil
+
+// The run of inline siblings of `b` around its child `x` (not a block).
+Para run_around(lexbor.Node b, lexbor.Node x):
+    lexbor.Node first = x
+    for true:
+        lexbor.Node pv = lexbor.prev_sibling(first)
+        if pv == nil || is_block(pv) || is_br(pv):
+            break
+        first = pv
+    lexbor.Node last = x
+    if !is_br(x):
+        for true:
+            lexbor.Node nx = lexbor.next_sibling(last)
+            if nx == nil || is_block(nx):
+                break
+            last = nx
+            if is_br(nx):
+                break
+    return Para(b, first, last)
+
+// The paragraph holding node `n` (inline-level) inside `host`.
+Para para_of_node(lexbor.Node host, lexbor.Node n):
+    if n == host || is_block(n):
+        return para_in_block(n, 0)
+    lexbor.Node b = block_of(n, host)
+    lexbor.Node x = child_toward(b, n)
+    if x == nil:
+        return Para(b, nil, nil)
+    return run_around(b, x)
+
+// The paragraph at child offset `off` of block (or host) `b`: the run
+// around the inline child there, else (between blocks) the paragraph of
+// the next leaf inside `b`, else of the previous one.
+private Para para_in_block(lexbor.Node b, i32 off):
+    lexbor.Node after_ = child_at(b, off)
+    if after_ != nil && !is_block(after_) && !ignorable(after_):
+        return run_around(b, after_)
+    lexbor.Node before_ = child_at(b, off - 1) if off > 0 else nil
+    if before_ != nil && !is_block(before_) && !ignorable(before_):
+        return run_around(b, before_)
+    lexbor.Node l = leaf_after(b, Pos(b, off))
+    if l == nil:
+        l = leaf_before(b, Pos(b, off))
+    if l != nil:
+        return para_of_node(b, l)
+    return Para(b, nil, nil)
+
+// The paragraph holding position `p` inside `host`.
+Para para_of_pos(lexbor.Node host, Pos p):
+    lexbor.Node n = p.node
+    if is_text(n) || (lexbor.is_element(n) && n != host && !is_block(n)):
+        return para_of_node(host, n)
+    return para_in_block(n, p.offset)
+
+// Whether two paragraphs are the same.
+bool same_para(Para a, Para b):
+    return a.block == b.block && a.first == b.first
+
+// The nodes of paragraph `pa`, in order.
+ref []lexbor.Node para_nodes(Para pa):
+    ref []lexbor.Node out
+    lexbor.Node x = pa.first
+    for x != nil:
+        out = #append(out, x)
+        if x == pa.last:
+            break
+        x = lexbor.next_sibling(x)
+    return out
+
+// The leaves of paragraph `pa`, in order.
+ref []lexbor.Node para_leaves(Para pa):
+    ref []lexbor.Node out
+    ref []lexbor.Node ns = para_nodes(pa)
+    for n in ns:
+        if is_leaf(n):
+            out = #append(out, n)
+            continue
+        lexbor.Node x = lexbor.first_child(n)
+        for x != nil:
+            if is_leaf(x):
+                out = #append(out, x)
+            x = next_node(x, n)
+    #delete(ns)
+    return out
+
+// Whether paragraph `pa` shows nothing but (at most) a placeholder `<br>`;
+// answers that `<br>` (nil when there is none).
+(bool empty, lexbor.Node br) para_empty(Para pa):
+    ref []lexbor.Node ls = para_leaves(pa)
+    defer #delete(ls)
+    if #len(ls) == 0:
+        return (true, nil)
+    if #len(ls) == 1 && is_br(ls[0]):
+        return (true, ls[0])
+    return (false, nil)
+
+// Whether `n` has a child that is not white space between blocks.
+bool has_content(lexbor.Node n):
+    lexbor.Node k = lexbor.first_child(n)
+    for k != nil:
+        if !(is_text(k) && (length(k) == 0 || blank_text(k))):
+            return true
+        k = lexbor.next_sibling(k)
+    return false
+
+// Whether `n` holds any leaf.
+bool has_leaf(lexbor.Node n):
+    lexbor.Node x = lexbor.first_child(n)
+    for x != nil:
+        if is_leaf(x):
+            return true
+        x = next_node(x, n)
+    return false
+
+// ── positions ───────────────────────────────────────────────────────────────
+
+// Whether `n` is an inline element with content a position can descend into.
+private bool inline_container(lexbor.Node n):
+    return lexbor.is_element(n) && !is_block(n) && !is_br(n) && !is_tag(n, "img") && lexbor.first_child(n) != nil
+
+// `p` moved into the text it touches when it is between children (Chrome's
+// canonical position): the end of the text before it (descending into
+// inline elements), else the start of the text after it.
+Pos norm(Pos p):
+    if p.node == nil || is_text(p.node):
+        return p
+    Pos q = p
+    for i in 0..<64:
+        lexbor.Node b = child_at(q.node, q.offset - 1) if q.offset > 0 else nil
+        if b != nil && is_text(b) && !ignorable(b):
+            return Pos(b, length(b))
+        if b != nil && inline_container(b):
+            q = Pos(b, length(b))
+            continue
+        lexbor.Node a = child_at(q.node, q.offset)
+        if a != nil && is_text(a) && !ignorable(a):
+            return Pos(a, 0)
+        if a != nil && inline_container(a):
+            q = Pos(a, 0)
+            continue
+        return q
+    return q
+
+// The first caret position in `n`: the start of its first text leaf, or
+// before its first `<br>`, or (n, 0).
+Pos first_pos(lexbor.Node n):
+    lexbor.Node x = lexbor.first_child(n)
+    for x != nil:
+        if is_leaf(x):
+            if is_text(x):
+                return Pos(x, 0)
+            return before(x)
+        x = next_node(x, n)
+    return Pos(n, 0)
+
+// The last caret position in `n`: the end of its last text leaf, or
+// before its last `<br>`, or (n, length).
+Pos last_pos(lexbor.Node n):
+    lexbor.Node x = deepest_last(n)
+    for x != nil && x != n:
+        if is_leaf(x):
+            if is_text(x):
+                return Pos(x, length(x))
+            return before(x)
+        x = prev_node(x, n)
+    return Pos(n, length(n))
+
+// The first caret position of paragraph `pa`.
+Pos para_start(Para pa):
+    if pa.first == nil:
+        return Pos(pa.block, 0)
+    ref []lexbor.Node ls = para_leaves(pa)
+    defer #delete(ls)
+    if #len(ls) == 0:
+        return before(pa.first)
+    if is_text(ls[0]):
+        return Pos(ls[0], 0)
+    return before(ls[0])
+
+// The last caret position of paragraph `pa` (before its terminating `<br>`).
+Pos para_end(Para pa):
+    if pa.first == nil:
+        return Pos(pa.block, 0)
+    ref []lexbor.Node ls = para_leaves(pa)
+    defer #delete(ls)
+    i64 n = #len(ls)
+    if n == 0:
+        return after(pa.last)
+    lexbor.Node l = ls[n - 1]
+    if is_br(l):
+        if n == 1:
+            return before(l)
+        l = ls[n - 2]
+        if !is_text(l):
+            return after(l)
+    if is_text(l):
+        return Pos(l, length(l))
+    return after(l)
+
+// ── text primitives ─────────────────────────────────────────────────────────
+
+// Removes bytes `a ..< b` of text node `t`.
+void remove_text(lexbor.Node t, i32 a, i32 b):
+    []const char8 d = lexbor.text(t)
+    i32 n = i32(#len(d))
+    i32 x = a if a > 0 else 0
+    i32 y = b if b < n else n
+    if y <= x:
+        return
+    ref []char8 nd = strings.concat(d[0..<x], d[y..<n])
+    []const char8 v = nd
+    p_set_data(t, v)
+    #delete(nd)
+
+// Inserts `s` at byte `at` of text node `t`.
+void insert_into(lexbor.Node t, i32 at, []const char8 s):
+    []const char8 d = lexbor.text(t)
+    ref []char8 nd = #make([]char8, 0)
+    nd = #append(nd, ..d[0..<at])
+    nd = #append(nd, ..s)
+    nd = #append(nd, ..d[at..<#len(d)])
+    []const char8 v = nd
+    p_set_data(t, v)
+    #delete(nd)
+
+// Splits text node `t` at byte `at` (0 < at < length): `t` keeps the start;
+// answers the new node holding the rest (inserted after `t`).
+lexbor.Node split_text(lexbor.Node t, i32 at):
+    []const char8 d = lexbor.text(t)
+    ref []char8 rest = strings.clone(d[at..<#len(d)])
+    ref []char8 head = strings.clone(d[0..<at])
+    []const char8 rv = rest
+    []const char8 hv = head
+    lexbor.Node t2 = new_text(rv)
+    p_set_data(t, hv)
+    p_insert(lexbor.parent(t), t2, lexbor.next_sibling(t))
+    #delete(rest)
+    #delete(head)
+    return t2
+
+// Inserts node `n` at position `p` (a text position splits the text);
+// answers nothing (`n` is in the tree).
+void insert_node_at(Pos p, lexbor.Node n):
+    if is_text(p.node):
+        i32 len = length(p.node)
+        lexbor.Node par = lexbor.parent(p.node)
+        if p.offset <= 0:
+            p_insert(par, n, p.node)
+        else if p.offset >= len:
+            p_insert(par, n, lexbor.next_sibling(p.node))
+        else:
+            lexbor.Node t2 = split_text(p.node, p.offset)
+            p_insert(par, n, t2)
+        return
+    p_insert(p.node, n, child_at(p.node, p.offset))
+
+// A shallow copy of element `el`: same tag, same attributes but `id`.
+lexbor.Node clone_shallow(lexbor.Node el):
+    lexbor.Node c = new_element(lexbor.local_name(el))
+    if c == nil:
+        return nil
+    lexbor.Attr a = lexbor.first_attr(el)
+    for a != nil:
+        []const char8 nm = lexbor.attr_name(a)
+        if nm != "id":
+            try lexbor.Attr _ = lexbor.set_attribute(c, nm, lexbor.attr_value(a)) else:
+                pass
+        a = lexbor.next_attr(a)
+    return c
+
+// Splits the ancestors of `p` up to (not including) `stop`: answers the
+// child index in `stop` where the content before `p` ends. Nothing is
+// cloned where `p` is at an element's edge.
+i32 split_to(Pos p, lexbor.Node stop):
+    lexbor.Node n = p.node
+    i32 off = p.offset
+    if is_text(n):
+        i32 len = length(n)
+        if off <= 0:
+            off = index_of(n)
+        else if off >= len:
+            off = index_of(n) + 1
+        else:
+            lexbor.Node t2 = split_text(n, off)
+            off = index_of(t2)
+        n = lexbor.parent(n)
+    for n != nil && n != stop:
+        lexbor.Node par = lexbor.parent(n)
+        i32 cnt = length(n)
+        if off <= 0:
+            off = index_of(n)
+        else if off >= cnt:
+            off = index_of(n) + 1
+        else:
+            lexbor.Node c = clone_shallow(n)
+            p_insert(par, c, lexbor.next_sibling(n))
+            lexbor.Node k = child_at(n, off)
+            for k != nil:
+                lexbor.Node nx = lexbor.next_sibling(k)
+                p_insert(c, k, nil)
+                k = nx
+            off = index_of(c)
+        n = par
+    return off
+
+// Replaces element `el` by its children.
+void unwrap(lexbor.Node el):
+    lexbor.Node par = lexbor.parent(el)
+    if par == nil:
+        return
+    lexbor.Node k = lexbor.first_child(el)
+    for k != nil:
+        lexbor.Node nx = lexbor.next_sibling(k)
+        p_insert(par, k, el)
+        k = nx
+    p_remove(el)
+
+// Takes node `n` out of its ancestor element `a` (an inline element):
+// `a` is split around it and the piece holding `n` unwrapped.
+void lift(lexbor.Node n, lexbor.Node a):
+    lexbor.Node par = lexbor.parent(a)
+    if par == nil:
+        return
+    i32 hi = split_to(after(n), par)
+    i32 lo = split_to(before(n), par)
+    lexbor.Node x = child_toward(par, n)
+    if x != nil && x != n && lexbor.is_element(x):
+        unwrap(x)
+    // Pieces left empty go.
+    lexbor.Node l = child_at(par, lo - 1) if lo > 0 else nil
+    if l != nil && lexbor.is_element(l) && !has_content(l) && !is_br(l):
+        p_remove(l)
+    _ = hi
+
+// Removes `n` (an emptied text or inline element) and the inline
+// ancestors it leaves empty, below `host` and its blocks; answers where it was.
+Pos remove_empty_chain(lexbor.Node host, lexbor.Node n):
+    Pos at = before(n)
+    lexbor.Node par = lexbor.parent(n)
+    p_remove(n)
+    lexbor.Node x = par
+    for x != nil && x != host && !is_block(x) && !has_content(x):
+        at = before(x)
+        lexbor.Node up = lexbor.parent(x)
+        p_remove(x)
+        x = up
+    return at
+
+// Removes empty blocks from `x` up (not `host`): what a paragraph merge left behind.
+void remove_empty_blocks(lexbor.Node host, lexbor.Node x):
+    lexbor.Node b = x
+    for b != nil && b != host && lexbor.parent(b) != nil && !has_content(b):
+        lexbor.Node up = lexbor.parent(b)
+        p_remove(b)
+        b = up
+
+// ── white space ─────────────────────────────────────────────────────────────
+
+private bool sp_at([]const char8 d, i32 i):
+    if i < 0 || i >= i32(#len(d)):
+        return false
+    if d[i] == ' ':
+        return true
+    return i + 1 < i32(#len(d)) && u8(d[i]) == 0xC2 && u8(d[i + 1]) == 0xA0
+
+private i32 sp_len([]const char8 d, i32 i):
+    return 1 if d[i] == ' ' else 2
+
+// Whether a leaf that shows something comes before (after) text node `t` in its paragraph.
+private bool visible_before(lexbor.Node host, lexbor.Node t):
+    lexbor.Node l = leaf_before(host, Pos(t, 0))
+    if l == nil || is_br(l):
+        return false
+    return same_para(para_of_node(host, l), para_of_node(host, t))
+
+private bool visible_after(lexbor.Node host, lexbor.Node t):
+    lexbor.Node l = leaf_after(host, Pos(t, length(t)))
+    if l == nil || is_br(l):
+        return false
+    return same_para(para_of_node(host, l), para_of_node(host, t))
+
+// Rewrites the run of spaces (U+0020/U+00A0) of text node `t` that touches
+// byte `at` as Chrome balances it (FORMS.md); answers `at` moved to the
+// same character position in the new data.
+i32 rebalance(lexbor.Node host, lexbor.Node t, i32 at):
+    if !is_text(t):
+        return at
+    []const char8 d = lexbor.text(t)
+    i32 n = i32(#len(d))
+    // The run: back from `at` and forward from it.
+    i32 a = at
+    for a > 0:
+        i32 pb = unicode.prev_cp(d, a)
+        if !sp_at(d, pb):
+            break
+        a = pb
+    i32 b = at
+    for b < n && sp_at(d, b):
+        b += sp_len(d, b)
+    if a == b:
+        return at
+    // Characters of the run, and how many are before `at`.
+    i32 count = 0
+    i32 before_at = 0
+    i32 i = a
+    for i < b:
+        if i < at:
+            before_at += 1
+        count += 1
+        i += sp_len(d, i)
+    bool at_start = a == 0 && !visible_before(host, t)
+    bool at_end = b == n && !visible_after(host, t)
+    ref []char8 run
+    for k in 0..<count:
+        bool nb = (k % 2) == 0
+        if k == count - 1 && at_end:
+            nb = true
+        if count == 1 && !at_start && !at_end:
+            nb = false
+        if nb:
+            run = #append(run, ..NBSP)
+        else:
+            run = #append(run, ' ')
+    []const char8 rv = run
+    if rv == d[a..<b]:
+        #delete(run)
+        return at
+    ref []char8 nd = #make([]char8, 0)
+    nd = #append(nd, ..d[0..<a])
+    nd = #append(nd, ..rv)
+    nd = #append(nd, ..d[b..<n])
+    // `at` in the new data: `before_at` run characters after `a`.
+    i32 na = a
+    i32 k = 0
+    for k < before_at:
+        na += 1 if run[na - a] == ' ' else 2
+        k += 1
+    []const char8 v = nd
+    p_set_data(t, v)
+    #delete(nd)
+    #delete(run)
+    return na
+
+// ── after an edit ───────────────────────────────────────────────────────────
+
+// Clean-up around caret `p` after a deletion: an emptied text node and the
+// inline elements it leaves empty go; an emptied paragraph gets a
+// placeholder `<br>` (when its block shows nothing else); spaces are
+// rebalanced. Answers the caret.
+Pos settle(^Ctx c, Pos p):
+    Pos q = p
+    if is_text(q.node) && length(q.node) == 0 && q.node != c^.host:
+        q = remove_empty_chain(c^.host, q.node)
+    else if lexbor.is_element(q.node) && q.node != c^.host && !is_block(q.node) && !has_content(q.node) && !is_br(q.node):
+        q = remove_empty_chain(c^.host, q.node)
+    q = norm(q)
+    Para pa = para_of_pos(c^.host, q)
+    (bool empty, lexbor.Node br) = para_empty(pa)
+    if empty && br == nil && c^.rich && !has_leaf(pa.block):
+        lexbor.Node nb = new_element("br")
+        insert_node_at(q, nb)
+        q = before(nb)
+    else if empty && br == nil && !c^.rich && !has_leaf(pa.block) && pa.block == c^.host:
+        lexbor.Node nb = new_element("br")
+        insert_node_at(q, nb)
+        q = before(nb)
+    if c^.collapse && is_text(q.node):
+        q.offset = rebalance(c^.host, q.node, q.offset)
+    return q
+
+// ── deleting ────────────────────────────────────────────────────────────────
+
+// Moves paragraph `b`'s content to the end of paragraph `a` (which
+// precedes it): `a`'s terminating `<br>` goes, `b`'s emptied blocks go.
+// Answers the caret: where `a`'s content ended.
+Pos merge(lexbor.Node host, Para a, Para b):
+    lexbor.Node ref_ = nil
+    if a.last != nil:
+        ref_ = lexbor.next_sibling(a.last)
+        if is_br(a.last):
+            p_remove(a.last)
+    Pos caret = before(ref_) if ref_ != nil else Pos(a.block, length(a.block))
+    if a.block == b.block:
+        return caret
+    ref []lexbor.Node ns = para_nodes(b)
+    lexbor.Node old_block = b.block
+    for n in ns:
+        p_insert(a.block, n, ref_)
+    #delete(ns)
+    remove_empty_blocks(host, old_block)
+    return caret
+
+// Deletes `s ..< e` (s before e): text truncated, nodes wholly inside
+// removed, then the end's paragraph merged into the start's. Answers the caret.
+Pos delete_range(^Ctx c, Pos s0, Pos e0):
+    lexbor.Node host = c^.host
+    Pos s = norm(s0)
+    Pos e = norm(e0)
+    if compare(s, e) >= 0:
+        return s
+    if s.node == e.node && is_text(s.node):
+        remove_text(s.node, s.offset, e.offset)
+        return s
+    if compare(s, norm(first_pos(host))) <= 0 && compare(e, norm(last_pos(host))) >= 0:
+        // Everything: the host's children go (Chrome leaves no empty blocks).
+        lexbor.Node k = lexbor.first_child(host)
+        for k != nil:
+            lexbor.Node kn = lexbor.next_sibling(k)
+            p_remove(k)
+            k = kn
+        return Pos(host, 0)
+    lexbor.Node end_leaf = e.node if is_text(e.node) else leaf_after(host, e)
+    // The nodes wholly inside, outermost only.
+    ref []lexbor.Node inside
+    lexbor.Node x = nil
+    if is_text(s.node):
+        x = next_skipping(s.node, host)
+    else if s.offset < length(s.node):
+        x = child_at(s.node, s.offset)
+    else:
+        x = next_skipping(s.node, host)
+    for x != nil && compare(before(x), e) < 0:
+        if x != e.node && node_inside(x, s, e):
+            inside = #append(inside, x)
+            x = next_skipping(x, host)
+        else:
+            x = next_node(x, host)
+    if is_text(e.node):
+        remove_text(e.node, 0, e.offset)
+    if is_text(s.node):
+        remove_text(s.node, s.offset, length(s.node))
+    for n in inside:
+        if end_leaf != nil && contains(n, end_leaf):
+            end_leaf = nil
+        p_remove(n)
+    #delete(inside)
+    Pos caret = s
+    if end_leaf != nil && connected(end_leaf):
+        Para pa = para_of_pos(host, caret)
+        Para pb = para_of_node(host, end_leaf)
+        if !same_para(pa, pb):
+            Pos m = merge(host, pa, pb)
+            if !is_text(caret.node):
+                caret = m
+    if is_text(e.node) && e.node != s.node && length(e.node) == 0 && connected(e.node):
+        _ = remove_empty_chain(host, e.node)
+    return caret
+
+// Backspace: the selection, else the code point (emoji cluster) or `<br>`
+// before the caret, else the paragraph merged into the previous one
+// (`word`: back to the previous word start). Answers the caret, or
+// NO_POS when there was nothing to delete.
+Pos delete_backward(^Ctx c, Pos s, Pos e, bool word):
+    lexbor.Node host = c^.host
+    if compare(s, e) != 0:
+        return settle(c, delete_range(c, s, e))
+    Pos p = norm(s)
+    if word:
+        Pos w = move_word(c, p, false)
+        if compare(w, p) >= 0:
+            return NO_POS
+        return settle(c, delete_range(c, w, p))
+    if is_text(p.node) && p.offset > 0:
+        []const char8 d = lexbor.text(p.node)
+        i32 from = backspace_from(d, p.offset)
+        remove_text(p.node, from, p.offset)
+        return settle(c, Pos(p.node, from))
+    lexbor.Node l = leaf_before(host, p)
+    if l == nil:
+        return NO_POS
+    Para pp = para_of_pos(host, p)
+    Para pl = para_of_node(host, l)
+    if !same_para(pp, pl):
+        return settle(c, merge(host, pl, pp))
+    if is_text(l):
+        []const char8 d = lexbor.text(l)
+        i32 n = i32(#len(d))
+        i32 from = backspace_from(d, n)
+        remove_text(l, from, n)
+        return settle(c, Pos(l, from))
+    Pos at = before(l)
+    p_remove(l)
+    return settle(c, at)
+
+// Delete: the selection, else the grapheme cluster or `<br>` after the
+// caret, else the next paragraph merged into this one.
+Pos delete_forward(^Ctx c, Pos s, Pos e, bool word):
+    lexbor.Node host = c^.host
+    if compare(s, e) != 0:
+        return settle(c, delete_range(c, s, e))
+    Pos p = norm(s)
+    if word:
+        Pos w = move_word(c, p, true)
+        if compare(w, p) <= 0:
+            return NO_POS
+        return settle(c, delete_range(c, p, w))
+    if is_text(p.node) && p.offset < length(p.node):
+        []const char8 d = lexbor.text(p.node)
+        i32 to = next_cluster(d, p.offset)
+        remove_text(p.node, p.offset, to)
+        return settle(c, p)
+    lexbor.Node l = leaf_after(host, p)
+    if l == nil:
+        return NO_POS
+    Para pp = para_of_pos(host, p)
+    Para pl = para_of_node(host, l)
+    if !same_para(pp, pl):
+        return settle(c, merge(host, pp, pl))
+    if is_text(l):
+        []const char8 d = lexbor.text(l)
+        i32 to = next_cluster(d, 0)
+        remove_text(l, 0, to)
+        Pos q = p
+        if !is_text(q.node):
+            q = Pos(l, 0)
+        return settle(c, q)
+    Pos at = before(l)
+    p_remove(l)
+    return settle(c, at)
+
+// ── inserting ───────────────────────────────────────────────────────────────
+
+// The style bits whose elements are inclusive ancestors of `n` below `host`.
+u8 styles_at(lexbor.Node host, lexbor.Node n):
+    u8 bits = 0
+    lexbor.Node x = n
+    for x != nil && x != host:
+        bits |= style_bit_of(x)
+        x = lexbor.parent(x)
+    return bits
+
+// The style bit element `el` applies (STYLE_*), or 0.
+u8 style_bit_of(lexbor.Node el):
+    []const char8 t = tag_of(el)
+    if t == "b" || t == "strong":
+        return STYLE_BOLD
+    if t == "i" || t == "em":
+        return STYLE_ITALIC
+    if t == "u":
+        return STYLE_UNDERLINE
+    return 0
+
+// The tag Chrome writes for style bit `bit` (styleWithCSS false).
+[]const char8 style_tag(u8 bit):
+    if bit == STYLE_BOLD:
+        return "b"
+    if bit == STYLE_ITALIC:
+        return "i"
+    return "u"
+
+// Wraps node `n` in a new `tag` element; answers it.
+lexbor.Node wrap(lexbor.Node n, []const char8 tag):
+    lexbor.Node w = new_element(tag)
+    p_insert(lexbor.parent(n), w, n)
+    p_insert(w, n, nil)
+    return w
+
+// Takes `n` out of every ancestor (below `host`) that applies `bit`.
+void lift_style(lexbor.Node host, lexbor.Node n, u8 bit):
+    for guard in 0..<32:
+        lexbor.Node a = nil
+        lexbor.Node x = lexbor.parent(n)
+        for x != nil && x != host:
+            if (style_bit_of(x) & bit) != 0:
+                a = x
+            x = lexbor.parent(x)
+        if a == nil:
+            return
+        lift(n, a)
+
+// Types `s` at the caret (the selection `s0 ..< e0` deleted first), with
+// the typing style `on`/`off` applied. Answers the caret after it.
+Pos insert_text(^Ctx c, Pos s0, Pos e0, []const char8 s, u8 on, u8 off):
+    lexbor.Node host = c^.host
+    Pos p = s0
+    if compare(s0, e0) != 0:
+        // Not settled: text typed over a selection goes where it started
+        // (inside the <b> whose text it replaced, as Chrome keeps it).
+        p = delete_range(c, s0, e0)
+    p = norm(p)
+    Para pa = para_of_pos(host, p)
+    (bool empty, lexbor.Node placeholder) = para_empty(pa)
+    if !empty:
+        placeholder = nil
+    u8 have = styles_at(host, p.node)
+    u8 add = on & ~have
+    u8 drop = off & have
+    if !c^.rich:
+        add = 0
+        drop = 0
+    lexbor.Node t = nil
+    i32 end = 0
+    if is_text(p.node) && add == 0 && drop == 0:
+        insert_into(p.node, p.offset, s)
+        t = p.node
+        end = p.offset + i32(#len(s))
+    else:
+        t = new_text(s)
+        if placeholder != nil && lexbor.parent(placeholder) != nil && !is_text(p.node):
+            // Typing into an empty paragraph goes where its placeholder is.
+            p = before(placeholder)
+        insert_node_at(p, t)
+        for bit in [STYLE_BOLD, STYLE_ITALIC, STYLE_UNDERLINE]:
+            if (drop & bit) != 0:
+                lift_style(host, t, bit)
+        for bit in [STYLE_BOLD, STYLE_ITALIC, STYLE_UNDERLINE]:
+            if (add & bit) != 0:
+                _ = wrap(t, style_tag(bit))
+        end = i32(#len(s))
+    if placeholder != nil && lexbor.parent(placeholder) != nil:
+        p_remove(placeholder)
+    if c^.collapse && s != "\n":
+        // The run before the inserted text (it may end there), then the
+        // run the caret touches.
+        i32 st = end - i32(#len(s))
+        if st > 0:
+            i32 before_len = length(t)
+            _ = rebalance(host, t, st)
+            end += length(t) - before_len
+        end = rebalance(host, t, end)
+    return Pos(t, end)
+
+// Enter (insertParagraph): splits the paragraph at the caret as Chrome
+// does (see FORMS.md); answers the caret.
+Pos insert_paragraph(^Ctx c, Pos s0, Pos e0):
+    lexbor.Node host = c^.host
+    Pos p = s0
+    if compare(s0, e0) != 0:
+        p = settle(c, delete_range(c, s0, e0))
+    // Inside the text it touches (the end of `x<b>ab</b>` is inside the <b>):
+    // the new paragraph keeps that formatting.
+    p = norm(p)
+    lexbor.Node b = block_of(p.node, host)
+    Para pa = para_of_pos(host, p)
+    (bool empty, lexbor.Node ph) = para_empty(pa)
+    if empty && is_tag(b, "li") && pa.block == b && is_list(lexbor.parent(b)):
+        return exit_list(b)
+    // Inline formatting the new paragraph keeps when it starts empty.
+    ref []lexbor.Node fmt
+    defer #delete(fmt)
+    lexbor.Node fx = p.node if lexbor.is_element(p.node) else lexbor.parent(p.node)
+    for fx != nil && fx != b && !is_block(fx):
+        if style_bit_of(fx) != 0 || is_tag(fx, "span") || is_tag(fx, "s") || is_tag(fx, "code"):
+            fmt = #append(fmt, fx)
+        fx = lexbor.parent(fx)
+    if b == host || !splittable(b):
+        if empty:
+            Pos at = p
+            if ph != nil:
+                at = before(ph)
+                p_remove(ph)
+            lexbor.Node d1 = new_element("div")
+            p_insert(d1, new_element("br"), nil)
+            lexbor.Node d2 = new_element("div")
+            p_insert(d2, new_element("br"), nil)
+            insert_node_at(at, d2)
+            p_insert(lexbor.parent(d2), d1, d2)
+            return Pos(d2, 0)
+        Pos ps = para_start(pa)
+        if compare(norm(p), norm(ps)) <= 0:
+            lexbor.Node d = new_element("div")
+            p_insert(d, new_element("br"), nil)
+            p_insert(pa.block, d, pa.first)
+            return norm(p)
+        i32 idx = split_to(p, b)
+        lexbor.Node k = child_at(b, idx)
+        lexbor.Node d = new_element("div")
+        p_insert(b, d, k)
+        for k != nil && !is_block(k):
+            lexbor.Node nx = lexbor.next_sibling(k)
+            if is_br(k):
+                p_remove(k)
+                break
+            p_insert(d, k, nil)
+            k = nx
+        return fill_new_para(c, d, &fmt)
+    i32 idx = split_to(p, b)
+    lexbor.Node nb = clone_shallow(b)
+    p_insert(lexbor.parent(b), nb, lexbor.next_sibling(b))
+    lexbor.Node k = child_at(b, idx)
+    for k != nil:
+        lexbor.Node nx = lexbor.next_sibling(k)
+        p_insert(nb, k, nil)
+        k = nx
+    if !has_leaf(b):
+        p_insert(b, new_element("br"), nil)
+    return fill_new_para(c, nb, &fmt)
+
+// The caret at the start of a new paragraph `d`; an empty one gets
+// clones of the inline formatting the caret was in, around a `<br>`.
+private Pos fill_new_para(^Ctx c, lexbor.Node d, ^ref []lexbor.Node fmt):
+    if has_leaf(d):
+        return norm(first_pos(d))
+    lexbor.Node inner = d
+    i64 k = #len(fmt^) - 1
+    for k >= 0:
+        lexbor.Node e = clone_shallow(fmt^[k])
+        p_insert(inner, e, nil)
+        inner = e
+        k -= 1
+    p_insert(inner, new_element("br"), nil)
+    return Pos(inner, 0)
+
+// Whether block `b` splits on Enter into two of its kind.
+private bool splittable(lexbor.Node b):
+    []const char8 t = tag_of(b)
+    return t == "div" || t == "p" || t == "li" || t == "h1" || t == "h2" || t == "h3" || t == "h4" || t == "h5" || t == "h6" || t == "blockquote" || t == "pre" || t == "address" || t == "dd" || t == "dt"
+
+// Enter in an empty list item: it leaves its list as `<div><br></div>`
+// (the list split around it when it is not the last item).
+Pos exit_list(lexbor.Node li):
+    lexbor.Node list = lexbor.parent(li)
+    lexbor.Node outer = lexbor.parent(list)
+    lexbor.Node d = new_element("div")
+    p_insert(d, new_element("br"), nil)
+    lexbor.Node nx = lexbor.next_sibling(li)
+    for nx != nil && is_text(nx) && blank_text(nx):
+        nx = lexbor.next_sibling(nx)
+    if nx != nil:
+        lexbor.Node l2 = clone_shallow(list)
+        p_insert(outer, l2, lexbor.next_sibling(list))
+        lexbor.Node k = lexbor.next_sibling(li)
+        for k != nil:
+            lexbor.Node kn = lexbor.next_sibling(k)
+            p_insert(l2, k, nil)
+            k = kn
+    p_remove(li)
+    p_insert(outer, d, lexbor.next_sibling(list))
+    if !has_content(list):
+        p_remove(list)
+    return Pos(d, 0)
+
+// Shift+Enter (insertLineBreak) in a rich host: a `<br>` at the caret, and
+// a placeholder `<br>` after it when nothing follows on its line. Answers the caret.
+Pos insert_line_break(^Ctx c, Pos s0, Pos e0):
+    lexbor.Node host = c^.host
+    Pos p = s0
+    if compare(s0, e0) != 0:
+        p = settle(c, delete_range(c, s0, e0))
+    p = norm(p)
+    lexbor.Node br = new_element("br")
+    insert_node_at(p, br)
+    lexbor.Node l = leaf_after(host, after(br))
+    if l == nil || block_of(l, host) != block_of(br, host):
+        lexbor.Node ph = new_element("br")
+        p_insert(lexbor.parent(br), ph, lexbor.next_sibling(br))
+    return norm(after(br))
+
+// ── moving ──────────────────────────────────────────────────────────────────
+
+// A paragraph's text flattened (text leaves, `<br>` as "\n"), with each
+// piece's node and offset, for grapheme and word moves.
+type Flat:
+    ref []char8 text
+    ref []lexbor.Node nodes
+    ref []i32 starts
+
+private void free_flat(^Flat f):
+    #delete(f^.text)
+    #delete(f^.nodes)
+    #delete(f^.starts)
+
+private Flat flatten(Para pa):
+    Flat f
+    ref []lexbor.Node ls = para_leaves(pa)
+    for l in ls:
+        f.nodes = #append(f.nodes, l)
+        f.starts = #append(f.starts, i32(#len(f.text)))
+        if is_text(l):
+            f.text = #append(f.text, ..lexbor.text(l))
+        else if is_br(l):
+            f.text = #append(f.text, '\n')
+        else:
+            f.text = #append(f.text, ..OBJ)
+    #delete(ls)
+    return f
+
+// U+FFFC for an `<img>` leaf.
+private const []const char8 OBJ = "\xEF\xBF\xBC"
+
+// Position `p` as an offset into `f` (-1 when it is not in it).
+private i32 flat_of(^Flat f, Pos p):
+    for k in 0..<#len(f^.nodes):
+        lexbor.Node n = f^.nodes[k]
+        if n == p.node:
+            return f^.starts[k] + p.offset
+    // An element position: the first piece at or after it.
+    for k in 0..<#len(f^.nodes):
+        lexbor.Node n = f^.nodes[k]
+        if compare(p, before(n)) <= 0:
+            return f^.starts[k]
+    if #len(f^.nodes) > 0:
+        return i32(#len(f^.text))
+    return -1
+
+// Offset `o` of `f` as a position (inside a text piece; at a text's end
+// only before a `<br>`/`<img>` or at the end; else before the piece).
+private Pos pos_of(^Flat f, i32 o):
+    i64 m = #len(f^.nodes)
+    for k in 0..<m:
+        lexbor.Node n = f^.nodes[k]
+        i32 st = f^.starts[k]
+        i32 en = f^.starts[k + 1] if k + 1 < m else i32(#len(f^.text))
+        if is_text(n):
+            if o >= st && o < en:
+                return Pos(n, o - st)
+            if o == en && (k + 1 >= m || !is_text(f^.nodes[k + 1])):
+                return Pos(n, o - st)
+        else if o == st:
+            return before(n)
+    if m > 0:
+        lexbor.Node l = f^.nodes[m - 1]
+        if is_text(l):
+            return Pos(l, length(l))
+        return after(l)
+    return NO_POS
+
+private bool ascii_space(char8 ch):
+    return ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r'
+
+// The caret position one grapheme cluster from `p` (forward or back),
+// across paragraphs; collapsed white space counts once. `p` itself at the
+// host's start or end.
+Pos move_char(^Ctx c, Pos p0, bool forward):
+    lexbor.Node host = c^.host
+    Pos p = norm(p0)
+    Para pa = para_of_pos(host, p)
+    Flat f = flatten(pa)
+    defer free_flat(&f)
+    []const char8 t = f.text
+    i32 o = flat_of(&f, p)
+    i32 n = i32(#len(t))
+    // Text without the terminating "\n" of a `<br>`.
+    i32 lim = n
+    if lim > 0 && t[lim - 1] == '\n' && #len(f.nodes) > 0 && is_br(f.nodes[#len(f.nodes) - 1]):
+        lim -= 1
+    if o < 0:
+        return p
+    if forward:
+        if o >= lim:
+            lexbor.Node l = leaf_after(host, para_end_pos(pa))
+            if l == nil:
+                return p
+            return para_start(para_of_node(host, l))
+        i32 q = next_cluster(t, o)
+        if c^.collapse && q < lim && ascii_space(t[q - 1]):
+            for q < lim && ascii_space(t[q]):
+                q += 1
+        return pos_of(&f, q)
+    if o <= 0:
+        lexbor.Node l = leaf_before(host, para_start(pa))
+        if l == nil:
+            return p
+        return para_end(para_of_node(host, l))
+    i32 q = prev_cluster(t, o)
+    if c^.collapse:
+        for q > 0 && ascii_space(t[q]) && ascii_space(t[q - 1]):
+            q -= 1
+    return pos_of(&f, q)
+
+// The position at the end of paragraph `pa` (after its last node).
+private Pos para_end_pos(Para pa):
+    if pa.last == nil:
+        return Pos(pa.block, length(pa.block))
+    if is_text(pa.last):
+        return Pos(pa.last, length(pa.last))
+    return after(pa.last)
+
+// The caret position one word from `p` (the text controls' word rules),
+// across paragraphs at their edges.
+Pos move_word(^Ctx c, Pos p0, bool forward):
+    lexbor.Node host = c^.host
+    Pos p = norm(p0)
+    Para pa = para_of_pos(host, p)
+    Flat f = flatten(pa)
+    defer free_flat(&f)
+    []const char8 t = f.text
+    i32 o = flat_of(&f, p)
+    i32 n = i32(#len(t))
+    i32 lim = n
+    if lim > 0 && t[lim - 1] == '\n':
+        lim -= 1
+    if o < 0:
+        return p
+    if forward:
+        if o >= lim:
+            return move_char(c, p, true)
+        i32 q = word_right(t[0..<lim], o)
+        return pos_of(&f, q)
+    if o <= 0:
+        return move_char(c, p, false)
+    i32 q = word_left(t, o)
+    return pos_of(&f, q)
+
+// The word around `p` (a double click): its start and end.
+(Pos start, Pos end) word_at(^Ctx c, Pos p0):
+    lexbor.Node host = c^.host
+    Pos p = norm(p0)
+    Para pa = para_of_pos(host, p)
+    Flat f = flatten(pa)
+    defer free_flat(&f)
+    []const char8 t = f.text
+    i32 o = flat_of(&f, p)
+    i32 n = i32(#len(t))
+    if o < 0 || n == 0:
+        return (p, p)
+    i32 at = o if o < n else n - 1
+    i32 a = segment_start(t, at)
+    i32 b = segment_end(t, a)
+    if b < at:
+        b = at
+    return (pos_of(&f, a), pos_of(&f, b))
+
+// The plain text of `a ..< b` (Selection.toString(), copy): text data,
+// `<br>` and paragraph ends as "\n".
+ref []char8 text_between(lexbor.Node root, Pos a, Pos b):
+    ref []char8 out
+    if a.node == nil || compare(a, b) >= 0:
+        return out
+    if a.node == b.node && is_text(a.node):
+        []const char8 d = lexbor.text(a.node)
+        out = #append(out, ..d[a.offset..<b.offset])
+        return out
+    lexbor.Node x = a.node
+    lexbor.Node top = root
+    bool started = false
+    lexbor.Node prev_leaf = nil
+    for x != nil:
+        if is_text(x) && !ignorable(x):
+            Pos st = Pos(x, 0)
+            Pos en = Pos(x, length(x))
+            if compare(en, a) > 0 && compare(st, b) < 0:
+                i32 s0 = a.offset if x == a.node else 0
+                i32 e0 = b.offset if x == b.node else length(x)
+                if started && prev_leaf != nil && top != nil && para_break(top, prev_leaf, x):
+                    out = #append(out, '\n')
+                []const char8 d = lexbor.text(x)
+                out = #append(out, ..d[s0..<e0])
+                started = true
+                prev_leaf = x
+        else if is_br(x):
+            if compare(before(x), a) >= 0 && compare(after(x), b) <= 0:
+                out = #append(out, '\n')
+                prev_leaf = nil
+        if compare(Pos(x, 0), b) >= 0 && !contains(x, b.node):
+            break
+        x = next_node(x, top)
+    return out
+
+// Whether a paragraph break (block edge) lies between leaves `a` and `b`.
+private bool para_break(lexbor.Node root, lexbor.Node a, lexbor.Node b):
+    lexbor.Node ba = block_of(a, root)
+    lexbor.Node bb = block_of(b, root)
+    if ba != bb:
+        return true
+    return child_toward(ba, a) != nil && child_toward(ba, b) != nil && run_around(ba, child_toward(ba, a)).first != run_around(ba, child_toward(ba, b)).first

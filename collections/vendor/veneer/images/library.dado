@@ -1,0 +1,309 @@
+// A document's image library: images by URL (each URL fetched and decoded
+// once per document), the queue of URLs waiting to load, who waits for
+// them, and the cache of rasterised gradients. Lives beside the document's
+// `Store` (both on the heap, freed with the document).
+//
+// Loading is synchronous (`sync`: a static render, `request` loads at once)
+// or deferred (a live page: `request` queues the URL and answers Pending;
+// the host calls `load_queued` between frames and invalidates the waiters).
+package images
+
+import "core:strings"
+import "vendor:veneer/resources"
+
+// Where a URL's image is.
+enum u8 LoadState: (
+    // Queued, not loaded yet (deferred loading).
+    Pending = 0,
+    // Decoded: `image` is its index in the Store.
+    Ready = 1,
+    // It could not be fetched or decoded (`code`: the fail code).
+    Broken = 2,
+)
+
+// One URL of the library.
+type UrlEntry:
+    // The cache key (resources.cache_key: the resolved file, or the data: URL), in `pool`.
+    i32 key_begin
+    i32 key_len
+    // The URL as written (what is loaded), in `pool`.
+    i32 url_begin
+    i32 url_len
+    LoadState state
+    i32 image
+    i32 code
+
+// A node waiting for URL entry `url` (a styletree node index, and whether
+// its layout depends on the image: an `<img>`).
+type Waiter:
+    i32 url
+    i32 node
+    bool layout
+
+// A cached gradient raster.
+type Raster:
+    u64 key
+    i32 image
+    u32 last_used
+
+// The library (zero value: empty; set `loader`, `base_dir` and `sync`).
+type Library:
+    // The host's loader (nil: only data: URLs load) and the base directory (owned, heap).
+    ^resources.LoaderRef loader
+    ref []char8 base_dir
+    // Load on request (static renders) instead of queueing.
+    bool sync
+    ref []char8 pool
+    ref []UrlEntry urls
+    // FNV-1a of the key → first entry with that hash.
+    {u64: i32} by_hash
+    // Entries queued for `load_queued`, in request order.
+    ref []i32 queue
+    ref []Waiter waiters
+    // Gradient rasters by key.
+    ref []Raster rasters
+    {u64: i32} raster_of
+    // Paints since the library was made (for raster eviction).
+    u32 paints
+    // Bytes of gradient rasters held.
+    i64 raster_bytes
+
+// Gradient raster bytes kept before rasters unused for a while are freed.
+const i64 RASTER_BUDGET = 67108864
+
+// FNV-1a over `s`.
+u64 hash_text([]const char8 s):
+    u64 h = u64(14695981039346656037)
+    for c in s:
+        h = (h ~ u64(u8(c))) * u64(1099511628211)
+    return h
+
+private []const char8 pool_text(^Library l, i32 b, i32 n):
+    []const char8 all = l^.pool
+    return all[b..<b + n]
+
+private i32 add_text(^Library l, []const char8 t):
+    i32 b = i32(#len(l^.pool))
+    using #heap:
+        for c in t:
+            l^.pool = #append(l^.pool, c)
+    return b
+
+// The entry for `url` (as written), or -1 when it was never requested.
+i32 find_url(^Library l, []const char8 url):
+    ref []char8 key = resources.cache_key(url, l^.base_dir)
+    []const char8 k = key
+    i32 at = find_key(l, k)
+    #delete(key)
+    return at
+
+private i32 find_key(^Library l, []const char8 k):
+    u64 h = hash_text(k)
+    i32 at = -1
+    try at = l^.by_hash[h] else:
+        return -1
+    if at >= 0 && pool_text(l, l^.urls[at].key_begin, l^.urls[at].key_len) == k:
+        return at
+    // A hash collision: search.
+    for i in 0..<#len(l^.urls):
+        if pool_text(l, l^.urls[i].key_begin, l^.urls[i].key_len) == k:
+            return i32(i)
+    return -1
+
+// The entry for `url`, made (and loaded at once when `sync`, else queued)
+// when it is new. `node` (≥ 0) is recorded as waiting for it while it is
+// pending; `layout`: the node's size depends on the image.
+i32 request(^Library l, ^Store s, []const char8 url, i32 node = -1, bool layout = false):
+    ref []char8 key = resources.cache_key(url, l^.base_dir)
+    []const char8 k = key
+    i32 at = find_key(l, k)
+    if at < 0:
+        UrlEntry e
+        e.key_begin = add_text(l, k)
+        e.key_len = i32(#len(k))
+        e.url_begin = add_text(l, url)
+        e.url_len = i32(#len(url))
+        e.state = LoadState.Pending
+        e.image = -1
+        using #heap:
+            l^.urls = #append(l^.urls, e)
+            at = i32(#len(l^.urls)) - 1
+            u64 h = hash_text(k)
+            if !(h in l^.by_hash):
+                l^.by_hash[h] = at
+        if l^.sync:
+            load_entry(l, s, at)
+        else:
+            using #heap:
+                l^.queue = #append(l^.queue, at)
+    #delete(key)
+    if node >= 0 && l^.urls[at].state == LoadState.Pending:
+        add_waiter(l, at, node, layout)
+    return at
+
+private void add_waiter(^Library l, i32 url, i32 node, bool layout):
+    for w in l^.waiters:
+        if w.url == url && w.node == node:
+            return
+    using #heap:
+        l^.waiters = #append(l^.waiters, Waiter(url, node, layout))
+
+// Fetches and decodes entry `at` now.
+void load_entry(^Library l, ^Store s, i32 at):
+    ^UrlEntry e = &l^.urls[at]
+    if e^.state != LoadState.Pending:
+        return
+    []const char8 url = pool_text(l, e^.url_begin, e^.url_len)
+    []const char8 base = l^.base_dir
+    try ref []u8 bytes = resources.fetch(l^.loader, url, base) else code:
+        l^.urls[at].state = LoadState.Broken
+        l^.urls[at].code = code
+        return
+    []u8 bv = bytes
+    try i32 img = decode(s, bv) else code:
+        #delete(bytes)
+        l^.urls[at].state = LoadState.Broken
+        l^.urls[at].code = code
+        return
+    #delete(bytes)
+    l^.urls[at].state = LoadState.Ready
+    l^.urls[at].image = img
+
+// The state of entry `at`.
+LoadState state_of(^Library l, i32 at):
+    return l^.urls[at].state
+
+// The store index of entry `at`'s image, or -1 when it is not Ready.
+i32 image_of(^Library l, i32 at):
+    if at < 0 || l^.urls[at].state != LoadState.Ready:
+        return -1
+    return l^.urls[at].image
+
+// The URL entry `at` was requested with (a view into the library's pool,
+// valid until the next request).
+[]const char8 url_of(^Library l, i32 at):
+    return pool_text(l, l^.urls[at].url_begin, l^.urls[at].url_len)
+
+// Whether any URL waits to load.
+bool has_queued(^Library l):
+    return #len(l^.queue) > 0
+
+// What `load_queued` loaded: the nodes waiting for what finished (loaded
+// or broken), and whether each one's layout depends on it.
+type Loaded:
+    ref []i32 nodes
+    ref []bool layout
+    i32 count
+
+// Loads queued URLs, at most `max` of them (≤ 0: all), and answers the
+// waiting nodes (heap; the caller frees them with `free_loaded`).
+Loaded load_queued(^Library l, ^Store s, i32 max):
+    Loaded out
+    i32 done = 0
+    i32 k = 0
+    for k < i32(#len(l^.queue)):
+        if max > 0 && done >= max:
+            break
+        i32 at = l^.queue[k]
+        load_entry(l, s, at)
+        done += 1
+        k += 1
+        using #heap:
+            i32 w = 0
+            for w < i32(#len(l^.waiters)):
+                Waiter x = l^.waiters[w]
+                if x.url == at:
+                    out.nodes = #append(out.nodes, x.node)
+                    out.layout = #append(out.layout, x.layout)
+                    i32 last = i32(#len(l^.waiters)) - 1
+                    l^.waiters[w] = l^.waiters[last]
+                    #truncate(l^.waiters, last)
+                    continue
+                w += 1
+    out.count = done
+    // Drop the loaded entries from the queue.
+    i32 rest = i32(#len(l^.queue)) - k
+    for j in 0..<rest:
+        l^.queue[j] = l^.queue[k + j]
+    #truncate(l^.queue, rest)
+    return out
+
+// Frees what `load_queued` answered.
+void free_loaded(^Loaded x):
+    using #heap:
+        #delete(x^.nodes)
+        #delete(x^.layout)
+
+// Forgets every waiter (the node indices changed: a new styled tree).
+// Entries still pending stay queued; a later paint or layout asks again.
+void forget_waiters(^Library l):
+    #truncate(l^.waiters, 0)
+
+// ── gradient rasters ───────────────────────────────────────────────────────
+
+// The store index of the cached raster with key `key`, or -1 (and the
+// caller makes it with `put_raster`).
+i32 find_raster(^Library l, u64 key):
+    i32 at = -1
+    try at = l^.raster_of[key] else:
+        return -1
+    if at < 0 || at >= i32(#len(l^.rasters)) || l^.rasters[at].key != key:
+        return -1
+    l^.rasters[at].last_used = l^.paints
+    return l^.rasters[at].image
+
+// Adds a raster (`premul`, `w` × `h`, heap) under `key`; its store index.
+i32 put_raster(^Library l, ^Store s, u64 key, i32 w, i32 h, ref []u8 premul):
+    i32 img = add_rgba(s, w, h, premul)
+    using #heap:
+        l^.rasters = #append(l^.rasters, Raster(key, img, l^.paints))
+        l^.raster_of[key] = i32(#len(l^.rasters)) - 1
+    l^.raster_bytes += i64(w) * i64(h) * 4
+    return img
+
+// Marks the start of a paint; when the rasters hold more than
+// RASTER_BUDGET, those unused for 60 paints are freed.
+void begin_paint(^Library l, ^Store s):
+    l^.paints += 1
+    if l^.raster_bytes <= RASTER_BUDGET:
+        return
+    i32 i = 0
+    for i < i32(#len(l^.rasters)):
+        Raster r = l^.rasters[i]
+        if l^.paints - r.last_used > 60:
+            Image im = get(s, r.image)
+            l^.raster_bytes -= i64(im.width) * i64(im.height) * 4
+            free_image(s, r.image)
+            l^.raster_of[r.key] = -1
+            i32 last = i32(#len(l^.rasters)) - 1
+            if i != last:
+                l^.rasters[i] = l^.rasters[last]
+                l^.raster_of[l^.rasters[i].key] = i
+            #truncate(l^.rasters, last)
+            continue
+        i += 1
+
+// Sets the loader and base directory (copied).
+void set_source(^Library l, ^resources.LoaderRef loader, []const char8 base_dir):
+    l^.loader = loader
+    using #heap:
+        #delete(l^.base_dir)
+        l^.base_dir = strings.clone(base_dir)
+
+// Frees the library's tables (the images are the Store's).
+void free_library(^Library l):
+    using #heap:
+        #delete(l^.base_dir)
+        #delete(l^.pool)
+        #delete(l^.urls)
+        #delete(l^.by_hash)
+        #delete(l^.queue)
+        #delete(l^.waiters)
+        #delete(l^.rasters)
+        #delete(l^.raster_of)
+    l^.base_dir = nil
+    l^.pool = nil
+    l^.urls = nil
+    l^.queue = nil
+    l^.waiters = nil
+    l^.rasters = nil

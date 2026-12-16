@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.9 -->
-<!-- commit 925bfab21e40 (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:input/sokol
 
 app:input/sokol — the sokol decode: `sapp_event` in, `app:input`'s queue out.
@@ -38,6 +38,6 @@ imports this.
 
 5 declarations, 3 public.
 
-* `type EventPtr: ^sokol_app.sapp_event` — The pointer type the raw callback payload is read through. `display`'s event…
-* `bool decode(rawptr ev)` — Decode one raw `sapp_event` address and push whatever it means onto…
+* `type EventPtr: ^const sokol_app.sapp_event` — The pointer type the raw callback payload is read through: `display`'s…
+* `bool decode(const rawptr ev)` — Decode one raw `sapp_event` address and push whatever it means onto…
 * `bool decode_event(EventPtr p)` — The decode proper, against a typed `sapp_event`. Separate from `decode` so a…

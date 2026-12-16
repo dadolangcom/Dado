@@ -1,0 +1,275 @@
+// Shaping: HarfBuzz over the run's face, then per-character fallback through
+// fontconfig for what the face lacks.
+package textsys_linux
+
+import "vendor:veneer/text"
+
+when #OS == #LINUX:
+    // FreeType/HarfBuzz positions are 16.16 px here (see `make_inst`).
+    private f32 from_hb(i64 v):
+        return f32(v) / 65536.0
+
+    // The code point starting at byte `i` of `s` and its length in bytes. A
+    // malformed sequence answers U+FFFD and length 1.
+    (u32 cp, i64 n) utf8_next([]const char8 s, i64 i):
+        i64 len = #len(s)
+        u32 c0 = u32(u8(s[i]))
+        if c0 < 0x80:
+            return (c0, 1)
+        i64 need = 0
+        u32 cp = 0
+        u32 min = 0
+        if c0 >= 0xC2 && c0 <= 0xDF:
+            need = 1
+            cp = c0 & 0x1F
+            min = 0x80
+        else if c0 >= 0xE0 && c0 <= 0xEF:
+            need = 2
+            cp = c0 & 0x0F
+            min = 0x800
+        else if c0 >= 0xF0 && c0 <= 0xF4:
+            need = 3
+            cp = c0 & 0x07
+            min = 0x10000
+        else:
+            return (0xFFFD, 1)
+        if i + need >= len:
+            return (0xFFFD, 1)
+        for k in 1..=need:
+            u32 c = u32(u8(s[i + k]))
+            if (c & 0xC0) != 0x80:
+                return (0xFFFD, 1)
+            cp = (cp << 6) | (c & 0x3F)
+        if cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF):
+            return (0xFFFD, 1)
+        return (cp, need + 1)
+
+    // Characters that belong with the one before them for fallback: combining
+    // marks (the common blocks), ZWJ, variation selectors, emoji modifiers and tags.
+    private bool sticky(u32 cp):
+        if cp >= 0x0300 && cp <= 0x036F:
+            return true
+        if (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF):
+            return true
+        if cp == 0x200C || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F):
+            return true
+        if (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF):
+            return true
+        return false
+
+    // Code points fallback should look for in a colour emoji face first.
+    private bool emoji_like(u32 cp):
+        return (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF)
+
+    // Shape bytes [off, off+n) of `t.cbuf` (the whole text, NUL-terminated, so
+    // HarfBuzz sees the context and clusters are offsets into the whole text) in
+    // handle `font`, appending to `dst`.
+    private void shape_part(^LinuxText t, i32 font, i64 total, i64 off, i64 n, text.ShapeOptions o, ^ref []text.Glyph dst):
+        ^Inst inst = &t.insts[font]
+        if inst.hb == nil || t.buf == nil:
+            return
+        ^hb_font_t hf = inst.hb
+        hb_buffer_clear_contents(t.buf)
+        hb_buffer_add_utf8(t.buf, t.cbuf, #c.int(total), #c.uint(off), #c.int(n))
+        hb_buffer_set_direction(t.buf, hb_direction_t.HB_DIRECTION_LTR)
+        if #len(o.language) > 0:
+            cstring lang = to_c(&t.lbuf, o.language)
+            veneer_hb_set_language(t.buf, lang)
+        hb_buffer_guess_segment_properties(t.buf)
+        [3]hb_feature_t feats
+        #c.uint nf = 0
+        if o.no_ligatures:
+            feats[0] = hb_feature_t(tag("liga"), 0, 0, 0xFFFFFFFF)
+            feats[1] = hb_feature_t(tag("clig"), 0, 0, 0xFFFFFFFF)
+            nf = 2
+        if o.small_caps:
+            feats[i64(nf)] = hb_feature_t(tag("smcp"), 1, 0, 0xFFFFFFFF)
+            nf += 1
+        hb_shape(hf, t.buf, &feats[0], nf)
+        #c.uint count = hb_buffer_get_length(t.buf)
+        [5]i64 v
+        using #heap:
+            for i in 0..<i64(count):
+                veneer_hb_glyph(t.buf, #c.uint(i), &v[0])
+                text.Glyph g
+                g.font = font
+                g.id = u32(v[0])
+                g.advance = from_hb(v[2])
+                g.x_offset = from_hb(v[3])
+                // HarfBuzz's y grows upwards, the run's downwards.
+                g.y_offset = 0.0 - from_hb(v[4])
+                g.cluster = i32(v[1])
+                dst^ = #append(dst^, g)
+
+    // The handle fallback uses for `cp` in a run shaped in `font`: a face
+    // fontconfig finds covering it (a colour emoji face first for emoji), at the
+    // same size, synthesised against the same request; -1 when no other face has
+    // it. Cached per (handle, code point).
+    private i32 fallback_for(^LinuxText t, i32 font, u32 cp):
+        u64 key = (u64(u32(font)) << 32) | u64(cp)
+        i32 hit = -2
+        try hit = t.fallback[key] else:
+            hit = -2
+        if hit != -2:
+            return hit
+        i32 found = -1
+        if t.fc != nil && t.insts[font].face >= 0:
+            i32 face0 = t.insts[font].face
+            text.FontRequest req
+            req.size = t.insts[font].size
+            req.weight = t.insts[font].req_weight
+            req.style = t.insts[font].req_style
+            req.oblique_angle = t.insts[font].req_angle
+            req.stretch = t.insts[font].req_stretch
+            []const char8 fam = t.insts[font].fb_family
+            i32 face = -1
+            if emoji_like(cp):
+                face = covering_face(t, "emoji", true, cp, req)
+            if face < 0 || face == face0:
+                face = covering_face(t, fam, false, cp, req)
+            if face >= 0 && face != face0:
+                found = make_inst(t, face, req, fam)
+        using #heap:
+            t.fallback[key] = found
+        return found
+
+    // The first face fontconfig sorts for `family` (may be "") that has `cp`, or -1.
+    private i32 covering_face(^LinuxText t, []const char8 family, bool color, u32 cp, text.FontRequest req):
+        ^FcPattern pat = FcPatternCreate()
+        if #len(family) > 0:
+            _ = FcPatternAddString(pat, "family", to_fc(&t.nbuf, family))
+        ^FcCharSet want = FcCharSetCreate()
+        _ = FcCharSetAddChar(want, cp)
+        _ = FcPatternAddCharSet(pat, "charset", want)
+        if color:
+            _ = FcPatternAddBool(pat, "color", 1)
+        _ = FcPatternAddDouble(pat, "weight", FcWeightFromOpenTypeDouble(#c.double(req.weight)))
+        _ = FcPatternAddInteger(pat, "slant", #c.int(fc_slant(req.style)))
+        _ = FcPatternAddDouble(pat, "pixelsize", #c.double(req.size))
+        _ = FcConfigSubstitute(t.fc, pat, FcMatchKind.FcMatchPattern)
+        FcDefaultSubstitute(pat)
+        FcResult r = FcResult.FcResultNoMatch
+        ^FcFontSet set = FcFontSort(t.fc, pat, 1, nil, &r)
+        i32 face = -1
+        if set != nil:
+            #c.int n = veneer_fc_nfont(set)
+            for k in 0..<i64(n):
+                ^FcPattern fp = veneer_fc_font(set, #c.int(k))
+                ^FcCharSet cs = nil
+                if FcPatternGetCharSet(fp, "charset", 0, &cs) != FcResult.FcResultMatch || cs == nil:
+                    continue
+                if FcCharSetHasChar(cs, cp) == 0:
+                    continue
+                face = face_from_pattern(t, fp)
+                if face >= 0:
+                    break
+            FcFontSetDestroy(set)
+        FcPatternDestroy(pat)
+        FcCharSetDestroy(want)
+        return face
+
+    // Shape `txt` in `font` into `out`, with fallback (see the trait).
+    void lt_shape(^LinuxText t, i32 font, []const char8 txt, text.ShapeOptions o, ^text.GlyphRun out):
+        #truncate(out.glyphs, 0)
+        out.width = 0.0
+        i64 total = #len(txt)
+        if total == 0 || font < 0 || font >= i32(#len(t.insts)):
+            return
+        if t.insts[font].face < 0:
+            // No font at all: one empty glyph per character, half an em wide.
+            i64 p = 0
+            for p < total:
+                (u32 _, i64 l) = utf8_next(txt, p)
+                text.Glyph g
+                g.font = font
+                g.advance = t.insts[font].size * 0.5
+                g.cluster = i32(p)
+                out.glyphs = #append(out.glyphs, g)
+                out.width += g.advance
+                p += l
+            return
+        _ = to_c(&t.cbuf, txt)
+        using #heap:
+            #truncate(t.prim, 0)
+        shape_part(t, font, total, 0, total, o, &t.prim)
+        i64 n = #len(t.prim)
+        // A cluster any of whose glyphs is .notdef is missing as a whole.
+        using #heap:
+            #truncate(t.miss, 0)
+            for _ in 0..<n:
+                t.miss = #append(t.miss, false)
+        i64 i = 0
+        for i < n:
+            i64 j = i
+            bool bad = false
+            for j < n && t.prim[j].cluster == t.prim[i].cluster:
+                if t.prim[j].id == 0:
+                    bad = true
+                j += 1
+            for k in i..<j:
+                t.miss[k] = bad
+            i = j
+        i = 0
+        for i < n:
+            if !t.miss[i]:
+                out.glyphs = #append(out.glyphs, t.prim[i])
+                i += 1
+                continue
+            i64 j = i
+            for j < n && t.miss[j]:
+                j += 1
+            // Take along what belongs with the last missing character.
+            for j < n:
+                (u32 cp, i64 _) = utf8_next(txt, i64(t.prim[j].cluster))
+                if !sticky(cp):
+                    break
+                i32 c = t.prim[j].cluster
+                for j < n && t.prim[j].cluster == c:
+                    j += 1
+                if cp == 0x200D && j < n:
+                    i32 c2 = t.prim[j].cluster
+                    for j < n && t.prim[j].cluster == c2:
+                        j += 1
+            i64 b = i64(t.prim[i].cluster)
+            i64 e = i64(t.prim[j].cluster) if j < n else total
+            fill_range(t, font, txt, total, b, e, i, j, o, out)
+            i = j
+        f32 w = 0.0
+        for g in out.glyphs:
+            w += g.advance
+        out.width = w
+
+    // Bytes [b, e) were missing from the primary shaping (glyphs [gi, gj) of
+    // `t.prim`): split them by the fallback face each character needs and shape
+    // each piece in it; a piece no face has keeps the primary's glyphs.
+    private void fill_range(^LinuxText t, i32 font, []const char8 txt, i64 total, i64 b, i64 e, i64 gi, i64 gj, text.ShapeOptions o, ^text.GlyphRun out):
+        i64 p = b
+        i64 sb = b
+        i32 cur = -2
+        bool after_zwj = false
+        for p < e:
+            (u32 cp, i64 l) = utf8_next(txt, p)
+            i32 f = cur
+            if cur == -2 || !(sticky(cp) || after_zwj):
+                f = fallback_for(t, font, cp)
+            if cur != -2 && f != cur:
+                emit_piece(t, font, total, sb, p, cur, gi, gj, o, out)
+                sb = p
+            cur = f
+            after_zwj = cp == 0x200D
+            p += l
+        if cur != -2:
+            emit_piece(t, font, total, sb, e, cur, gi, gj, o, out)
+
+    private void emit_piece(^LinuxText t, i32 font, i64 total, i64 sb, i64 se, i32 f, i64 gi, i64 gj, text.ShapeOptions o, ^text.GlyphRun out):
+        if f >= 0:
+            using #heap:
+                #truncate(t.sub, 0)
+            shape_part(t, f, total, sb, se - sb, o, &t.sub)
+            for g in t.sub:
+                out.glyphs = #append(out.glyphs, g)
+            return
+        for k in gi..<gj:
+            i64 c = i64(t.prim[k].cluster)
+            if c >= sb && c < se:
+                out.glyphs = #append(out.glyphs, t.prim[k])

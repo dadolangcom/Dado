@@ -20,8 +20,9 @@
 //@   exported class with its constructor, fields and methods, each package
 //@   function, every type as the DadoScript spelling and as what a JavaScript
 //@   caller receives;
-//@ * **the public channels** (`dado.channels`): name, kind, capacity and the
-//@   index a reader of the channel directory finds it at.
+//@ * **the public channels** (`dado.channels`): name, kind, capacity, the
+//@   message's fields, and an index, its place in name order among all
+//@   the program's channels.
 //@
 //@ Every entry carries its `dialect`, its `span` (file, line, column and
 //@ byte range) and its `doc`: the `//` comment lines directly above the

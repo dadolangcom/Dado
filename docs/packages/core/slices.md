@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.9 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
 <!-- self-hosted (tools/dadoc) -->
 # core:slices
 
@@ -62,7 +62,7 @@ takes the ambient allocator: a caller who wants an arena writes
 allocator it was opened with.
 
 It imports nothing, `core:strings` included, and that is worth one sentence
-because ordering text is the obvious thing to want. `<` on a `string8` is
+because ordering text is the obvious thing to want. `<` on a `[]const char8` is
 deliberately undefined — the language declines to have an opinion about
 collation — and `core:strings` already owns one. So the answer is the
 comparator you were going to pass anyway:
@@ -111,7 +111,7 @@ slice, and nothing here checks it — it is the one thing a caller owes.
 * `Error!void Gap.remove(^self, i64 at, i64 n)` — Close `n` elements starting at logical index `at`.
 * `Error!void Gap.push(^self, T v)` — Put `v` on the end. Fails as `insert` does.
 * `distinct enum i32 Error` — Why a call failed. The numbers are `core:slices`' own range, 2300–2399.
-* `string8 message(Error why)` — A sentence for `why`, for a person reading a tool's output.
+* `[]const char8 message(Error why)` — A sentence for `why`, for a person reading a tool's output.
 * `void swap([]$T xs, i64 i, i64 j)` — Exchange two elements. The right-hand side of a parenthesised place list is…
 * `void reverse([]$T xs)` — Reverse in place.
 * `void rotate([]$T xs, i64 n)` — Rotate left by `n`, so the element at `n` becomes the first. A negative `n`

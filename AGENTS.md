@@ -54,23 +54,28 @@ with the diagnostic you will see:
 | `i64 n = x` where `x` is `i32`, `x * 1.5` | widening is implicit; narrowing between written widths, and mixing integers with floats, are `i32(n)`, `f64(x) * 1.5` | ERR0504 |
 | `f(a = 2)` | `f(a: 2)` for a named argument | ERR0604 |
 | `[]` for an empty slice | `[]f64 xs` with no value is empty, as is `nil` where a slice is wanted (`= nil`, a default, an argument); `[1, 2]` is a fixed `[2]` | ERR0504 |
-| `map[string]int`, `HashMap` | maps are built in: `{string8: i32} m = {}`, `m[k] = v`, `m[k] += 1`, `k in m`, `for k, v in m:` | ERR0201, ERR0401 |
+| `map[string]int`, `HashMap` | maps are built in: `{[]const char8: i32} m = {}`, `m[k] = v`, `m[k] += 1`, `k in m`, `for k, v in m:` | ERR0201, ERR0401 |
 | `x = m[k]` for a key that may be missing | a read is failable: `try c = m[k] else:` | ERR0611 |
 | `try i32 c = f() else: c = 0` | the `else` of a declaring `try` must leave; declare `c` first and write `try c = f() else:` | ERR0716 |
 | `import "os"`, `import "strings"` | `import "core:os"`; collections are `core:`, `app:`, `vendor:` | ERR0303 |
-| `string` | `string8` | ERR0401 |
-| `main()` reading `argv` | `i32 main(i32 argc, ^rawptr argv):` and `[]string8 args = os.args(argc, argv)` (`core:os`; `args[0]` is the program) | ERR0306 |
-| `string8(buf)` on a `ref []char8` | `string8 s = buf`: binding lends the bytes as a view | ERR0504 |
+| `string`, `string8` | `[]const char8` (text is a run of `char8`; `ref []char8` owns one) | ERR0401 |
+| `main()` reading `argv` | `i32 main(i32 argc, ^rawptr argv):` and `[][]const char8 args = os.args(argc, argv)` (`core:os`; `args[0]` is the program) | ERR0306 |
+| a conversion to text of a `ref []char8` | `[]const char8 s = buf`: binding lends the bytes as a view | ERR0401 |
+| a run of text passed where C wants a `cstring` | an owned `ref []char8` with a 0 after its length: `#format`'s, or `strings.clone_to_cstring(s)`'s; `strings.terminated(&r)` after `#append` | ERR0504 |
 | `switch` over an enum with some members | name every member and write `else:` (an enum value need not be a member) | ERR0705, LNT0731 |
 | a `Result` or an exception for errors | `!T` on the return type, `fail <code>`, and `try … else code:` at the call | ERR0611 |
 | `*p`, `p->x` | `p^`, `p^.x`; `&x` takes an address; `^T` is a pointer type | ERR0201 |
-| an unused variable | delete it, or bind `_` | LNT0412 (an error under `--strict`) |
+| an unused variable | delete it, or bind `_` | LNT0412 (an error: `check`, `build`, `run` and `test` pass `--strict`, so lints are errors; `--lenient` makes them warnings) |
+| an empty block, or `x = x` to fill an `else:` | `pass` is the statement that does nothing | ERR0202, LNT0606 |
+| `m.delete(k)`, `#delete(m[k])` to remove a map key | `#delete(m, k)` | ERR0410, ERR0504 |
+| `^Source s = nil` (a trait-typed parameter with a default) | no default is possible: a trait as a parameter's whole type is a binder, and a call that leaves it out says nothing to bind. Hold it in a record slot, `Opts o = Opts()` | ERR0504 |
+| a `#c.bool` from C used as a `bool`, or `true` where one is wanted | `bool(ok)`, `#c.bool(true)`: they do not convert by themselves | ERR0504, ERR0701, ERR0702 |
 
 The numbers are `i8`…`i64`, `u8`…`u64`, `f32` and `f64`, plus `int` and `float`: `int` is `i64`
 and `float` is `f64`, but a value typed `int` or `float` adapts to whatever width of its own kind
 it meets (`i32 n = count` narrows an `int count`, wrapping as `i32(count)` does, and a dev build
 warns once at that place when the value changes; `i32 + int` is `i32` arithmetic). An integer never becomes a float by itself: write `float(n)`. Systems code
-usually writes the width. The rest: `bool`, `char8`, `string8` (UTF-8 bytes; `s[i]` is a
+usually writes the width. The rest: `bool`, `char8`, `[]const char8` (UTF-8 bytes; `s[i]` is a
 `char8`, `s[a..<b]` a view), `rawptr`, `cstring`.
 
 ## A complete program
@@ -87,7 +92,7 @@ type Point:
     i32 y
 
 // Fails with a code when the text is empty.
-!i32 word_count(string8 text):
+!i32 word_count([]const char8 text):
     if #len(text) == 0:
         fail 1
     i32 n = 1
@@ -106,7 +111,7 @@ i32 main():
         fmt.println("failed with ", code)
         return 1
     ref []char8 shout = strings.concat("hello", "!")
-    string8 said = shout
+    []const char8 said = shout
     fmt.println(said, " ", n)
     ref []i32 xs = #make([]i32, 0)
     xs = #append(xs, 7)
@@ -138,7 +143,9 @@ hello/
 
 Another package is a directory too, imported by path (`import "core:strings"`, or
 `import "../util"` beside yours) and used qualified (`strings.trim(s)`). Declarations are
-public unless marked `private`. A package that names itself anything but `main` (`package util`)
+public unless marked `private`, which is per package and not per file: a `private` helper
+in one file of a package and another of the same name in a second file collide (ERR0406),
+and a test file's helper collides with a package declaration of its name. A package that names itself anything but `main` (`package util`)
 is a library: it needs no `main`, and `dado check util` checks it as one. A test file:
 
 ```dado
@@ -151,11 +158,14 @@ i32 test():
 ```
 
 `dado test hello` builds the test files into one program (two files that declare one helper go
-into two) and runs each test as its own process under ASan and UBSan.
+into two) and runs each test as its own process under ASan and UBSan, with `DADO_TEST_DIR` set to
+the test's package directory, absolute: `path.join(os.get_env("DADO_TEST_DIR"), "fixture.txt")`
+opens a file beside the test wherever `dado test` ran. A test file does not see
+another test file's helpers: put what two tests share in a file that is not a test.
 Builds come in three tiers, each a preset of switches written at any tier: a dev build (`build`,
 `run`) carries Dado's own checks (`--dado-checks`); `--debug` (which also compiles `-g -O0`), and
 `dado test`, adds the call stack (`--full-trace`) and C's sanitizers (`--c-sanitize`); `--release`
-has none of them. `--sanitize` is Dado's checks plus C's sanitizers, `--no-sanitize` neither; a
+has none of them. Dado's checks cost 10–20x in tight loops over runs; time with `--release`. `--sanitize` is Dado's checks plus C's sanitizers, `--no-sanitize` neither; a
 feature's own `--no-…` switch beats both. Dado's checks trap a read the compiler could only warn
 of (`WRN0803`; one it proves is `ERR0803` and does not build) if the block it reads really was
 freed, naming the read and the free. The stack makes every trap (a bounds check, `#assert`, that
@@ -172,6 +182,71 @@ ubsan)` or `(sanitized: ubsan)`.
 its place through the console and traps. On `#NONE`, `--sanitize` calls a weak
 `undefined_behavior(check, file, line, column)` the program may define, then traps.
 
+## C beside Dado, and other targets
+
+A `foreign "x.h":` block's header is included in **every** generated unit, so a header that
+defines functions outside `static` fails the link with a duplicate symbol. A single-header
+library takes `define "X_IMPLEMENTATION"` on the block (a `define` ending `_IMPL` or
+`_IMPLEMENTATION` is built once, in a unit of its own), or a two-line `.c` file beside the package
+that defines the macro and includes the header. Every `.c` file in a package's directory is
+compiled and linked with the program, whether or not a `foreign` block names it, with
+`-Wall -Wextra -pedantic` and without `-Werror`; a `flags` clause's `-D` and `-I` words reach it
+but its `-Wno-…` words do not, so quiet one with `#pragma GCC diagnostic ignored "-W…"` at the
+top of that file. A relative `-L` in a `link` clause, or `-I` in a `flags` clause, names a directory
+of the package that wrote the block, wherever `dado` runs (`link "-Lvendor -lpf"` finds
+`<package>/vendor`).
+
+`dado check` reads `#OS` and `#ARCH` from the C compiler's target, so it does not check the
+`when #OS == #DARWIN:` arms on Linux and says `ok` of a package that holds only those. Name the
+system: `DADO_TARGET=aarch64-apple-darwin dado check pkg` (`x86_64-pc-windows-gnu` for Windows).
+A script (`.dados`) calls a Dado function of `!T`; one declared `E!T` is refused (ERR1206), so
+wrap it in a `!T` function that fails with the code's number.
+
+## The driver's own behaviour
+
+* **Where build outputs go.** `dado build pkg` writes the program to `build/<package's path>`
+  under the project root: the nearest directory up holding a `dado.json`, else the top of the git
+  work tree. A package inside a larger repository therefore builds into that repository's
+  `build/`; a `dado.json` (`{}` is enough) beside the package makes it its own root. `-o` names the
+  program, `DADO_BUILD_DIR` the whole build directory, and `dado where` prints it as `build`.
+* **A package by its address.** `build`, `run`, `check`, `warnings`, `emit`, `test` and `doc` take
+  `core:strings` or `vendor:sokol/sokol_time` as well as a directory, found where the import
+  would be (the project's collections overlay, then the collections `dado where` prints). It
+  builds into the working directory's project `build/` (`./build` outside one), at
+  `build/collections/<collection>/<path>`. A path whose text before a colon names a collection
+  is written `./a:b`; a drive letter (`C:\game`) is always a path.
+* **Caches.** An install keeps zig's caches and the script engine's archives under its own
+  `cache/` folder, so uninstalling leaves the home directory as it was; a checkout uses zig's
+  defaults. `ZIG_GLOBAL_CACHE_DIR`, `ZIG_LOCAL_CACHE_DIR` and `DADO_QJS_CACHE` move them
+  (`XDG_CACHE_HOME` and `DADO_BUILD_DIR` do not move zig's). A read-only install needs all
+  three set to a writable folder; without them the build ends "zig's cache is not writable" and
+  prints the three as resolved. `dado where` prints them (`zig_global_cache`, `zig_local_cache`,
+  `qjs_cache`).
+* **The update check** (an install only) asks the network at most once an interval and writes
+  the install's `state` file; `DADO_NO_UPDATE_CHECK=1` or `--no-update-check` switches it off,
+  with its lines and writes. Where the state cannot be saved (a read-only install) the check is
+  skipped for the run and one warning says so.
+* **An unchanged build does not link**, so the output keeps its old modification time even
+  though the source is newer. A script that rebuilds when the source is newer than the output
+  rebuilds every run: `touch` the output after the build, or compare content.
+* **`--cc PROG` runs PROG as one word** (only `--cc zig` is `zig cc`), and reads its file name:
+  a name starting with `zig` is taken to be zig (no AddressSanitizer, no `-flto` at the link,
+  zig's response-file quoting), one starting with `tcc` is tcc (dev builds only), any other is
+  gcc or clang by `--version`; a zig wrapper under another name is read as clang. Keep a
+  wrapper's name starting with `zig`.
+* **`dado where`** prints `root`, `compiler`, `lsp`, `collections`, `imports_project`,
+  `imports_install`, `project`, `overlay`, `overlay_replaces`, `layout`, `build`, `cc`,
+  `cc_sanitized`, `zig_global_cache`, `zig_local_cache` and `qjs_cache`, always all of them (its
+  `--help` lists them); an empty value is "not there", so `cc=` empty is no compiler found.
+  `--format=json` is the form for scripts.
+
+Three rules of the language that surprise: `#len`, `#size` and `#alignof` never run their
+operand, so a call there is refused (ERR0542): bind it to a local first. A window taken through
+a `^const` or a `const` is `[]const T`, so a parameter or tuple slot that receives it is spelled
+`[]const T`. A record read from a map (or a list element, or any whole-record copy) shares the
+original's `ref` buffers: `#delete` of a field of the copy frees the original's block and the
+checker does not follow it, so treat the copy as read-only and `#copy` a slot to own it.
+
 ## The collections
 
 Packages that come with the toolchain, imported as `"<collection>:<path>"`. `dado api <package>`
@@ -187,8 +262,9 @@ lists a package's signatures; `dado doc <package>` prints its page.
 * app (games and tools with a window): `app` and `graphical`/`headless` (the runtime),
   `display`, `draw`, `text`, `font`, `sprite`, `graph` (scene graph), `body2d`, `input`,
   `events`, `log`, `net`, `config`, `ui` (cell-grid UI).
-* vendor (C libraries, bound): `raylib`, `sokol/*`, `stb/stb_truetype`, `enet`, and `tui`
-  (terminal UIs).
+* vendor (C libraries, bound): `raylib`, `sokol/*`, `stb/stb_truetype`, `enet`, `lexbor`
+  (HTML parsing, the DOM and CSS selectors); and in Dado, `clipper2` (polygon clipping and
+  offsetting) and `tui` (terminal UIs).
 
 ## How to ask for more
 
@@ -213,3 +289,5 @@ stable machine-readable answer.
 not resolve, and writes the change with its type errors listed otherwise; `--dry-run` checks
 without writing, and `--strict` refuses on any error. For a small edit inside one declaration an
 ordinary text edit and `dado check` is just as good.
+
+Contributing to Dado itself (the compiler, the tools, the collections): read `AGENT/AGENT.md` in the Dado repository.

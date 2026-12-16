@@ -1,0 +1,442 @@
+package live
+
+// Parsing, the <script> scan and the processing model (SCRIPTING.md
+// "Tags and attributes", "Processing model").
+
+import "core:strings"
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import "vendor:veneer"
+import "vendor:veneer/script"
+import "vendor:veneer/dom"
+import lexbor "vendor:lexbor"
+import "vendor:veneer/source"
+
+// ── parsing ─────────────────────────────────────────────────────────────────
+//
+// The document is parsed incrementally (lexbor's chunk parser, the
+// scripting flag as the page has it, so `<noscript>` is raw text when
+// scripting is on). The input is cut after the end tag of every HTML
+// `<script>` outside `<template>` (`SourceScript.close_end` of the raw
+// HTML's scan): between two pieces the DOM holds exactly what precedes the
+// cut, and the script element that ends there is complete with its text
+// (vendor:lexbor's html.dado, "Incremental parsing"). After each piece
+// the page looks for the script elements the parser added (by element
+// identity: every script element the page has seen is in
+// `Page.script_seen`), makes their tags, and runs the parser-blocking ones
+// at once (step 2 of the processing model); DOM changes a script makes are
+// kept and the parser goes on at its insertion point.
+
+// What `Page.script_seen` records for a `<script>` element.
+const i32 SEEN_DONE = 1
+// Script-inserted with neither `src` nor text yet: HTML's "prepare the
+// script element" returns early without marking it started, so it runs
+// once it has one of them.
+const i32 SEEN_PENDING = 2
+
+// How many rounds of script-inserted scripts `run_inserted` runs in one
+// call (a script that inserts a script that inserts … continues at the next
+// call: the next task, frame or step).
+private const i32 MAX_INSERTED_ROUNDS = 16
+
+// Feeds the parser the next piece of `html` (the page's HTML): up to the end
+// of the next source script after what was fed (`Page.parsed`), or, when
+// none is left, the rest and the end of the input (`parse_end`). Answers the
+// index in `Page.scan.scripts` of the script the piece ends with, or -1 when
+// the input is finished. Fails (as `parse_chunk`) when lexbor could not take
+// a piece; the caller then ends the parse where it is.
+private !i32 feed_next(^Page p, ^lexbor.Document d, []const char8 html):
+    i32 n = i32(#len(html))
+    for p^.next_script < #len(p^.scan.scripts):
+        i32 k = p^.next_script
+        p^.next_script += 1
+        source.SourceScript s = p^.scan.scripts[k]
+        if s.in_template || s.close_end <= p^.parsed || s.close_end > n:
+            continue
+        try lexbor.parse_chunk(d, html[p^.parsed..<s.close_end]) else code:
+            fail code
+        p^.parsed = s.close_end
+        return k
+    if p^.parsed < n:
+        try lexbor.parse_chunk(d, html[p^.parsed..<n]) else code:
+            fail code
+        p^.parsed = n
+    // The document stays usable whether or not lexbor reports a failure.
+    try lexbor.parse_end(d) else:
+        pass
+    return -1
+
+// Where v2's incremental parse stops to run a parser-blocking script: after
+// the end tag of every HTML `<script>` outside `<template>` (lexbor's
+// `SourceScript.close_end`), ascending. The caller owns the answer.
+ref []i32 blocking_cuts([]const char8 html):
+    ref []i32 out
+    source.HtmlScan scan = source.scan_html(html)
+    for s in scan.scripts:
+        if !s.in_template && s.close_end > 0:
+            out = #append(out, s.close_end)
+    #delete(scan.styles)
+    #delete(scan.attrs)
+    #delete(scan.scripts)
+    return out
+
+// ── classifying ─────────────────────────────────────────────────────────────
+
+private bool is_ws(char8 c):
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == char8(12)
+
+// ASCII-lowercased copy of `s` with HTML whitespace stripped at both ends.
+private ref []char8 normalized([]const char8 s):
+    i64 b = 0
+    i64 e = #len(s)
+    for b < e && is_ws(s[b]):
+        b += 1
+    for e > b && is_ws(s[e - 1]):
+        e -= 1
+    ref []char8 out
+    for i in b..<e:
+        char8 c = s[i]
+        if c >= 'A' && c <= 'Z':
+            c = char8(i32(c) + 32)
+        out = #append(out, c)
+    return out
+
+// The JavaScript MIME type essences (MIME Sniffing §4.6), HTML's list.
+private const [16][]const char8 JS_MIME = [
+    "application/ecmascript", "application/javascript", "application/x-ecmascript",
+    "application/x-javascript", "text/ecmascript", "text/javascript",
+    "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+    "text/javascript1.3", "text/javascript1.4", "text/javascript1.5",
+    "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript",
+]
+
+private bool is_js_mime([]const char8 t):
+    for m in JS_MIME:
+        if t == m:
+            return true
+    return false
+
+// The kind of a `<script>` by its `type` and `language` attributes (HTML
+// §4.12.1.1 "prepare the script element" step 8): no `type` and no (or an
+// empty) `language`, an empty `type`, or a JavaScript MIME type essence →
+// classic; "module"; "text/dados"; "importmap"; anything else a data block.
+script.ScriptKind classify(bool has_type, []const char8 type_value, bool has_language, []const char8 language):
+    if !has_type:
+        if !has_language || #len(language) == 0:
+            return script.ScriptKind.Classic
+        ref []char8 l = normalized(language)
+        ref []char8 t = #format("text/", l)
+        []const char8 tv = t
+        bool js = is_js_mime(tv)
+        #delete(t)
+        #delete(l)
+        return script.ScriptKind.Classic if js else script.ScriptKind.Data
+    ref []char8 n = normalized(type_value)
+    []const char8 v = n
+    script.ScriptKind k = script.ScriptKind.Data
+    if #len(v) == 0 || is_js_mime(v):
+        k = script.ScriptKind.Classic
+    else if v == "module":
+        k = script.ScriptKind.Module
+    else if v == "text/dados":
+        k = script.ScriptKind.Dados
+    else if v == "importmap":
+        k = script.ScriptKind.ImportMap
+    #delete(n)
+    return k
+
+// ── finding script elements ─────────────────────────────────────────────────
+
+// The tag of `<script>` element `el`, classified, with its source spans
+// (base.NO_SPAN when not known). Allocates in the current allocator.
+private script.ScriptTag make_tag(lexbor.Node el, i32 order, base.Span tag_span, base.Span body_span, bool inserted):
+    script.ScriptTag t
+    t.order = order
+    ([]const char8 ty, bool has_ty) = lexbor.get_attr(el, "type")
+    ([]const char8 lang, bool has_lang) = lexbor.get_attr(el, "language")
+    t.kind = classify(has_ty, ty, has_lang, lang)
+    ([]const char8 src, bool has_src) = lexbor.get_attr(el, "src")
+    t.has_src = has_src
+    if has_src:
+        t.src = strings.clone(src)
+    t.is_async = lexbor.has_attribute(el, "async")
+    t.is_defer = lexbor.has_attribute(el, "defer")
+    t.is_nomodule = lexbor.has_attribute(el, "nomodule")
+    if !has_src:
+        t.text = lexbor.child_text(el)
+    t.tag_span = tag_span
+    t.body_span = body_span
+    t.node = i64(dom.node_of(el))
+    t.script_inserted = inserted
+    return t
+
+// Every HTML `<script>` element in the document (tree order, outside
+// `<template>` contents) the page has not seen, and, with
+// `with_pending`, the SEEN_PENDING ones too. Script elements fragment
+// parsing made (`dom.is_fragment_script`) are marked seen instead.
+private ref []lexbor.Node collect_scripts(^Page p, bool with_pending):
+    ref []lexbor.Node out
+    _ = dom.select(p^.dom_id)
+    lexbor.Document d = p^.doc.styled.doc
+    if d.html == nil:
+        return out
+    lexbor.Node root = lexbor.document_node(&d)
+    lexbor.Node n = lexbor.first_child(root)
+    for n != nil:
+        if lexbor.is_html_tag(n, lexbor.LXB_TAG_SCRIPT):
+            i32 seen = 0
+            try seen = p^.script_seen[lexbor.node_key(n)] else:
+                seen = 0
+            if seen == 0 && dom.is_fragment_script(n):
+                // Made by innerHTML & co.: "already started", never runs
+                // (HTML fragment parsing), wherever it is moved later.
+                p^.script_seen[lexbor.node_key(n)] = SEEN_DONE
+            else if seen == 0 || (with_pending && seen == SEEN_PENDING):
+                out = #append(out, n)
+        n = lexbor.next_in_tree(n, root)
+    return out
+
+// The source script (index into `Page.scan.scripts`) of a parser-inserted
+// element: among the unused ones up to `limit` (all of them when `limit` <
+// 0), the last whose raw text is the element's text, else the last one;
+// -1 when every one is used. The answer is marked used.
+private i32 match_source(^Page p, lexbor.Node el, i32 limit):
+    i32 top = i32(#len(p^.scan.scripts)) - 1
+    if limit >= 0 && limit < top:
+        top = limit
+    []const char8 html = p^.doc.html
+    ref []char8 t = lexbor.child_text(el)
+    []const char8 text = t
+    i32 found = -1
+    i32 any = -1
+    i32 k = top
+    for k >= 0:
+        source.SourceScript s = p^.scan.scripts[k]
+        if !p^.scan_used[k] && !s.in_template:
+            if any < 0:
+                any = k
+            if s.begin >= 0 && s.end >= s.begin && s.end <= i32(#len(html)) && html[s.begin..<s.end] == text:
+                found = k
+                break
+        k -= 1
+    #delete(t)
+    if found < 0:
+        found = any
+    if found >= 0:
+        p^.scan_used[found] = true
+    return found
+
+// After a piece of the input was parsed (it ended with source script
+// `limit`; -1 after the end of the input): the script elements the parser
+// added get their tags (in tree order), and each parser-blocking one runs
+// now, the document holding exactly what precedes it (step 2). Script-
+// inserted scripts it inserts run after it (`run_inserted`).
+private void take_parsed(^Page p, i32 limit):
+    i64 first = #len(p^.tags)
+    using arena.allocator(&p^.mem):
+        ref []lexbor.Node fresh = collect_scripts(p, false)
+        // Sources are matched from the last element back, so the element
+        // that ends this piece gets the script the piece was cut after.
+        ref []i32 src_of = #make([]i32, #len(fresh))
+        i64 j = #len(fresh) - 1
+        for j >= 0:
+            src_of[j] = match_source(p, fresh[j], limit)
+            j -= 1
+        for i in 0..<#len(fresh):
+            base.Span tag_span = base.NO_SPAN
+            base.Span body_span = base.NO_SPAN
+            if src_of[i] >= 0:
+                source.SourceScript s = p^.scan.scripts[src_of[i]]
+                tag_span = base.Span(veneer.SCRIPT_HTML_SOURCE, s.tag_begin, s.tag_end)
+                body_span = base.Span(veneer.SCRIPT_HTML_SOURCE, s.begin, s.end)
+            p^.tags = #append(p^.tags, make_tag(fresh[i], i32(#len(p^.tags)), tag_span, body_span, false))
+            p^.script_seen[lexbor.node_key(fresh[i])] = SEEN_DONE
+    i64 last = #len(p^.tags)
+    for i in first..<last:
+        if step_of(&p^.tags[i]) == 2:
+            run_tag(p, i)
+            run_inserted(p)
+
+// Whether a script-inserted tag is handed to a runtime: classic scripts
+// (not `nomodule`), modules and import maps (for their note). Inserted
+// DadoScript tags and data blocks never run.
+private bool inserted_runs(^const script.ScriptTag t):
+    script.ScriptKind k = t^.kind
+    if k != script.ScriptKind.Classic && k != script.ScriptKind.Module && k != script.ScriptKind.ImportMap:
+        return false
+    return step_of(t) != 0
+
+// Script-inserted scripts (HTML "prepare the script element" for an element
+// a script connected to the document): every `<script>` element in the
+// document the page has not seen — scripts only add elements, the parser's
+// are taken between pieces — gets a tag; one with a `src` or a non-empty
+// text runs now, in tree order (at the end of the task that inserted it,
+// classic inline ones included, where browsers run those inside the
+// insertion itself); one with neither waits (SEEN_PENDING) until it has
+// one. A script element runs at most once: moving or re-inserting it does
+// nothing. Only looks when the DOM changed since the last look. Called
+// after every script task, event the host fires and frame step.
+void run_inserted(^Page p):
+    for round in 0..<MAX_INSERTED_ROUNDS:
+        _ = dom.select(p^.dom_id)
+        i64 g = dom.generation()
+        if g == p^.walked_generation:
+            return
+        p^.walked_generation = g
+        i64 first = #len(p^.tags)
+        using arena.allocator(&p^.mem):
+            ref []lexbor.Node found = collect_scripts(p, true)
+            for n in found:
+                u64 key = lexbor.node_key(n)
+                if !lexbor.has_attribute(n, "src"):
+                    ref []char8 t = lexbor.child_text(n)
+                    i64 len = #len(t)
+                    #delete(t)
+                    if len == 0:
+                        p^.script_seen[key] = SEEN_PENDING
+                        continue
+                p^.script_seen[key] = SEEN_DONE
+                p^.tags = #append(p^.tags, make_tag(n, i32(#len(p^.tags)), base.NO_SPAN, base.NO_SPAN, true))
+        i64 last = #len(p^.tags)
+        for i in first..<last:
+            if inserted_runs(&p^.tags[i]):
+                run_tag(p, i)
+
+// ── the processing model ────────────────────────────────────────────────────
+
+// The step of the processing model a tag runs in (2, 3 or 4), or 0 when it
+// never runs (nomodule classic scripts, data blocks).
+//  2: classic scripts without `src`-async/defer (inline `async`/`defer` do
+//     nothing), and import maps (processed where the parser meets them);
+//  3: `async` classic `src` scripts and `async` modules (inline or `src`);
+//  4: `defer` classic `src` scripts, non-async modules and DadoScript tags.
+i32 step_of(^const script.ScriptTag t):
+    script.ScriptKind k = t^.kind
+    if k == script.ScriptKind.Data:
+        return 0
+    if k == script.ScriptKind.ImportMap:
+        return 2
+    if k == script.ScriptKind.Dados:
+        return 4
+    if k == script.ScriptKind.Module:
+        return 3 if t^.is_async else 4
+    // Classic.
+    if t^.is_nomodule:
+        return 0
+    if t^.has_src && t^.is_async:
+        return 3
+    if t^.has_src && t^.is_defer:
+        return 4
+    return 2
+
+// Hands tag `i` to the first runtime that claims it; when none does and
+// scripting is on, the page gets HTM0109 once ("`<script>` is not run"; with
+// scripting off, style has reported it already).
+private void run_tag(^Page p, i64 i):
+    _ = dom.select(p^.dom_id)
+    for r in 0..<#len(p^.runtimes):
+        if p^.runtimes[r].claims(&p^.tags[i]):
+            p^.runtimes[r].run(&p^.tags[i])
+            _ = dom.select(p^.dom_id)
+            return
+    if p^.scripting && !p^.unrun_noted:
+        p^.unrun_noted = true
+        using arena.allocator(&p^.mem):
+            ref []char8 m = #format("`<script>` is not run: no runtime in this host runs ", kind_name(p^.tags[i].kind), " scripts (reported once per document)")
+            []const char8 ms = m
+            diag.report_code(&p^.doc.script_diags, "HTM0109", p^.tags[i].tag_span, ms)
+
+private []const char8 kind_name(script.ScriptKind k):
+    if k == script.ScriptKind.Classic:
+        return "classic JavaScript"
+    if k == script.ScriptKind.Module:
+        return "module"
+    if k == script.ScriptKind.Dados:
+        return "DadoScript (`text/dados`)"
+    if k == script.ScriptKind.ImportMap:
+        return "import map"
+    return "data"
+
+// Runs the parser-inserted tags of `step` (3 or 4) in document order, each
+// followed by the scripts it inserted.
+private void run_step(^Page p, i32 step):
+    i64 n = #len(p^.tags)
+    for i in 0..<n:
+        if !p^.tags[i].script_inserted && step_of(&p^.tags[i]) == step:
+            run_tag(p, i)
+            run_inserted(p)
+
+// Fires an event of `kind` at `target` (no payload); a failure (a stale
+// node) is ignored.
+private void fire(dom.Node target, []const char8 kind, bool bubbles):
+    try bool _ = dom.dispatch(target, kind, dom.EventInit(bubbles, false)) else:
+        return
+    return
+
+// Sets document.readyState (dom keeps it) and fires `readystatechange` at
+// the document (HTML §3.1.3: it does not bubble).
+private void set_ready(^Page p, dom.ReadyState s):
+    _ = dom.select(p^.dom_id)
+    dom.set_ready_state(s)
+    try dom.Node d = dom.document_node() else:
+        return
+    fire(d, "readystatechange", false)
+
+// Parses the rest of the document (`first`: the source script the first
+// piece ended with, as `feed_next` answered it), running each
+// parser-blocking script where it ends (step 2).
+private void parse_rest(^Page p, i32 first):
+    i32 k = first
+    bool more = true
+    for more:
+        take_parsed(p, k)
+        if k < 0:
+            more = false
+            continue
+        // Anything the scripts inserted is taken before the parser adds
+        // more, so every script element found next is the parser's.
+        run_inserted(p)
+        lexbor.Document d = p^.doc.styled.doc
+        []const char8 html = p^.doc.html
+        try k = feed_next(p, &d, html) else:
+            // lexbor ran out of resources: the document ends here.
+            try lexbor.parse_end(&d) else:
+                pass
+            k = -1
+        // The parser added nodes, which dom's generation does not count:
+        // style and layout (a layout query's forced one too) are stale.
+        p^.styled_generation = -1
+
+// SCRIPTING.md's processing model, from where `open` stopped the parse
+// (after the first piece, `first` as `parse_rest` takes it): 1–2 the rest
+// of the document is parsed with readyState "loading", each
+// parser-blocking classic script running at its place; 3 "interactive",
+// async scripts in order; 4 deferred classic scripts, non-async modules and
+// DadoScript tags interleaved in document order; 5 DOMContentLoaded at the
+// document (bubbling to the window), "complete", `load` at the window.
+// Each run is the runtime's own task + checkpoint, followed by the scripts
+// it inserted (`run_inserted`).
+void run_processing_model(^Page p, i32 first):
+    _ = dom.select(p^.dom_id)
+    dom.set_ready_state(dom.ReadyState.Loading)
+    parse_rest(p, first)
+    set_ready(p, dom.ReadyState.Interactive)
+    run_inserted(p)
+    run_step(p, 3)
+    run_step(p, 4)
+    _ = dom.select(p^.dom_id)
+    try dom.Node d = dom.document_node() else:
+        return
+    fire(d, "DOMContentLoaded", true)
+    run_inserted(p)
+    set_ready(p, dom.ReadyState.Complete)
+    run_inserted(p)
+    _ = dom.select(p^.dom_id)
+    fire(dom.WINDOW, "load", false)
+    run_inserted(p)
+
+// document.readyState of the currently selected DOM document ("loading",
+// "interactive", "complete"): dom keeps it.
+[]const char8 ready_state_of_current():
+    return dom.ready_state()

@@ -1,0 +1,465 @@
+package live
+
+// Layout queries (SCRIPTING.md v3): the page answers dom/'s `LayoutQueries`
+// for its document (through `PageQueries`, below) — getBoundingClientRect/getClientRects, the CSSOM View
+// offset*/client*/scroll* metrics, the viewport, and getComputedStyle's
+// resolved values (cssom.dado serializes them).
+//
+// # Forced layout, and the text system
+//
+// Every query first brings style and layout up to date when the DOM's
+// generation or the user-action state changed since the last layout (or
+// the document was never laid out): a forced synchronous layout, as
+// browsers do, so a script that mutates and then measures sees its
+// mutation in the same task. Laying out needs the host's text system,
+// which the page does not keep. So `open` and `frame` — the calls during which scripts run,
+// and which are handed the host's `^text.TextSystem` — put it
+// for their duration into `Page.relay`, a `TextRelay`: a trait value made
+// from the host's *implementer* (made from the binder, as veneer and
+// layout make theirs; never re-passed to a binder), inside a small
+// implementer of its own. A forced layout passes `&p^.relay` — a pointer
+// to an implementer, `TextRelay` — to the ordinary restyle, and each text
+// call is forwarded through the stored pair, which is the documented
+// dispatch path. `relay_live` is cleared when the call returns: a query
+// made outside open/frame (a host's own `set_focus` dispatching
+// events) answers from the layout on screen without forcing one.
+//
+// # Coordinates
+//
+// Layout's rects are document coordinates at scroll 0. Client (viewport)
+// rects are where the box is painted: moved by its scroll translation
+// (paint/scroll.dado `box_offset`: the viewport's and each enclosing scroll
+// container's offset, none for a fixed box, plus a sticky shift). A scroll
+// container's scrollWidth/Height come from layout's scroll metrics and its
+// scrollTop/Left from the document's scroll state (scroll.dado); the root
+// element's are the viewport's. Setting them, scrollTo/By and
+// scrollIntoView go through scroll.dado.
+//
+// The host-side helpers `border_boxes`/`border_box` answer the same boxes in
+// document coordinates without forcing a layout (tools, the todo demo).
+
+import "core:strings"
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/layout"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/dom"
+import "vendor:veneer/paint"
+import "vendor:veneer"
+import lexbor "vendor:lexbor"
+
+// A TextSystem that forwards to the host's (see the package comment).
+type TextRelay using text.TextSystem:
+    text.TextSystem inner
+
+    i32 font(^self, []const []const char8 families, text.FontRequest req):
+        return self.inner.font(families, req)
+
+    text.FontMetrics metrics(^self, i32 font):
+        return self.inner.metrics(font)
+
+    bool has_small_caps(^self, i32 font):
+        return self.inner.has_small_caps(font)
+
+    void shape(^self, i32 font, []const char8 s, text.ShapeOptions o, ^text.GlyphRun out):
+        self.inner.shape(font, s, o, out)
+
+    text.GlyphImage rasterize(^self, i32 font, u32 glyph, f32 scale, f32 subpixel_x):
+        return self.inner.rasterize(font, glyph, scale, subpixel_x)
+
+    text.MaskGamma mask_gamma(^self):
+        return self.inner.mask_gamma()
+
+    !i32 add_font_data(^self, []u8 data, text.FontFaceDesc desc):
+        try i32 f = self.inner.add_font_data(data, desc) else code:
+            fail code
+        return f
+
+    bool has_glyph(^self, i32 font, u32 cp):
+        return self.inner.has_glyph(font, cp)
+
+// Per-layout lookup tables, built on the first query after a layout (in the
+// generation arena) and dropped by the next restyle: the styletree node of
+// each lexbor element, and each styletree node's box fragments as a chain.
+type QueryIndex:
+    bool valid
+    {u64: i32} by_dom
+    // Per styletree node: its first BoxFragment, or -1.
+    ref []i32 first_frag
+    // Per BoxFragment: the next fragment of the same node, or -1.
+    ref []i32 next_frag
+
+// ── the provider ────────────────────────────────────────────────────────────
+
+// dom/ keeps its provider in package storage, so the provider cannot be a
+// trait value of the host's Page (which usually lives in a host frame:
+// ERR0826). The provider is this package-level implementer instead, which
+// finds the open Page of the document dom/ has selected by its address.
+private type PagePtr: ^Page
+
+// Each open page by its dom/ document id (nil after close).
+private {i64: PagePtr} g_pages
+
+// The layout provider of every live page's document.
+type PageQueries using dom.LayoutQueries:
+    i32 unused
+
+    ref []dom.Rect client_rects(^self, dom.Node n):
+        PagePtr p = page_of_current()
+        if p == nil:
+            return #make([]dom.Rect, 0)
+        return q_client_rects(p, n)
+
+    dom.BoxMetrics box_metrics(^self, dom.Node n):
+        PagePtr p = page_of_current()
+        if p == nil:
+            dom.BoxMetrics none
+            return none
+        return q_box_metrics(p, n)
+
+    ref []char8 computed_value(^self, dom.Node n, []const char8 property):
+        PagePtr p = page_of_current()
+        if p == nil:
+            ref []char8 none
+            return none
+        return q_computed(p, n, property)
+
+    dom.Viewport viewport_info(^self):
+        PagePtr p = page_of_current()
+        if p == nil:
+            dom.Viewport none
+            return none
+        return q_viewport(p)
+
+    void scroll_element(^self, dom.Node n, f64 left, f64 top):
+        PagePtr p = page_of_current()
+        if p != nil:
+            script_scroll_element(p, n, left, top)
+
+    void scroll_viewport(^self, f64 x, f64 y):
+        PagePtr p = page_of_current()
+        if p != nil:
+            script_scroll_viewport(p, x, y)
+
+    void scroll_into_view(^self, dom.Node n, i32 block, i32 inline):
+        PagePtr p = page_of_current()
+        if p != nil:
+            script_scroll_into_view(p, n, block, inline)
+
+    dom.ImageInfo image_info(^self, dom.Node n):
+        dom.ImageInfo info
+        info.complete = true
+        PagePtr p = page_of_current()
+        if p == nil:
+            return info
+        lexbor.Node el = dom.lexbor_of(n)
+        if el == nil:
+            return info
+        (f32 w, f32 h, bool done) = veneer.image_state(&p^.doc, el)
+        info.natural_width = f64(w)
+        info.natural_height = f64(h)
+        info.complete = done
+        return info
+
+private PageQueries g_queries
+
+private PagePtr page_of_current():
+    PagePtr r = nil
+    try r = g_pages[dom.current()] else:
+        return nil
+    return r
+
+// Makes the page the layout provider of its (selected) document.
+// (The table is on the heap: `open` calls this inside its page arena.)
+private void register_queries(^Page p):
+    using #heap:
+        g_pages[p^.dom_id] = p
+    dom.set_layout_provider(&g_queries)
+
+private void unregister_queries(^Page p):
+    using #heap:
+        g_pages[p^.dom_id] = nil
+    dom.clear_layout_provider()
+
+// ── forcing ─────────────────────────────────────────────────────────────────
+
+// Brings style and layout up to date when a script asks (see the package
+// comment); does nothing outside open/frame.
+private void flush_for_query(^Page p):
+    if !p^.is_open || !p^.relay_live:
+        return
+    _ = dom.select(p^.dom_id)
+    bool changed = style_pending(p)
+    if changed || !p^.doc.laid_out || p^.layout_dirty:
+        // Host time: not counted against the script task's budget.
+        dom.host_begin()
+        // A flush that found nothing to do (a state change no rule sees)
+        // is not a forced layout.
+        if restyle(p, &p^.relay, changed):
+            p^.forced_layouts += 1
+        dom.host_end()
+
+private void build_index(^Page p):
+    ^QueryIndex q = &p^.qindex
+    ^layout.Layout l = &p^.doc.frags
+    ^styletree.Tree tr = &p^.doc.styled.tree
+    using arena.allocator(current_arena(p)):
+        {u64: i32} fresh
+        q^.by_dom = fresh
+        q^.first_frag = #make([]i32, #len(tr^.nodes))
+        q^.next_frag = #make([]i32, #len(l^.fragments))
+        for i in 0..<#len(tr^.nodes):
+            q^.first_frag[i] = -1
+            styletree.Node sn = tr^.nodes[i]
+            if sn.kind == styletree.NodeKind.Element && sn.dom != nil:
+                q^.by_dom[lexbor.node_key(sn.dom)] = i32(i)
+        // Chains in fragment order: walk backwards, prepending.
+        i64 k = #len(l^.fragments) - 1
+        for k >= 0:
+            q^.next_frag[k] = -1
+            i32 node = l^.fragments[k].node
+            if node >= 0 && node < #len(tr^.nodes):
+                q^.next_frag[k] = q^.first_frag[node]
+                q^.first_frag[node] = i32(k)
+            k -= 1
+    q^.valid = true
+
+// The styletree node of element `n` (-1: not styled, e.g. display: none or
+// not in the document) — needs a layout.
+private i32 styled_node(^Page p, dom.Node n):
+    if !p^.is_open || !p^.doc.laid_out:
+        return -1
+    if !p^.qindex.valid:
+        build_index(p)
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil:
+        return -1
+    i32 sn = -1
+    try sn = p^.qindex.by_dom[lexbor.node_key(el)] else:
+        return -1
+    return sn
+
+// The first box fragment of styletree node `sn`, or -1.
+private i32 first_fragment(^Page p, i32 sn):
+    if sn < 0 || sn >= #len(p^.qindex.first_frag):
+        return -1
+    return p^.qindex.first_frag[sn]
+
+// ── host side ───────────────────────────────────────────────────────────────
+
+// The border boxes of element `n`'s box fragments in the current layout, in
+// document coordinates (an inline split over lines has one per line); empty
+// when it generates no box. No layout is forced. Caller owns.
+ref []base.Rect border_boxes(^Page p, dom.Node n):
+    ref []base.Rect out = #make([]base.Rect, 0)
+    _ = dom.select(p^.dom_id)
+    i32 sn = styled_node(p, n)
+    i32 f = first_fragment(p, sn)
+    for f >= 0:
+        out = #append(out, p^.doc.frags.fragments[f].rect)
+        f = p^.qindex.next_frag[f]
+    return out
+
+// The union of `border_boxes` (document coordinates); false when `n`
+// generates no box.
+bool border_box(^Page p, dom.Node n, ^base.Rect out):
+    ref []base.Rect list = border_boxes(p, n)
+    bool any = #len(list) > 0
+    if any:
+        base.Rect u = list[0]
+        for r in list:
+            u = union_rect(u, r)
+        out^ = u
+    #delete(list)
+    return any
+
+private base.Rect union_rect(base.Rect a, base.Rect b):
+    f32 x0 = a.x if a.x < b.x else b.x
+    f32 y0 = a.y if a.y < b.y else b.y
+    f32 x1 = a.x + a.w if a.x + a.w > b.x + b.w else b.x + b.w
+    f32 y1 = a.y + a.h if a.y + a.h > b.y + b.h else b.y + b.h
+    return base.Rect(x0, y0, x1 - x0, y1 - y0)
+
+// ── the LayoutQueries answers (Page's methods call these) ───────────────────
+
+private ref []dom.Rect q_client_rects(^Page p, dom.Node n):
+    flush_for_query(p)
+    ref []dom.Rect out = #make([]dom.Rect, 0)
+    _ = dom.select(p^.dom_id)
+    i32 sn = styled_node(p, n)
+    i32 f = first_fragment(p, sn)
+    if f < 0:
+        return out
+    ^paint.Placement pl = placement_now(p)
+    for f >= 0:
+        // Where the border box is on screen: scrolled, and through any
+        // transform (its bounding box, as CSSOM View says).
+        base.Rect r = paint.device_rect(pl, &p^.doc.styled.store, f, p^.doc.frags.fragments[f].rect)
+        out = #append(out, dom.Rect(f64(r.x), f64(r.y), f64(r.w), f64(r.h)))
+        f = p^.qindex.next_frag[f]
+    return out
+
+private dom.Viewport q_viewport(^Page p):
+    flush_for_query(p)
+    base.Point s = veneer.viewport_scroll(&p^.doc)
+    return dom.Viewport(f64(p^.viewport.w), f64(p^.viewport.h), f64(s.x), f64(s.y))
+
+// The computed style of styletree node `sn`.
+private computed.ComputedStyle style_of(^Page p, i32 sn):
+    return p^.doc.styled.store.styles[p^.doc.styled.tree.nodes[sn].style]
+
+private bool node_is_tag(^Page p, i32 sn, []const char8 name):
+    lexbor.Node d = p^.doc.styled.tree.nodes[sn].dom
+    if d == nil:
+        return false
+    return lexbor.local_name(lexbor.Node(d)) == name
+
+// The styletree node of the nearest element ancestor of `sn`, or -1.
+private i32 parent_element_node(^Page p, i32 sn):
+    ^styletree.Tree tr = &p^.doc.styled.tree
+    i32 a = tr^.nodes[sn].parent
+    for a >= 0:
+        if tr^.nodes[a].kind == styletree.NodeKind.Element:
+            return a
+        a = tr^.nodes[a].parent
+    return -1
+
+// CSSOM View §7 offsetParent: the nearest ancestor that is positioned (a
+// containing block for absolutely positioned descendants), or <body>, or —
+// for a static element — a table cell or table; -1 (null) for the root,
+// <body>, a fixed-position element, or none found.
+private i32 offset_parent_node(^Page p, i32 sn):
+    if sn == p^.doc.styled.tree.root || node_is_tag(p, sn, "body"):
+        return -1
+    computed.ComputedStyle s = style_of(p, sn)
+    if s.box.position == computed.Position.Fixed:
+        return -1
+    bool is_static = s.box.position == computed.Position.Static
+    i32 a = parent_element_node(p, sn)
+    for a >= 0:
+        computed.ComputedStyle as = style_of(p, a)
+        bool has_box = as.box.display.box == computed.DisplayBox.Normal
+        if has_box && as.box.position != computed.Position.Static:
+            return a
+        if node_is_tag(p, a, "body"):
+            return a
+        if is_static && (node_is_tag(p, a, "td") || node_is_tag(p, a, "th") || node_is_tag(p, a, "table")):
+            return a
+        a = parent_element_node(p, a)
+    return -1
+
+// Whether fragment `f` is (an ancestor chain through `parent` reaches) `of`.
+private bool frag_within(^layout.Layout l, i32 f, i32 of):
+    i32 c = f
+    for c >= 0:
+        if c == of:
+            return true
+        c = l^.fragments[c].parent
+    return false
+
+// The scrolling area of fragment `f` (CSSOM View §6): its padding box
+// united with the border boxes of the fragments and text inside it.
+private base.Rect scrolling_area(^layout.Layout l, i32 f):
+    layout.BoxFragment bf = l^.fragments[f]
+    base.Rect pad = base.inset(bf.rect, bf.border)
+    base.Rect u = pad
+    for i in 0..<#len(l^.fragments):
+        if i32(i) != f && frag_within(l, l^.fragments[i].parent, f):
+            u = union_rect(u, l^.fragments[i].rect)
+    for t in l^.texts:
+        if t.text_len > 0 && frag_within(l, t.parent, f):
+            u = union_rect(u, base.Rect(t.origin.x, t.origin.y - t.ascent, t.width, t.ascent + t.descent))
+    // Overflow to the left of or above the padding box is not scrollable.
+    f32 w = u.x + u.w - pad.x
+    f32 h = u.y + u.h - pad.y
+    return base.Rect(pad.x, pad.y, w if w > pad.w else pad.w, h if h > pad.h else pad.h)
+
+private dom.BoxMetrics q_box_metrics(^Page p, dom.Node n):
+    flush_for_query(p)
+    dom.BoxMetrics m
+    _ = dom.select(p^.dom_id)
+    i32 sn = styled_node(p, n)
+    i32 first = first_fragment(p, sn)
+    if first < 0:
+        return m
+    ^layout.Layout l = &p^.doc.frags
+    m.has_box = true
+    bool is_root = sn == p^.doc.styled.tree.root
+    bool is_body = node_is_tag(p, sn, "body")
+    layout.BoxFragment bf = l^.fragments[first]
+    // offsetWidth/Height: the bounding box of every fragment's border box.
+    base.Rect all = bf.rect
+    i32 f = p^.qindex.next_frag[first]
+    for f >= 0:
+        all = union_rect(all, l^.fragments[f].rect)
+        f = p^.qindex.next_frag[f]
+    m.offset_width = f64(all.w)
+    m.offset_height = f64(all.h)
+    // offsetParent, offsetLeft/Top.
+    i32 op = offset_parent_node(p, sn)
+    if op >= 0:
+        lexbor.Node d = p^.doc.styled.tree.nodes[op].dom
+        if d != nil:
+            m.offset_parent = dom.node_of(lexbor.Node(d))
+    if !is_body:
+        f32 ox = bf.rect.x
+        f32 oy = bf.rect.y
+        // Browsers measure from the document origin when the offsetParent is
+        // a static <body> (CSSOM View's quirk-compatible answer).
+        i32 opf = first_fragment(p, op)
+        if op >= 0 && opf >= 0 && !(node_is_tag(p, op, "body") && style_of(p, op).box.position == computed.Position.Static):
+            layout.BoxFragment pf = l^.fragments[opf]
+            ox -= pf.rect.x + pf.border.left
+            oy -= pf.rect.y + pf.border.top
+        m.offset_left = f64(ox)
+        m.offset_top = f64(oy)
+    // client*: the padding box (overlay scrollbars take no room); 0 for an
+    // inline box; the viewport for the root.
+    bool inline_box = bf.box >= 0 && l^.boxes[bf.box].kind == layout.BoxKind.Inline
+    if is_root:
+        m.client_width = f64(p^.viewport.w)
+        m.client_height = f64(p^.viewport.h)
+    else if !inline_box:
+        m.client_left = f64(bf.border.left)
+        m.client_top = f64(bf.border.top)
+        base.Rect pad = base.inset(bf.rect, bf.border)
+        m.client_width = f64(pad.w)
+        m.client_height = f64(pad.h)
+    // scroll*: the scrolling area; the viewport's for the root.
+    if is_root:
+        base.Size ss = layout.scroll_size(l^.viewport_scroller)
+        base.Point s = veneer.viewport_scroll(&p^.doc)
+        m.scroll_width = f64(ss.w)
+        m.scroll_height = f64(ss.h)
+        m.scroll_left = f64(s.x)
+        m.scroll_top = f64(s.y)
+    else if layout.scroller_of_fragment(l, first) >= 0:
+        base.Size ss = layout.scroll_size(l^.scrollers[layout.scroller_of_fragment(l, first)])
+        base.Point s = veneer.scroll_offset(&p^.doc, p^.doc.styled.tree.nodes[sn].dom)
+        m.scroll_width = f64(ss.w)
+        m.scroll_height = f64(ss.h)
+        m.scroll_left = f64(s.x)
+        m.scroll_top = f64(s.y)
+    else if !inline_box:
+        base.Rect sa = scrolling_area(l, first)
+        m.scroll_width = f64(sa.w)
+        m.scroll_height = f64(sa.h)
+    return m
+
+private ref []char8 q_computed(^Page p, dom.Node n, []const char8 property):
+    flush_for_query(p)
+    _ = dom.select(p^.dom_id)
+    if !p^.is_open || !p^.doc.laid_out:
+        ref []char8 none
+        return none
+    i32 sn = styled_node(p, n)
+    if sn < 0:
+        // Not styled: display: none (itself or an ancestor), or not in the
+        // document. Only `display` is known.
+        ref []char8 out
+        if property == "display" && dom.is_connected(n):
+            return strings.clone("none")
+        return out
+    return resolved_value(p, sn, first_fragment(p, sn), property)

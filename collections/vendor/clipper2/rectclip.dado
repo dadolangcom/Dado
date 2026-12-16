@@ -1,0 +1,1141 @@
+// Rectangle clipping, ported from upstream's clipper.rectclip.h/.cpp (`RectClip64`,
+// `RectClipLines64`) and the `RectClip`/`RectClipLines` convenience functions of
+// clipper.h. It does not use the boolean engine: each path is walked once against the
+// rectangle, its crossings and the corners between them are linked into rings, and the
+// rings are then split and rejoined along the rectangle's edges.
+//
+// The port follows upstream step for step, because the output's vertex order and start
+// are behaviour (the corpus format §5), and they fall out of the exact order in which
+// upstream adds, unlinks and relinks points. The one structural change is memory
+// upstream's `OutPt2` nodes live in a `std::deque` and link by pointer;
+// here they live in one scratch pool (`RcOp`) and link by index, and every list of nodes
+// (the results, the eight edge lists) holds indices, with -1 for upstream's `nullptr`.
+// Pointer-mutation order is upstream's everywhere, including in the places where a stale
+// node (one already unlinked, or already in an edge list) is read again.
+//
+// Where upstream is undefined behaviour the port chooses, and says so:
+//   * `rect_as_path_[4]` (a corner read with `Location::Inside`) is reachable only
+//     after a crossing that `GetLineIntersectPt` misses to rounding (det == 0.0 for
+//     segments whose exact cross products say they cross). The port reads corner
+//     `loc & 3` there instead of reading past the array.
+//   * The same miss can leave upstream going round the rectangle for ever (the
+//     `do … while (prev != loc)` loops, with `loc` Inside). Those loops take at most
+//     five steps whenever upstream's end, so the port stops them at five.
+// No corpus case reaches either (they need coordinate differences past 2^53).
+package clipper2
+
+import "core:runtime"
+
+// ── state ───────────────────────────────────────────────────────────────────
+
+// Upstream's `Location`. The order matters: it is the order of the rectangle's
+// corners in `rect_as_path`, and `rc_start_locs_are_clockwise` counts steps in it.
+private enum u8 RcLoc: (Left, Top, Right, Bottom, Inside)
+
+// Upstream's `OutPt2`: a vertex in a ring of output points. `owner` is the index in
+// `results` of the ring it belongs to, `edge` the edge list it is in (0..7, or -1), and
+// `next`/`prev` are node indices.
+private type RcOp: (Point64 pt, i64 owner, i32 edge, i32 next, i32 prev)
+
+// A list of node indices (upstream's `OutPt2List`, a `std::vector<OutPt2*>`), or of
+// `RcLoc`s widened to i32 (`start_locs_`). `n` is its size; the run behind it only
+// grows, and is reused path after path.
+private type RcList: (ref []i32 items, i64 n)
+
+// Upstream's `RectClip64` members, plus the pool of nodes (its `op_container_`).
+// `oom` is set when a scratch run cannot grow; the entry point then fails with
+// E_OUT_OF_MEMORY, and nothing on the way reads past what was allocated.
+private type RectClipper: (
+    Rect64 rect,
+    [4]Point64 rect_path,
+    Point64 rect_mp,
+    Rect64 path_bounds,
+    ref []RcOp ops,
+    i64 n_ops,
+    RcList results,
+    [8]RcList edges,
+    RcList start_locs,
+    bool oom,
+)
+
+// Sets up the state for `rect` in the current ambient allocator (the caller's scratch).
+private void rc_init(^RectClipper st, Rect64 rect, i64 reserve):
+    st.rect = rect
+    st.rect_path = rect_as_path(rect)
+    st.rect_mp = rect_mid_point(rect)
+    st.path_bounds = invalid_rect64()
+    st.ops = #make([]RcOp, 0)
+    st.n_ops = 0
+    st.results = (#make([]i32, 0), 0)
+    for k in 0..<8:
+        st.edges[k] = (#make([]i32, 0), 0)
+    st.start_locs = (#make([]i32, 0), 0)
+    st.oom = st.ops == nil || st.results.items == nil || st.start_locs.items == nil
+    for k in 0..<8:
+        if st.edges[k].items == nil:
+            st.oom = true
+    if !st.oom && reserve > 0:
+        st.ops = #reserve(st.ops, reserve)
+        st.results.items = #reserve(st.results.items, 16)
+    return
+
+// Upstream's clean-up after every path: the pool, the results, the edges and the start
+// locations are emptied (their runs are kept for the next path).
+private void rc_reset(^RectClipper st):
+    st.n_ops = 0
+    st.results.n = 0
+    for k in 0..<8:
+        st.edges[k].n = 0
+    st.start_locs.n = 0
+    return
+
+// Appends to a list; `false` when out of memory, and then nothing changed.
+private bool rc_push(^RcList l, i32 v):
+    if l.n < #len(l.items):
+        l.items[l.n] = v
+    else: l^.items = #append(l^.items, v)
+    l.n += 1
+    return true
+
+// A new node for `pt` owned by `owner`, linked to nothing yet; -1 when out of memory.
+private i32 rc_new_op(^RectClipper st, Point64 pt, i64 owner):
+    i64 id = st.n_ops
+    RcOp o = (pt, owner, 0 - 1, i32(id), i32(id))
+    if id < #len(st.ops):
+        st.ops[id] = o
+    else:
+        st^.ops = #append(st^.ops, o)
+    st.n_ops = id + 1
+    return i32(id)
+
+// ── locations and intersections ─────────────────────────────────────────────
+
+// `GetLocation(rec, pt, loc)`: where `pt` is, and whether it is off the rectangle's
+// boundary (`false`: on an edge, and `loc` names that edge, tested left, right, top,
+// bottom in upstream's order).
+private (bool off, u8 loc) rc_get_location(Rect64 rec, Point64 pt):
+    if pt.x == rec.left && pt.y >= rec.top && pt.y <= rec.bottom:
+        return (false, RcLoc.Left)
+    if pt.x == rec.right && pt.y >= rec.top && pt.y <= rec.bottom:
+        return (false, RcLoc.Right)
+    if pt.y == rec.top && pt.x >= rec.left && pt.x <= rec.right:
+        return (false, RcLoc.Top)
+    if pt.y == rec.bottom && pt.x >= rec.left && pt.x <= rec.right:
+        return (false, RcLoc.Bottom)
+    if pt.x < rec.left:
+        return (true, RcLoc.Left)
+    if pt.x > rec.right:
+        return (true, RcLoc.Right)
+    if pt.y < rec.top:
+        return (true, RcLoc.Top)
+    if pt.y > rec.bottom:
+        return (true, RcLoc.Bottom)
+    return (true, RcLoc.Inside)
+
+// `GetSegmentIntersection(p1, p2, p3, p4, ip)`. Upstream writes `ip` on some of its
+// `false` paths too (a touching end point that turns out not to lie on the other
+// segment), and callers read it after a `false`, so `ip` is written exactly where
+// upstream writes it.
+private bool rc_segment_intersection(Point64 p1, Point64 p2, Point64 p3, Point64 p4, ^Point64 ip):
+    i32 res1 = cross_product_sign(p1, p3, p4)
+    i32 res2 = cross_product_sign(p2, p3, p4)
+    if res1 == 0:
+        ip^ = p1
+        if res2 == 0:
+            return false // collinear
+        if p1 == p3 || p1 == p4:
+            return true
+        if p3.y == p4.y:
+            return (p1.x > p3.x) == (p1.x < p4.x)
+        return (p1.y > p3.y) == (p1.y < p4.y)
+    if res2 == 0:
+        ip^ = p2
+        if p2 == p3 || p2 == p4:
+            return true
+        if p3.y == p4.y:
+            return (p2.x > p3.x) == (p2.x < p4.x)
+        return (p2.y > p3.y) == (p2.y < p4.y)
+    if (res1 > 0) == (res2 > 0):
+        return false
+    i32 res3 = cross_product_sign(p3, p1, p2)
+    i32 res4 = cross_product_sign(p4, p1, p2)
+    if res3 == 0:
+        ip^ = p3
+        if p3 == p1 || p3 == p2:
+            return true
+        if p1.y == p2.y:
+            return (p3.x > p1.x) == (p3.x < p2.x)
+        return (p3.y > p1.y) == (p3.y < p2.y)
+    if res4 == 0:
+        ip^ = p4
+        if p4 == p1 || p4 == p2:
+            return true
+        if p1.y == p2.y:
+            return (p4.x > p1.x) == (p4.x < p2.x)
+        return (p4.y > p1.y) == (p4.y < p2.y)
+    if (res3 > 0) == (res4 > 0):
+        return false
+    // the segments must intersect to get here; upstream leaves `ip` alone when
+    // GetLineIntersectPt answers false (parallel to rounding)
+    (bool ok, Point64 q) = get_line_intersect_pt(p1, p2, p3, p4)
+    if ok:
+        ip^ = q
+    return ok
+
+// `GetIntersection(rectPath, p, p2, loc, ip)`: the crossing of p–p2 with the
+// rectangle's boundary nearest `p`, trying the edges `loc` makes likely first. `loc`
+// changes only on `true`.
+private bool rc_get_intersection([4]Point64 rp, Point64 p, Point64 p2, ^u8 loc, ^Point64 ip):
+    switch loc^:
+        case RcLoc.Left:
+            if rc_segment_intersection(p, p2, rp[0], rp[3], ip):
+                return true
+            if p.y < rp[0].y && rc_segment_intersection(p, p2, rp[0], rp[1], ip):
+                loc^ = RcLoc.Top
+                return true
+            if rc_segment_intersection(p, p2, rp[2], rp[3], ip):
+                loc^ = RcLoc.Bottom
+                return true
+            return false
+        case RcLoc.Top:
+            if rc_segment_intersection(p, p2, rp[0], rp[1], ip):
+                return true
+            if p.x < rp[0].x && rc_segment_intersection(p, p2, rp[0], rp[3], ip):
+                loc^ = RcLoc.Left
+                return true
+            if rc_segment_intersection(p, p2, rp[1], rp[2], ip):
+                loc^ = RcLoc.Right
+                return true
+            return false
+        case RcLoc.Right:
+            if rc_segment_intersection(p, p2, rp[1], rp[2], ip):
+                return true
+            if p.y < rp[1].y && rc_segment_intersection(p, p2, rp[0], rp[1], ip):
+                loc^ = RcLoc.Top
+                return true
+            if rc_segment_intersection(p, p2, rp[2], rp[3], ip):
+                loc^ = RcLoc.Bottom
+                return true
+            return false
+        case RcLoc.Bottom:
+            if rc_segment_intersection(p, p2, rp[2], rp[3], ip):
+                return true
+            if p.x < rp[3].x && rc_segment_intersection(p, p2, rp[0], rp[3], ip):
+                loc^ = RcLoc.Left
+                return true
+            if rc_segment_intersection(p, p2, rp[1], rp[2], ip):
+                loc^ = RcLoc.Right
+                return true
+            return false
+        case RcLoc.Inside:
+            return rc_get_intersection_inside(rp, p, p2, loc, ip)
+        else:
+            return rc_get_intersection_inside(rp, p, p2, loc, ip)
+
+// `GetIntersection`'s `default:` arm (loc == Inside): the four edges in turn.
+private bool rc_get_intersection_inside([4]Point64 rp, Point64 p, Point64 p2, ^u8 loc, ^Point64 ip):
+    if rc_segment_intersection(p, p2, rp[0], rp[3], ip):
+        loc^ = RcLoc.Left
+        return true
+    if rc_segment_intersection(p, p2, rp[0], rp[1], ip):
+        loc^ = RcLoc.Top
+        return true
+    if rc_segment_intersection(p, p2, rp[1], rp[2], ip):
+        loc^ = RcLoc.Right
+        return true
+    if rc_segment_intersection(p, p2, rp[2], rp[3], ip):
+        loc^ = RcLoc.Bottom
+        return true
+    return false
+
+// `GetAdjacentLocation(loc, isClockwise)`: the next edge round the rectangle.
+private u8 rc_adjacent(u8 loc, bool clockwise):
+    u8 delta = 1 if clockwise else 3
+    return (loc + delta) % 4
+
+// `HeadingClockwise(prev, curr)`.
+private bool rc_heading_clockwise(u8 prev, u8 curr):
+    return (prev + 1) % 4 == curr
+
+// `AreOpposites(prev, curr)`.
+private bool rc_are_opposites(u8 prev, u8 curr):
+    i32 d = i32(prev) - i32(curr)
+    return d == 2 || d == 0 - 2
+
+// `IsClockwise(prev, curr, prev_pt, curr_pt, rect_mp)`.
+private bool rc_is_clockwise(u8 prev, u8 curr, Point64 prev_pt, Point64 curr_pt, Point64 rect_mp):
+    if rc_are_opposites(prev, curr):
+        return cross_product_sign(prev_pt, rect_mp, curr_pt) < 0
+    return rc_heading_clockwise(prev, curr)
+
+// `GetEdgesForPt(pt, rec)`: bit 1 left, 2 top, 4 right, 8 bottom.
+private u32 rc_edges_for_pt(Point64 pt, Rect64 rec):
+    u32 result = 0
+    if pt.x == rec.left:
+        result = 1
+    else if pt.x == rec.right:
+        result = 4
+    if pt.y == rec.top:
+        result += 2
+    else if pt.y == rec.bottom:
+        result += 8
+    return result
+
+// `IsHeadingClockwise(pt1, pt2, edgeIdx)`.
+private bool rc_is_heading_clockwise(Point64 pt1, Point64 pt2, i32 edge_idx):
+    switch edge_idx:
+        case 0:
+            return pt2.y < pt1.y
+        case 1:
+            return pt2.x > pt1.x
+        case 2:
+            return pt2.y > pt1.y
+        else:
+            return pt2.x < pt1.x
+
+// `StartLocsAreClockwise(startlocs)`.
+private bool rc_start_locs_are_clockwise(^RcList locs):
+    i32 result = 0
+    for i in 1..<locs.n:
+        i32 d = locs.items[i] - locs.items[i - 1]
+        switch d:
+            case 0 - 1, 3:
+                result -= 1
+            case 1, 0 - 3:
+                result += 1
+            else:
+                pass
+    return result > 0
+
+// `Path1ContainsPath2(path1, path2)`, for path2 the rectangle.
+private bool rc_path1_contains_path2([]Point64 path1, [4]Point64 path2):
+    i32 io_count = 0
+    for pt in path2:
+        PointInPolygonResult pip = point_in_polygon(pt, path1)
+        if pip == PointInPolygonResult.IsOutside:
+            io_count += 1
+        else if pip == PointInPolygonResult.IsInside:
+            io_count -= 1
+        else:
+            continue
+        if io_count > 1 || io_count < 0 - 1:
+            break
+    return io_count <= 0
+
+// ── building rings ──────────────────────────────────────────────────────────
+
+// `Add(pt, start_new)`: appends `pt` to the newest ring (unless it repeats that ring's
+// last point), or starts a new ring. A new ring's node keeps upstream's default owner,
+// 0, whatever its index in `results`.
+private void rc_add(^RectClipper st, Point64 pt, bool start_new = false):
+    i64 curr = st.results.n
+    if curr == 0 || start_new:
+        i32 id = rc_new_op(st, pt, 0)
+        if id < 0:
+            return
+        if !rc_push(&st.results, id):
+            st.oom = true
+        return
+    curr -= 1
+    i32 prev_op = st.results.items[curr]
+    if st.ops[prev_op].pt == pt:
+        return
+    i32 id = rc_new_op(st, pt, curr)
+    if id < 0:
+        return
+    i32 nx = st.ops[prev_op].next
+    st.ops[id].next = nx
+    st.ops[nx].prev = id
+    st.ops[prev_op].next = id
+    st.ops[id].prev = prev_op
+    st.results.items[curr] = id
+    return
+
+// The corner at `loc`. `loc` is a corner index 0..3 wherever upstream is defined; see
+// the file's head for the `& 3`.
+private Point64 rc_corner(^RectClipper st, u8 loc):
+    return st.rect_path[loc & 3]
+
+// `AddCorner(prev, curr)`: the corner between two adjacent edges.
+private void rc_add_corner(^RectClipper st, u8 prev, u8 curr):
+    if rc_heading_clockwise(prev, curr):
+        rc_add(st, rc_corner(st, prev))
+    else:
+        rc_add(st, rc_corner(st, curr))
+    return
+
+// `AddCorner(loc&, isClockwise)`: the next corner round from `loc`, which moves on.
+private void rc_add_corner_step(^RectClipper st, ^u8 loc, bool clockwise):
+    if clockwise:
+        rc_add(st, rc_corner(st, loc^))
+        loc^ = rc_adjacent(loc^, true)
+    else:
+        loc^ = rc_adjacent(loc^, false)
+        rc_add(st, rc_corner(st, loc^))
+    return
+
+// `do { AddCorner(prev, clockwise); } while (prev != to);`, stopped after five steps
+// (see the file's head).
+private void rc_add_corners_to(^RectClipper st, ^u8 prev, u8 to, bool clockwise):
+    for _ in 0..<5:
+        rc_add_corner_step(st, prev, clockwise)
+        if prev^ == to:
+            break
+    return
+
+// `AddToEdge(edge, op)`: a node joins at most one edge list.
+private void rc_add_to_edge(^RectClipper st, i32 edge, i32 op):
+    if st.ops[op].edge >= 0:
+        return
+    st.ops[op].edge = edge
+    if !rc_push(&st.edges[edge], op):
+        st.oom = true
+    return
+
+// `UncoupleEdge(op)`: takes a node out of its edge list (its slot becomes -1).
+private void rc_uncouple_edge(^RectClipper st, i32 op):
+    i32 e = st.ops[op].edge
+    if e < 0:
+        return
+    for i in 0..<st.edges[e].n:
+        if st.edges[e].items[i] == op:
+            st.edges[e].items[i] = 0 - 1
+            break
+    st.ops[op].edge = 0 - 1
+    return
+
+// `SetNewOwner(op, new_idx)`: the whole ring of `op` now belongs to `new_idx`.
+private void rc_set_new_owner(^RectClipper st, i32 op, i64 new_idx):
+    st.ops[op].owner = new_idx
+    i32 op2 = st.ops[op].next
+    for op2 != op:
+        st.ops[op2].owner = new_idx
+        op2 = st.ops[op2].next
+    return
+
+// `UnlinkOpBack(op)`: takes `op` out of its ring and answers its prev, or -1 when it
+// was alone. (`op` keeps its own links, as upstream's does.)
+private i32 rc_unlink_op_back(^RectClipper st, i32 op):
+    i32 nx = st.ops[op].next
+    if nx == op:
+        return 0 - 1
+    i32 pv = st.ops[op].prev
+    st.ops[pv].next = nx
+    st.ops[nx].prev = pv
+    return pv
+
+// `UnlinkOp(op)`: as `rc_unlink_op_back`, answering its next.
+private i32 rc_unlink_op(^RectClipper st, i32 op):
+    i32 nx = st.ops[op].next
+    if nx == op:
+        return 0 - 1
+    i32 pv = st.ops[op].prev
+    st.ops[pv].next = nx
+    st.ops[nx].prev = pv
+    return nx
+
+// ── walking a path ──────────────────────────────────────────────────────────
+
+// `GetNextLocation(path, loc, i, highI)`: moves `i` past the vertices that stay where
+// `loc` says, and sets `loc` for the vertex it stops at. Inside, each vertex passed
+// is added to the output.
+private void rc_get_next_location(^RectClipper st, []Point64 path, ^u8 loc, ^i64 i, i64 high):
+    Rect64 r = st.rect
+    switch loc^:
+        case RcLoc.Left:
+            for i^ <= high && path[i^].x <= r.left:
+                i^ += 1
+            if i^ > high:
+                return
+            if path[i^].x >= r.right:
+                loc^ = RcLoc.Right
+            else if path[i^].y <= r.top:
+                loc^ = RcLoc.Top
+            else if path[i^].y >= r.bottom:
+                loc^ = RcLoc.Bottom
+            else:
+                loc^ = RcLoc.Inside
+        case RcLoc.Top:
+            for i^ <= high && path[i^].y <= r.top:
+                i^ += 1
+            if i^ > high:
+                return
+            if path[i^].y >= r.bottom:
+                loc^ = RcLoc.Bottom
+            else if path[i^].x <= r.left:
+                loc^ = RcLoc.Left
+            else if path[i^].x >= r.right:
+                loc^ = RcLoc.Right
+            else:
+                loc^ = RcLoc.Inside
+        case RcLoc.Right:
+            for i^ <= high && path[i^].x >= r.right:
+                i^ += 1
+            if i^ > high:
+                return
+            if path[i^].x <= r.left:
+                loc^ = RcLoc.Left
+            else if path[i^].y <= r.top:
+                loc^ = RcLoc.Top
+            else if path[i^].y >= r.bottom:
+                loc^ = RcLoc.Bottom
+            else:
+                loc^ = RcLoc.Inside
+        case RcLoc.Bottom:
+            for i^ <= high && path[i^].y >= r.bottom:
+                i^ += 1
+            if i^ > high:
+                return
+            if path[i^].y <= r.top:
+                loc^ = RcLoc.Top
+            else if path[i^].x <= r.left:
+                loc^ = RcLoc.Left
+            else if path[i^].x >= r.right:
+                loc^ = RcLoc.Right
+            else:
+                loc^ = RcLoc.Inside
+        case RcLoc.Inside:
+            for i^ <= high:
+                Point64 q = path[i^]
+                if q.x < r.left:
+                    loc^ = RcLoc.Left
+                else if q.x > r.right:
+                    loc^ = RcLoc.Right
+                else if q.y > r.bottom:
+                    loc^ = RcLoc.Bottom
+                else if q.y < r.top:
+                    loc^ = RcLoc.Top
+                else:
+                    rc_add(st, q)
+                    i^ += 1
+                    continue
+                break
+        else:
+            pass
+    return
+
+// `RectClip64::ExecuteInternal(path)`: one closed path, into rings.
+private void rc_execute_internal(^RectClipper st, []Point64 path):
+    i64 n = #len(path)
+    if n < 1:
+        return
+    i64 high = n - 1
+    u8 prev = RcLoc.Inside
+    u8 loc = RcLoc.Inside
+    u8 crossing_loc = RcLoc.Inside
+    u8 first_cross = RcLoc.Inside
+    (bool off, u8 l0) = rc_get_location(st.rect, path[high])
+    loc = l0
+    if !off:
+        i64 k = high
+        for k > 0:
+            (bool off2, u8 lp) = rc_get_location(st.rect, path[k - 1])
+            prev = lp
+            if off2:
+                break
+            k -= 1
+        if k == 0:
+            // all of the path must be on the rectangle
+            for q in path:
+                rc_add(st, q)
+            return
+        if prev == RcLoc.Inside:
+            loc = RcLoc.Inside
+    u8 starting_loc = loc
+
+    i64 i = 0
+    for i <= high:
+        prev = loc
+        u8 crossing_prev = crossing_loc
+        rc_get_next_location(st, path, &loc, &i, high)
+        if i > high:
+            break
+        Point64 ip = (0, 0)
+        Point64 ip2 = (0, 0)
+        // (an `if` statement, not `a if c else b`)
+        Point64 prev_pt = path[high]
+        if i > 0:
+            prev_pt = path[i - 1]
+        crossing_loc = loc
+        if !rc_get_intersection(st.rect_path, path[i], prev_pt, &crossing_loc, &ip):
+            // still outside
+            if crossing_prev == RcLoc.Inside:
+                bool cw = rc_is_clockwise(prev, loc, prev_pt, path[i], st.rect_mp)
+                for _ in 0..<5:
+                    if !rc_push(&st.start_locs, i32(prev)):
+                        st.oom = true
+                    prev = rc_adjacent(prev, cw)
+                    if prev == loc:
+                        break
+                crossing_loc = crossing_prev // still not crossed
+            else if prev != RcLoc.Inside && prev != loc:
+                bool cw = rc_is_clockwise(prev, loc, prev_pt, path[i], st.rect_mp)
+                rc_add_corners_to(st, &prev, loc, cw)
+            i += 1
+            continue
+
+        // crossing the rectangle's boundary
+        if loc == RcLoc.Inside:
+            // entering
+            if first_cross == RcLoc.Inside:
+                first_cross = crossing_loc
+                if !rc_push(&st.start_locs, i32(prev)):
+                    st.oom = true
+            else if prev != crossing_loc:
+                bool cw = rc_is_clockwise(prev, crossing_loc, prev_pt, path[i], st.rect_mp)
+                rc_add_corners_to(st, &prev, crossing_loc, cw)
+        else if prev != RcLoc.Inside:
+            // passing right through: `ip` is the second crossing, `ip2` the first
+            loc = prev
+            _ = rc_get_intersection(st.rect_path, prev_pt, path[i], &loc, &ip2)
+            if crossing_prev != RcLoc.Inside && crossing_prev != loc:
+                rc_add_corner(st, crossing_prev, loc)
+            if first_cross == RcLoc.Inside:
+                first_cross = loc
+                if !rc_push(&st.start_locs, i32(prev)):
+                    st.oom = true
+            loc = crossing_loc
+            rc_add(st, ip2)
+            if ip == ip2:
+                // path[i] is very likely on the rectangle
+                (bool _, u8 lq) = rc_get_location(st.rect, path[i])
+                loc = lq
+                rc_add_corner(st, crossing_loc, loc)
+                crossing_loc = loc
+                continue
+        else:
+            // exiting
+            loc = crossing_loc
+            if first_cross == RcLoc.Inside:
+                first_cross = crossing_loc
+        rc_add(st, ip)
+
+    if st.oom:
+        return
+    if first_cross == RcLoc.Inside:
+        // the path never crosses: outside the rectangle, it may still contain it
+        if starting_loc != RcLoc.Inside:
+            if rect_contains_rect(st.path_bounds, st.rect) && rc_path1_contains_path2(path, st.rect_path):
+                bool is_clockwise_path = rc_start_locs_are_clockwise(&st.start_locs)
+                for j in 0..<4:
+                    i64 k = j if is_clockwise_path else 3 - j // reverses the result path
+                    rc_add(st, st.rect_path[k])
+                    if st.oom:
+                        return
+                    // we may well need to do some splitting later
+                    rc_add_to_edge(st, i32(k * 2), st.results.items[0])
+    else if loc != RcLoc.Inside && (loc != first_cross || st.start_locs.n > 2):
+        if st.start_locs.n > 0:
+            prev = loc
+            for k in 0..<st.start_locs.n:
+                u8 loc2 = u8(st.start_locs.items[k])
+                if prev == loc2:
+                    continue
+                rc_add_corner_step(st, &prev, rc_heading_clockwise(prev, loc2))
+                prev = loc2
+            loc = prev
+        if loc != first_cross:
+            rc_add_corner_step(st, &loc, rc_heading_clockwise(loc, first_cross))
+    return
+
+// `RectClip64::CheckEdges()`: drops collinear vertices from every ring, and files
+// each vertex on the rectangle under the edge (and direction) it runs along.
+private void rc_check_edges(^RectClipper st):
+    for i in 0..<st.results.n:
+        i32 op = st.results.items[i]
+        if op < 0:
+            continue
+        i32 op2 = op
+        for:
+            RcOp o2 = st.ops[op2]
+            if is_collinear(st.ops[o2.prev].pt, o2.pt, st.ops[o2.next].pt):
+                if op2 == op:
+                    op2 = rc_unlink_op_back(st, op2)
+                    if op2 < 0:
+                        break
+                    op = st.ops[op2].prev
+                else:
+                    op2 = rc_unlink_op_back(st, op2)
+                    if op2 < 0:
+                        break
+            else:
+                op2 = o2.next
+            if op2 == op:
+                break
+        if op2 < 0:
+            st.results.items[i] = 0 - 1
+            continue
+        st.results.items[i] = op // safety first
+
+        u32 edge_set1 = rc_edges_for_pt(st.ops[st.ops[op].prev].pt, st.rect)
+        op2 = op
+        for:
+            u32 edge_set2 = rc_edges_for_pt(st.ops[op2].pt, st.rect)
+            if edge_set2 != 0 && st.ops[op2].edge < 0:
+                u32 combined = edge_set1 & edge_set2
+                for j in 0..<4:
+                    if combined & (u32(1) << j) != 0:
+                        if rc_is_heading_clockwise(st.ops[st.ops[op2].prev].pt, st.ops[op2].pt, i32(j)):
+                            rc_add_to_edge(st, i32(j * 2), op2)
+                        else:
+                            rc_add_to_edge(st, i32(j * 2 + 1), op2)
+            edge_set1 = edge_set2
+            op2 = st.ops[op2].next
+            if op2 == op:
+                break
+    return
+
+// `HasHorzOverlap` / `HasVertOverlap` on the axis `horz` names.
+private bool rc_has_overlap(bool horz, Point64 a1, Point64 b1, Point64 a2, Point64 b2):
+    if horz:
+        return a1.x < b2.x && b1.x > a2.x
+    return a1.y < b2.y && b1.y > a2.y
+
+// Whether list entry `op` is empty or a node whose ring has at most two nodes
+// (upstream's `!op || op->next == op->prev`).
+private bool rc_is_spent(^RectClipper st, i32 op):
+    return op < 0 || st.ops[op].next == st.ops[op].prev
+
+// `RectClip64::TidyEdges(idx, cw, ccw)`: where two rings run along edge `idx` in
+// opposite directions and overlap, splits a ring in two or joins two into one.
+private void rc_tidy_edges(^RectClipper st, i32 idx):
+    i32 ci = idx * 2
+    i32 cci = idx * 2 + 1
+    if st.edges[cci].n == 0:
+        return
+    bool is_horz = idx == 1 || idx == 3
+    bool cw_is_toward_larger = idx == 1 || idx == 2
+    i64 i = 0
+    i64 j = 0
+    for i < st.edges[ci].n:
+        if rc_is_spent(st, st.edges[ci].items[i]):
+            st.edges[ci].items[i] = 0 - 1
+            i += 1
+            j = 0
+            continue
+
+        i64 j_lim = st.edges[cci].n
+        for j < j_lim && rc_is_spent(st, st.edges[cci].items[j]):
+            j += 1
+        if j == j_lim:
+            i += 1
+            j = 0
+            continue
+
+        i32 cwi = st.edges[ci].items[i]
+        i32 ccwj = st.edges[cci].items[j]
+        i32 p1 = 0
+        i32 p1a = 0
+        i32 p2 = 0
+        i32 p2a = 0
+        if cw_is_toward_larger:
+            // p1 >>>> p1a;
+            // p2 <<<< p2a;
+            p1 = st.ops[cwi].prev
+            p1a = cwi
+            p2 = ccwj
+            p2a = st.ops[ccwj].prev
+        else:
+            // p1 <<<< p1a;
+            // p2 >>>> p2a;
+            p1 = cwi
+            p1a = st.ops[cwi].prev
+            p2 = st.ops[ccwj].prev
+            p2a = ccwj
+
+        if !rc_has_overlap(is_horz, st.ops[p1].pt, st.ops[p1a].pt, st.ops[p2].pt, st.ops[p2a].pt):
+            j += 1
+            continue
+
+        // splitting or rejoining
+        bool is_rejoining = st.ops[cwi].owner != st.ops[ccwj].owner
+        if is_rejoining:
+            st.results.items[st.ops[p2].owner] = 0 - 1
+            rc_set_new_owner(st, p2, st.ops[p1].owner)
+
+        if cw_is_toward_larger:
+            // p1 >> | >> p1a;
+            // p2 << | << p2a;
+            st.ops[p1].next = p2
+            st.ops[p2].prev = p1
+            st.ops[p1a].prev = p2a
+            st.ops[p2a].next = p1a
+        else:
+            // p1 << | << p1a;
+            // p2 >> | >> p2a;
+            st.ops[p1].prev = p2
+            st.ops[p2].next = p1
+            st.ops[p1a].next = p2a
+            st.ops[p2a].prev = p1a
+
+        if !is_rejoining:
+            i64 new_idx = st.results.n
+            if !rc_push(&st.results, p1a):
+                st.oom = true
+                return
+            rc_set_new_owner(st, p1a, new_idx)
+
+        i32 op = p1
+        i32 op2 = p2a
+        if cw_is_toward_larger:
+            op = p2
+            op2 = p1a
+        st.results.items[st.ops[op].owner] = op
+        st.results.items[st.ops[op2].owner] = op2
+
+        // and now lots of work to get ready for the next loop
+        RcOp o = st.ops[op]
+        RcOp o2 = st.ops[op2]
+        Point64 o_prev = st.ops[o.prev].pt
+        Point64 o2_prev = st.ops[o2.prev].pt
+        bool op_is_larger = o.pt.x > o_prev.x if is_horz else o.pt.y > o_prev.y
+        bool op2_is_larger = o2.pt.x > o2_prev.x if is_horz else o2.pt.y > o2_prev.y
+
+        if o.next == o.prev || o.pt == o_prev:
+            if op2_is_larger == cw_is_toward_larger:
+                st.edges[ci].items[i] = op2
+                st.edges[cci].items[j] = 0 - 1
+                j += 1
+            else:
+                st.edges[cci].items[j] = op2
+                st.edges[ci].items[i] = 0 - 1
+                i += 1
+        else if o2.next == o2.prev || o2.pt == o2_prev:
+            if op_is_larger == cw_is_toward_larger:
+                st.edges[ci].items[i] = op
+                st.edges[cci].items[j] = 0 - 1
+                j += 1
+            else:
+                st.edges[cci].items[j] = op
+                st.edges[ci].items[i] = 0 - 1
+                i += 1
+        else if op_is_larger == op2_is_larger:
+            if op_is_larger == cw_is_toward_larger:
+                st.edges[ci].items[i] = op
+                rc_uncouple_edge(st, op2)
+                rc_add_to_edge(st, ci, op2)
+                st.edges[cci].items[j] = 0 - 1
+                j += 1
+            else:
+                st.edges[ci].items[i] = 0 - 1
+                i += 1
+                st.edges[cci].items[j] = op2
+                rc_uncouple_edge(st, op)
+                rc_add_to_edge(st, cci, op)
+                j = 0
+        else:
+            if op_is_larger == cw_is_toward_larger:
+                st.edges[ci].items[i] = op
+            else:
+                st.edges[cci].items[j] = op
+            if op2_is_larger == cw_is_toward_larger:
+                st.edges[ci].items[i] = op2
+            else:
+                st.edges[cci].items[j] = op2
+        if st.oom:
+            return
+    return
+
+// `RectClip64::GetPath(op)`: ring `k` of the results, less its collinear vertices,
+// appended to `out` through the fill `f` (result.dado; nothing for a ring of fewer than
+// three). `false` when out of memory.
+private bool rc_get_path(^RectClipper st, i64 k, ^PathSet64 out, ^Fill f):
+    i32 op = st.results.items[k]
+    if op < 0 || st.ops[op].next == st.ops[op].prev:
+        return true
+    i32 op2 = st.ops[op].next
+    for op2 >= 0 && op2 != op:
+        RcOp o2 = st.ops[op2]
+        if is_collinear(st.ops[o2.prev].pt, o2.pt, st.ops[o2.next].pt):
+            op = o2.prev
+            op2 = rc_unlink_op(st, op2)
+        else:
+            op2 = o2.next
+    if op2 < 0:
+        return true
+    op = op2
+    if !fill_point(out, f, st.ops[op].pt):
+        return false
+    op2 = st.ops[op].next
+    for op2 != op:
+        if !fill_point(out, f, st.ops[op2].pt):
+            return false
+        op2 = st.ops[op2].next
+    return fill_end(out, f)
+
+// `RectClip64::Execute(paths)`, appending to `out` through `f`. `false` when out of
+// memory.
+private bool rc_execute(^RectClipper st, Paths64 paths, ^PathSet64 out, ^Fill f):
+    if rect_is_empty(st.rect):
+        return true
+    for pi in 0..<count(paths):
+        []Point64 p = path(paths, pi)
+        if #len(p) < 3:
+            continue
+        st.path_bounds = path_bounds(p)
+        if !rect_intersects(st.rect, st.path_bounds):
+            continue // the path must be completely outside the rectangle
+        if rect_contains_rect(st.rect, st.path_bounds):
+            // the path must be completely inside the rectangle
+            if !fill_path(out, f, p):
+                return false
+            continue
+        rc_execute_internal(st, p)
+        if !st.oom:
+            rc_check_edges(st)
+        for k in 0..<4:
+            if !st.oom:
+                rc_tidy_edges(st, i32(k))
+        if st.oom:
+            return false
+        for k in 0..<st.results.n:
+            if !rc_get_path(st, k, out, f):
+                return false
+        rc_reset(st)
+    return true
+
+// ── lines ───────────────────────────────────────────────────────────────────
+
+// `RectClipLines64::ExecuteInternal(path)`: one open path, into runs (each a ring
+// whose newest node is its end, so its `next` is its start).
+private void rc_execute_internal_lines(^RectClipper st, []Point64 path):
+    i64 n = #len(path)
+    if rect_is_empty(st.rect) || n < 2:
+        return
+    i64 i = 1
+    i64 high = n - 1
+    u8 prev = RcLoc.Inside
+    (bool off, u8 l0) = rc_get_location(st.rect, path[0])
+    u8 loc = l0
+    if !off:
+        for i <= high:
+            (bool off2, u8 lp) = rc_get_location(st.rect, path[i])
+            prev = lp
+            if off2:
+                break
+            i += 1
+        if i > high:
+            // all of the path must be on the rectangle
+            for q in path:
+                rc_add(st, q)
+            return
+        if prev == RcLoc.Inside:
+            loc = RcLoc.Inside
+        i = 1
+    if loc == RcLoc.Inside:
+        rc_add(st, path[0])
+
+    for i <= high:
+        prev = loc
+        rc_get_next_location(st, path, &loc, &i, high)
+        if i > high:
+            break
+        Point64 ip = (0, 0)
+        Point64 ip2 = (0, 0)
+        Point64 prev_pt = path[i - 1]
+        u8 crossing_loc = loc
+        if !rc_get_intersection(st.rect_path, path[i], prev_pt, &crossing_loc, &ip):
+            // still outside
+            i += 1
+            continue
+        // crossing the rectangle's boundary
+        if loc == RcLoc.Inside:
+            // entering
+            rc_add(st, ip, true)
+        else if prev != RcLoc.Inside:
+            // passing right through: `ip` is the second crossing, `ip2` the first
+            crossing_loc = prev
+            _ = rc_get_intersection(st.rect_path, prev_pt, path[i], &crossing_loc, &ip2)
+            rc_add(st, ip2, true)
+            rc_add(st, ip)
+        else:
+            // exiting
+            rc_add(st, ip)
+    return
+
+// `RectClipLines64::GetPath(op)`: run `k`, from its start, appended to `out` through `f`.
+private bool rc_get_path_lines(^RectClipper st, i64 k, ^PathSet64 out, ^Fill f):
+    i32 op = st.results.items[k]
+    if op < 0 || op == st.ops[op].next:
+        return true
+    op = st.ops[op].next // the run's start
+    if !fill_point(out, f, st.ops[op].pt):
+        return false
+    i32 op2 = st.ops[op].next
+    for op2 != op:
+        if !fill_point(out, f, st.ops[op2].pt):
+            return false
+        op2 = st.ops[op2].next
+    return fill_end(out, f)
+
+// `RectClipLines64::Execute(paths)`, appending to `out` through `f`. `false` when out
+// of memory.
+private bool rc_execute_lines(^RectClipper st, Paths64 paths, ^PathSet64 out, ^Fill f):
+    if rect_is_empty(st.rect):
+        return true
+    for pi in 0..<count(paths):
+        []Point64 p = path(paths, pi)
+        if !rect_intersects(st.rect, path_bounds(p)):
+            continue
+        rc_execute_internal_lines(st, p)
+        if st.oom:
+            return false
+        for k in 0..<st.results.n:
+            if !rc_get_path_lines(st, k, out, f):
+                return false
+        rc_reset(st)
+    return true
+
+// ── entry points ────────────────────────────────────────────────────────────
+
+// The longest path in a view, for the node pool's first reservation.
+private i64 rc_longest(Paths64 paths):
+    i64 m = 0
+    for i in 0..<count(paths):
+        i64 n = path_len(paths, i)
+        if n > m:
+            m = n
+    return m
+
+// Clips `paths` (closed, or open when `lines`) to `rect`, appending to `out` through
+// `f`, with the working state in the ambient allocator (no frame of its own). `false`
+// when out of memory.
+private bool rc_clip_run(^PathSet64 out, ^Fill f, Rect64 rect, Paths64 paths, bool lines):
+    RectClipper st
+    rc_init(&st, rect, 2 * rc_longest(paths) + 16)
+    if st.oom:
+        return false
+    if lines:
+        return rc_execute_lines(&st, paths, out, f)
+    return rc_execute(&st, paths, out, f)
+
+// The result rule's fill (result.dado): `rc_clip_run` in a scratch frame of its own,
+// appending to `out` within its capacity and spilling the rest, the spill handed out of
+// the frame. Answers 0 or E_OUT_OF_MEMORY, and the fill.
+private (i32 code, Fill fill) rc_fill(^PathSet64 out, Rect64 rect, Paths64 paths, bool lines):
+    Fill f = fill_fixed()
+    Fill none = fill_fixed()
+    bool ran = rc_clip_run(out, &f, rect, paths, lines) using runtime.enter_temp()
+    i32 code = 0 if ran else E_OUT_OF_MEMORY
+    if !close_fill_frame(&f, &none) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, f)
+
+// Both 64-bit forms: reserve an estimate, fill, and take the spill.
+private !PathSet64 rc_clip64(Rect64 rect, Paths64 paths, bool lines):
+    i64 np = est_pts(#len(paths.pts), RECT_EST)
+    try PathSet64 out = new_set(Point64, np, est_paths(count(paths), np, 2 if lines else 3))
+    if rect_is_empty(rect) || count(paths) == 0:
+        return out
+    owner_frame()
+    (i32 code, Fill f) = rc_fill(&out, rect, paths, lines)
+    bool drew = false
+    if code == 0:
+        code = take_spill(&out, &f, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy(&out)
+        fail code
+    return out
+
+// The multiple of its input a rect clip reserves: its solution is its input plus the
+// rectangle's corners, less what is cut away.
+private const i64 RECT_EST = 2
+
+// `paths.rect_clip(rect)`: upstream's `RectClip(rect, paths)`, a method of the paths
+// clipped (`Paths64`; `PathsD` has the real form below): the intersection of
+// each closed path with `rect`, far faster than a boolean intersection. Each path is
+// clipped on its own (paths are not unioned first, so overlapping paths give
+// overlapping results, and a path may give several). A path of fewer than 3
+// vertices, or wholly outside `rect`, gives nothing; one wholly inside comes back
+// as it is. An empty or inverted `rect` gives nothing. The result is in the
+// caller's ambient allocator. Fails only with `E_OUT_OF_MEMORY`.
+private !PathSet64 rect_clip(Rect64 rect, Paths64 paths):
+    try PathSet64 out = rc_clip64(rect, paths, false)
+    return out
+
+// `lines.rect_clip_lines(rect)`: upstream's `RectClipLines(rect, lines)`, each path
+// read as an open line and cut to the parts inside `rect` (its boundary included),
+// each part running in the line's own direction. A line of fewer than 2 vertices
+// gives nothing. Fails only with `E_OUT_OF_MEMORY`.
+private !PathSet64 rect_clip_lines(Rect64 rect, Paths64 paths):
+    try PathSet64 out = rc_clip64(rect, paths, true)
+    return out
+
+// `paths.rect_clip(rect, precision = 2)` on a `PathsD`, with a `RectD`: upstream's
+// `RectClip(RectD, PathsD, precision)`. The rectangle and the paths are scaled by
+// `10^precision` and rounded half away from zero, clipped as `rect_clip` does, and
+// scaled back by `1 / 10^precision`. An empty `rect` or no paths gives nothing (before
+// any check). Upstream reports its errors by exception here, and the port fails with
+// them: a `precision` outside ±8 fails with `E_PRECISION`, and a path coordinate that
+// scales past ±`MAX_COORD` with `E_RANGE` (upstream built without exceptions answers
+// an empty result instead). Otherwise fails only with `E_OUT_OF_MEMORY`.
+private !PathSetD rect_clip_d(RectD rect, PathsD paths, i32 precision = 2):
+    try PathSetD out = rc_clip_d(rect, paths, precision, false)
+    return out
+
+// `lines.rect_clip_lines(rect, precision = 2)` on a `PathsD`: upstream's
+// `RectClipLines(RectD, PathsD, precision)`, which is `rect_clip_lines` scaled as
+// the real `rect_clip` is, with the same failures.
+private !PathSetD rect_clip_lines_d(RectD rect, PathsD paths, i32 precision = 2):
+    try PathSetD out = rc_clip_d(rect, paths, precision, true)
+    return out
+
+// The body of both D forms, upstream's order of checks: empty input first, then the
+// precision, then the scaled rectangle and the paths' range. The result rule as
+// `rc_clip64`.
+private !PathSetD rc_clip_d(RectD rect, PathsD paths, i32 precision, bool lines):
+    i64 np = est_pts(#len(paths.pts), RECT_EST)
+    try PathSetD out = new_set(PointD, np, est_paths(count(paths), np, 2 if lines else 3))
+    if rect_is_empty(rect) || count(paths) == 0:
+        return out
+    (i32 prec, i32 perr) = check_precision_range(precision)
+    if perr != 0:
+        destroy(&out)
+        fail E_PRECISION
+    f64 scale = pow10(prec)
+    Rect64 r = scale_rect_to_64(rect, scale)
+    owner_frame()
+    (i32 code, Fill f) = rc_fill_d(&out, r, paths, scale, lines)
+    bool drew = false
+    if code == 0:
+        code = take_spill(&out, &f, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy(&out)
+        fail code
+    return out
+
+// The D forms' fill: in a scratch frame of its own, the paths scaled, clipped into a
+// growable 64-bit set there, and appended to `out` scaled back, within its capacity and
+// then spilled (the spill handed out of the frame). Answers 0, E_RANGE, E_SCALE or
+// E_OUT_OF_MEMORY, and the fill.
+private (i32 code, Fill fill) rc_fill_d(^PathSetD out, Rect64 r, PathsD paths, f64 scale, bool lines):
+    Fill f = fill_fixed()
+    Fill none = fill_fixed()
+    i32 code = rc_run_d(out, &f, r, paths, scale, lines) using runtime.enter_temp()
+    if !close_fill_frame(&f, &none) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, f)
+
+private i32 rc_run_d(^PathSetD out, ^Fill f, Rect64 r, PathsD paths, f64 scale, bool lines):
+    try (PathSet64 pp, i32 err) = scale_paths_to_64(paths, scale, scale) else code:
+        return code
+    if err != 0:
+        return E_RANGE if err & E_RANGE != 0 else E_SCALE
+    try PathSet64 res = new_set(Point64, #len(pp.pts), count(paths_of(pp))) else code:
+        return code
+    Fill g = fill_growable()
+    if !rc_clip_run(&res, &g, r, paths_of(pp), lines):
+        return E_OUT_OF_MEMORY
+    // upstream's ScalePaths<double, int64_t>(…, 1 / scale): each coordinate
+    // converted, then multiplied
+    f64 inv = 1.0 / scale
+    Paths64 rv = paths_of(res)
+    for i in 0..<count(rv):
+        for q in path(rv, i):
+            if !fill_point(out, f, (f64(q.x) * inv, f64(q.y) * inv)):
+                return E_OUT_OF_MEMORY
+        if !fill_end(out, f):
+            return E_OUT_OF_MEMORY
+    return 0

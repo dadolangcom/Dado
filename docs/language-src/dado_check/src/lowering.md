@@ -10,6 +10,38 @@
 //@ reaches it; the other direction, handing one to a `[]T` that could
 //@ write, is refused (`ERR0504`). A window over a `const` array is one.
 //@
+//@ **Const is a property of the access path.** A window taken over a place
+//@ reached through a `const` value or a `^const` pointer is a `[]const T`
+//@ whatever the slot was declared as: `r^.bones[:]` of a `^const Rig` is
+//@ one, and so is the window of a `[]T` slot or a `ref []T` slot read
+//@ the same way, where through a `^Rig` each is a `[]T`. A type that
+//@ receives it is spelled `[]const T` too, a parameter, a declared local, a
+//@ slot of a tuple that is returned; a `[]T` there is refused (`ERR0504`,
+//@ and `ERR0701` for a tuple's slot). The slot read as a value, `r^.win`
+//@ unsliced, is not a window of the path and keeps its declared type, and a
+//@ write through the path, `r^.bones[0] = 1`, is `ERR0606`. To write, take
+//@ the record by `^T`; to read, ask for `[]const T`.
+//@
+//@ ```dado
+//@ package doc_sample
+//@
+//@ public type Rig:
+//@     [4]i32 bones
+//@     ref []i32 dyn
+//@     i32 n
+//@
+//@ private i32 total([]const i32 xs):
+//@     i32 sum = 0
+//@     for x in xs:
+//@         sum += x
+//@     return sum
+//@
+//@ // Through a `^const Rig` both windows are `[]const i32`, so the
+//@ // reader that asks for one takes them.
+//@ public (i32, []const i32) read(^const Rig r):
+//@     return (total(r^.bones[:]) + total(r^.dyn[:]), r^.bones[:])
+//@ ```
+//@
 //@ **The word is a promise about the place, never part of a value read
 //@ from it.** An element of a `[]const u32` indexes, `f64(x)` of a
 //@ `const f32` widens, and a `$T` bound from one binds the type under

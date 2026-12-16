@@ -501,6 +501,24 @@ export function __dados_s_bytes(s) {
     return out;
 }
 
+// `s.count()`: the code points `for c in s` walks, a lone surrogate one of
+// them: the units, less one for each surrogate pair.
+export function __dados_s_count(s) {
+    const n = s.length;
+    let pairs = 0;
+    for (let i = 0; i + 1 < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+            const d = s.charCodeAt(i + 1);
+            if (d >= 0xdc00 && d <= 0xdfff) {
+                pairs++;
+                i++;
+            }
+        }
+    }
+    return n - pairs;
+}
+
 export function __dados_s_code_point_at(s, i) {
     check_at(i, s.length);
     return s.codePointAt(i);

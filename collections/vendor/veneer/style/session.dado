@@ -1,0 +1,585 @@
+package style
+
+import "core:mem"
+import "core:mem/arena"
+import "core:strings"
+import "vendor:veneer/diag"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/css/selectors"
+import lexbor "vendor:lexbor"
+import "vendor:veneer/base"
+
+// A styling session: what one live document keeps from one restyle to the
+// next, so a restyle costs what changed.
+//
+// - **Sheets** (step A): the UA sheet, the host sheets and the document's
+//   `<style>`s are parsed once and kept with the rule index, the values and
+//   the layers, in the session's own arena (`mem`). They are collected
+//   again (`build`) only when the options that sheets depend on change
+//   (`options_key`: viewport, media features, host sheets, …), a `<style>`
+//   element is added, removed or changed, a `table`'s attributes change
+//   (cell hints), the host asks (`Invalidation.sheets`: the parser added
+//   nodes) or the arena outgrew MEM_LIMIT. A changed `style=""` or
+//   presentational hint is parsed again for that element alone, and an
+//   element a script inserted is collected alone (`sync_sheets`); start-tag
+//   and style positions in the HTML are found once per build and kept by
+//   node (`scan`).
+// - **Styles** (steps B, C): the computed styles live in a store that is
+//   kept across walks (`store_mem`, two arenas: a full walk starts the other
+//   one), and each walk rebuilds the styled tree (into `tree_mem`, two
+//   arenas used in turn) reusing the previous walk's styles for every
+//   element that is not dirty (invalidation.dado decides which are, from the
+//   mutation log and the user-action state; incremental.dado reuses and
+//   compares). An element computed again keeps its style index (its
+//   ComputedStyle is rewritten in place), so a walk that changes no
+//   structure gives the same tree, node for node, with new values.
+//
+// Diagnostics: those reported while collecting (`cdiags`) are kept for the
+// session; those of the walks (`wdiags`, computed-value time) accumulate
+// across incremental walks and start again with each full walk. So after an
+// incremental restyle a problem that went away may still be listed until
+// the next full one (veneer copies both lists after each restyle).
+//
+// Memory: the Session itself is on the heap (`new_session`) so the pointers
+// its engine keeps into itself stay valid; everything it allocates is in its
+// arenas (backed by the heap).
+
+// Arena sizes past which the session starts again (sheets) or compacts the
+// style store (a full walk into the other store arena).
+const u64 MEM_LIMIT = 48 * 1024 * 1024
+const u64 STORE_LIMIT = 32 * 1024 * 1024
+
+// Whether a walk reuses the styles of elements the changes cannot reach
+// (false: every element is computed again whenever anything relevant
+// changed; the gating, the sheets and the paint-only path stay).
+const bool REUSE_STYLES = true
+
+// What a restyle did.
+enum i32 RestyleKind:
+    // Nothing that styles depend on changed: the tree, the styles and the
+    // diagnostics are what they were.
+    None,
+    // The tree was rebuilt reusing the previous styles (see `same_tree`).
+    Incremental,
+    // Every style was computed again (sheets collected again, or forced).
+    Full
+
+// The answer of `session_restyle`.
+type RestyleResult:
+    RestyleKind kind
+    // The new tree has the same shape as the previous one (kind, links,
+    // element and style index, node for node): only style values and texts
+    // changed, as `changes` lists (a changed text: its text node, Layout).
+    // False after a Full restyle.
+    bool same_tree
+    // The largest level in `changes` (BoxTree when not `same_tree`).
+    ChangeLevel max_level
+    // Whether the layout must be done again: not `same_tree`, or a change
+    // above Paint.
+    bool needs_layout
+    // Each element whose computed style (or a pseudo-element's) changed,
+    // with how much (incremental.dado): styletree node indices of the new
+    // tree. Valid until the next restyle.
+    []NodeChange changes
+    // How many elements were matched and computed again (statistics).
+    i32 recomputed
+
+// One element the session collected: hashes of what its style="" and its
+// presentational hints were then (0: none).
+type Known:
+    u64 attr_hash
+    u64 hint_hash
+
+// One `<style>` element the session collected, in document order.
+type StyleSeen:
+    u64 node
+    u64 hash
+
+type Session:
+    Engine e
+    arena.Arena mem
+    (mem.Proc proc, rawptr data) keep
+    [2]arena.Arena store_mem
+    i32 store_cur
+    [2]arena.Arena tree_mem
+    i32 tree_cur
+    i32 tree_next
+    diag.Sources sources
+    diag.List cdiags
+    diag.List wdiags
+    bool built
+    u64 key
+    DocScan scan
+    {u64: Known} known
+    // Elements with animation effects, by the key the animation engine knows
+    // them by (heap).
+    {base.ElementKey: lexbor.Node} anim_nodes
+    ref []StyleSeen styles_seen
+    Features feats
+    // The user-action state of the last walk.
+    ref []lexbor.Node old_hovered
+    ref []lexbor.Node old_active
+    ref []lexbor.Node old_focused
+    ref []lexbor.Node old_focus_visible
+    lexbor.Node old_target
+    // The previous walk's elements (incremental.dado), and this walk's.
+    ref []ElemCache prev
+    {u64: i32} prev_of
+    bool prev_valid
+    ref []ElemCache cache
+    {u64: i32} cache_of
+    // The walk in progress: dirty marks, recompute everything, the element
+    // being placed and its change.
+    {u64: u8} dirty
+    bool all
+    i32 cur_entry
+    ChangeLevel cur_level
+    i32 recomputed
+    ref []NodeChange changes
+    ChangeLevel max_level
+    // The walk's tree has the previous tree's nodes (set by walk_session).
+    bool same
+    // The root's font size, line-height and ratios (rem, rlh, rex, …) of the
+    // last walk.
+    f32 root_size
+    f32 root_lh
+    FontRatios root_ratios
+    // Statistics: builds (sheets collected), full walks, incremental walks.
+    i32 builds
+    i32 full_walks
+    i32 walks
+    // The element being computed: its previous walk's styles (the
+    // before-change styles of transitions; anim_hook.dado).
+    ElemCache anim_old
+    bool anim_has_old
+
+// A new session, on the heap; its arenas take their blocks from the heap.
+ref Session new_session():
+    ref Session s = #new(Session, #heap)
+    // Backed by the heap, whatever allocator is current: a live page calls
+    // this inside a generation arena it resets later.
+    s^.mem = arena.over(#heap)
+    s^.store_mem[0] = arena.over(#heap)
+    s^.store_mem[1] = arena.over(#heap)
+    s^.tree_mem[0] = arena.over(#heap)
+    s^.tree_mem[1] = arena.over(#heap)
+    s^.keep = arena.allocator(&s^.mem)
+    return s
+
+// Frees a session and everything it made (the styled tree and store
+// `session_styled` answered included).
+void free_session(ref Session s):
+    if s == nil:
+        return
+    arena.destroy(&s^.mem)
+    arena.destroy(&s^.store_mem[0])
+    arena.destroy(&s^.store_mem[1])
+    arena.destroy(&s^.tree_mem[0])
+    arena.destroy(&s^.tree_mem[1])
+    #delete(s^.anim_nodes)
+    #delete(s)
+
+// The session's styled document after a restyle (the tree and the store are
+// the session's: valid until the next restyle that answers a kind other
+// than None).
+Styled session_styled(^Session s):
+    Styled out
+    out.ok = s^.built
+    out.doc = s^.e.doc
+    out.tree = s^.e.tree
+    out.store = s^.e.store
+    out.html_source = s^.e.html_source
+    out.form_deps = form_deps_of(&s^.e)
+    return out
+
+// ── what the sheets depend on ───────────────────────────────────────────────
+
+private u64 mix(u64 h, u64 v):
+    return (h ~ v) * 1099511628211
+
+private u64 mix_f(u64 h, f32 v):
+    return mix(h, u64(i64(f64(v) * 4096.0)))
+
+private u64 mix_s(u64 h, []const char8 t):
+    u64 x = mix(h, u64(#len(t)) + 1)
+    for c in t:
+        x = (x ~ u64(u8(c))) * 1099511628211
+    return x
+
+// A hash of everything in `o` the collected sheets, the media queries and
+// the computed values depend on (not the user-action state, the target or
+// the form state, which invalidation handles).
+u64 options_key(^const Options o):
+    u64 h = 14695981039346656037
+    Environment v = o^.env
+    h = mix_f(h, v.viewport_width)
+    h = mix_f(h, v.viewport_height)
+    h = mix_f(h, v.device_pixel_ratio)
+    h = mix_s(h, v.media_type)
+    h = mix(h, 1 if v.dark else 2)
+    h = mix(h, 1 if v.reduced_motion else 2)
+    h = mix(h, u64(i32(v.pointer)) + 3)
+    h = mix(h, u64(i32(v.any_pointer)) + 3)
+    h = mix(h, 1 if v.hover else 2)
+    h = mix(h, 1 if v.any_hover else 2)
+    h = mix(h, u64(i32(v.update)) + 3)
+    h = mix(h, u64(i32(v.overflow_block)) + 3)
+    h = mix(h, 1 if v.overflow_inline_scroll else 2)
+    h = mix(h, u64(i64(v.color_bits)) + 3)
+    h = mix(h, u64(i64(v.monochrome_bits)) + 3)
+    h = mix(h, u64(i64(v.color_index)) + 3)
+    h = mix(h, u64(i32(v.gamut)) + 3)
+    h = mix(h, 1 if v.host_supplies_state else 2)
+    h = mix_s(h, v.default_language)
+    for c in v.system_colors.colors:
+        h = mix_f(h, c.r)
+        h = mix_f(h, c.g)
+        h = mix_f(h, c.b)
+        h = mix_f(h, c.a)
+    for f in v.system_fonts:
+        h = mix_s(h, f.keyword)
+        h = mix_s(h, f.family)
+        h = mix_f(h, f.size)
+        h = mix_f(h, f.weight)
+        h = mix(h, 1 if f.italic else 2)
+    for sh in o^.user_sheets:
+        h = mix_s(h, sh.name)
+        h = mix_s(h, sh.text)
+        h = mix_s(h, sh.media)
+    h = mix(h, 77)
+    for sh in o^.author_sheets:
+        h = mix_s(h, sh.name)
+        h = mix_s(h, sh.text)
+        h = mix_s(h, sh.media)
+    h = mix_f(h, o^.ratios.ex)
+    h = mix_f(h, o^.ratios.cap)
+    h = mix_f(h, o^.ratios.ch)
+    h = mix_f(h, o^.ratios.ic)
+    h = mix_f(h, o^.ratios.line)
+    h = mix(h, 1 if o^.has_metrics else 2)
+    h = mix(h, 1 if o^.scripting else 2)
+    return h
+
+// ── building ────────────────────────────────────────────────────────────────
+
+// Collects every sheet again, from scratch, into a reset `mem`.
+private void build(^Session s, ^lexbor.Document doc, []const char8 html, ^const Options opts):
+    arena.reset(&s^.mem)
+    Engine fresh
+    s^.e = fresh
+    diag.Sources src
+    s^.sources = src
+    diag.List l1
+    s^.cdiags = l1
+    diag.List l2
+    s^.wdiags = l2
+    DocScan d
+    s^.scan = d
+    {u64: Known} kn
+    s^.known = kn
+    s^.styles_seen = nil
+    Features f
+    s^.feats = f
+    s^.prev = nil
+    s^.cache = nil
+    s^.prev_valid = false
+    using s^.keep:
+        engine_begin(&s^.e, doc, html, opts, &s^.sources, &s^.cdiags, false)
+        collect_host_sheets(&s^.e)
+        scan_document(&s^.e, &s^.scan)
+        collect_scanned(&s^.e, &s^.scan)
+        rank_layers(&s^.e)
+        finalize_counter_styles(&s^.e)
+        announce_font_faces(&s^.e)
+        record_document(s)
+        build_features(s)
+        // Containers the walks grow, made here so they grow in `mem`.
+        s^.e.scopes = #reserve(s^.e.scopes, 64)
+        s^.e.binds = #reserve(s^.e.binds, 64)
+        s^.e.vtext = #reserve(s^.e.vtext, 256)
+        s^.e.spec_custom = #reserve(s^.e.spec_custom, 64)
+        s^.e.subst_results = #reserve(s^.e.subst_results, 16)
+    s^.key = options_key(opts)
+    s^.built = true
+    s^.builds += 1
+
+// Hashes of an element's style="" value (0: none or blank).
+private u64 attr_hash_of(lexbor.Node n):
+    if !(lexbor.namespace_of(n) == lexbor.Namespace.Html || lexbor.namespace_of(n) == lexbor.Namespace.Svg || lexbor.namespace_of(n) == lexbor.Namespace.MathMl):
+        return 0
+    ([]const char8 v, bool has) = lexbor.get_attr(n, "style")
+    []const char8 tv = strings.trim(v)
+    if !has || #len(tv) == 0:
+        return 0
+    return hash_text(v) | 1
+
+// Hash of an element's presentational hints (0: none).
+private u64 hint_hash_of(lexbor.Node n):
+    ref []char8 t = hint_text(n)
+    []const char8 tv = t
+    u64 h = 0
+    if #len(tv) > 0:
+        h = hash_text(tv) | 1
+    #delete(t)
+    return h
+
+// Hash of a `<style>` element's text and the attributes that decide whether
+// and how it applies.
+private u64 style_hash_of(lexbor.Node n):
+    ref []char8 t = lexbor.child_text(n)
+    []const char8 tv = t
+    u64 h = hash_text(tv)
+    #delete(t)
+    ([]const char8 ty, bool _) = lexbor.get_attr(n, "type")
+    ([]const char8 me, bool hm) = lexbor.get_attr(n, "media")
+    h = mix_s(h, ty)
+    h = mix_s(h, me)
+    h = mix(h, 1 if hm else 2)
+    return h
+
+// Whether `n` is inside a `<noscript>` (skipped with scripting on).
+private bool in_noscript(^Session s, lexbor.Node n):
+    if !s^.e.opts.scripting:
+        return false
+    lexbor.Node c = n
+    for c != nil && lexbor.is_element(c):
+        if is_html_element(c, "noscript"):
+            return true
+        c = lexbor.parent(c)
+    return false
+
+// Records what each element contributed (after `collect_scanned`).
+private void record_document(^Session s):
+    lexbor.Node root = lexbor.document_node(&s^.e.doc)
+    lexbor.Node n = lexbor.first_child(root)
+    for n != nil:
+        if lexbor.is_element(n):
+            if !in_noscript(s, n):
+                s^.known[lexbor.node_key(n)] = Known(attr_hash_of(n), hint_hash_of(n))
+                if is_html_element(n, "style"):
+                    s^.styles_seen = #append(s^.styles_seen, StyleSeen(lexbor.node_key(n), style_hash_of(n)))
+        n = lexbor.next_in_tree(n, root)
+
+// ── keeping the sheets in step with the DOM ─────────────────────────────────
+
+// Parses `n`'s style="" again when it changed.
+private void sync_attribute(^Session s, lexbor.Node n, ^Known k):
+    u64 h = attr_hash_of(n)
+    if h == k^.attr_hash:
+        return
+    k^.attr_hash = h
+    u64 key = lexbor.node_key(n)
+    s^.e.attr_rule[key] = -1
+    if h != 0:
+        collect_attribute(&s^.e, &s^.scan, n)
+
+// Builds `n`'s presentational hints again when they changed.
+private void sync_hints(^Session s, lexbor.Node n, ^Known k):
+    u64 h = hint_hash_of(n)
+    if h == k^.hint_hash:
+        return
+    k^.hint_hash = h
+    s^.e.hint_rule[lexbor.node_key(n)] = build_hints(&s^.e, n)
+
+// Brings one element's contributions up to date: collects an element seen
+// for the first time (its HTML diagnostics too). False when the sheets must
+// be collected again (a `<style>`, a `table`).
+private bool sync_element(^Session s, lexbor.Node n):
+    if !lexbor.is_element(n) || in_noscript(s, n):
+        return true
+    if is_html_element(n, "style") || is_html_element(n, "table"):
+        u64 key0 = lexbor.node_key(n)
+        if is_html_element(n, "style"):
+            // A known `<style>` is checked by `sync_styles`.
+            bool listed = false
+            for sv in s^.styles_seen:
+                if sv.node == key0:
+                    listed = true
+            if !listed:
+                return false
+    u64 key = lexbor.node_key(n)
+    Known k
+    bool seen = true
+    try k = s^.known[key] else:
+        seen = false
+    if !seen:
+        element_diagnostics(&s^.e, &s^.scan, n)
+        collect_attribute(&s^.e, &s^.scan, n)
+        i32 hr = build_hints(&s^.e, n)
+        if hr >= 0:
+            s^.e.hint_rule[key] = hr
+        s^.known[key] = Known(attr_hash_of(n), hint_hash_of(n))
+        return true
+    sync_attribute(s, n, &k)
+    sync_hints(s, n, &k)
+    s^.known[key] = k
+    return true
+
+// Whether the `<style>` elements in the document are the ones collected,
+// with the same texts.
+private bool sync_styles(^Session s):
+    i64 i = 0
+    lexbor.Node root = lexbor.document_node(&s^.e.doc)
+    lexbor.Node n = lexbor.first_child(root)
+    for n != nil:
+        if lexbor.is_element(n) && is_html_element(n, "style") && !in_noscript(s, n):
+            if i >= #len(s^.styles_seen):
+                return false
+            StyleSeen sv = s^.styles_seen[i]
+            if sv.node != lexbor.node_key(n) || sv.hash != style_hash_of(n):
+                return false
+            i += 1
+        n = lexbor.next_in_tree(n, root)
+    return i == #len(s^.styles_seen)
+
+// Whether the subtree of `n` holds a `<style>` element.
+private bool has_style_element(lexbor.Node n):
+    if !lexbor.is_element(n):
+        return false
+    lexbor.Node c = n
+    for c != nil:
+        if lexbor.is_element(c) && is_html_element(c, "style"):
+            return true
+        c = lexbor.next_in_tree(c, n)
+    return false
+
+// Brings every element of `n`'s subtree up to date (`sync_element`).
+private bool sync_subtree(^Session s, lexbor.Node n):
+    lexbor.Node c = n
+    for c != nil:
+        if lexbor.is_element(c):
+            if !sync_element(s, c):
+                return false
+        c = lexbor.next_in_tree(c, n)
+    return true
+
+// Brings the collected sheets in step with the DOM: from the changes when
+// they are complete, else by walking the whole document. False when the
+// sheets must be collected again.
+private bool sync_sheets(^Session s, ^const Invalidation inv):
+    if !inv^.complete:
+        if !sync_styles(s):
+            return false
+        lexbor.Node root = lexbor.document_node(&s^.e.doc)
+        lexbor.Node n = lexbor.first_child(root)
+        for n != nil:
+            if lexbor.is_element(n):
+                if !sync_element(s, n):
+                    return false
+            n = lexbor.next_in_tree(n, root)
+        return true
+    for c in inv^.changes:
+        if c.kind == ChangeKind.Attribute:
+            if is_html_element(c.target, "style") || is_html_element(c.target, "table"):
+                return false
+            // An element not collected yet is not in the document (it is
+            // collected when inserted).
+            u64 key = lexbor.node_key(c.target)
+            Known k
+            bool seen = true
+            try k = s^.known[key] else:
+                seen = false
+            if seen && !in_noscript(s, c.target):
+                if c.name == "style":
+                    sync_attribute(s, c.target, &k)
+                else:
+                    sync_hints(s, c.target, &k)
+                s^.known[key] = k
+        else if c.kind == ChangeKind.Text:
+            lexbor.Node par = lexbor.parent(c.target)
+            if par != nil && is_html_element(par, "style"):
+                return false
+        else:
+            if is_html_element(c.target, "style") || is_html_element(c.target, "noscript"):
+                return false
+            if c.child != nil && has_style_element(c.child):
+                return false
+            if c.inserted && c.child != nil:
+                if !sync_subtree(s, c.child):
+                    return false
+    return true
+
+// ── the entry point ─────────────────────────────────────────────────────────
+
+// Styles `doc` again after the changes `inv` describes (the first call, or
+// one whose options changed, styles it from scratch). `html` is the source
+// the document was parsed from; diagnostics go to the session's lists
+// (`s.cdiags`, `s.wdiags`) and sources (`s.sources`); `session_styled`
+// answers the result.
+RestyleResult session_restyle(^Session s, ^lexbor.Document doc, []const char8 html, ^const Options opts, ^const Invalidation inv):
+    RestyleResult r
+    // The dirty marks of this call (in the current allocator: nothing may
+    // read the last call's).
+    {u64: u8} marks
+    s^.dirty = marks
+    u64 key = options_key(opts)
+    bool rebuild = !s^.built || key != s^.key || inv^.sheets || arena.used(s^.mem) > MEM_LIMIT
+    if !rebuild:
+        s^.e.opts = opts^
+        s^.e.doc = doc^
+        s^.e.diags = &s^.cdiags
+        using s^.keep:
+            rebuild = !sync_sheets(s, inv)
+    if rebuild:
+        build(s, doc, html, opts)
+        save_state(s)
+        walk_session(s, true)
+        r.kind = RestyleKind.Full
+        r.same_tree = false
+        r.max_level = ChangeLevel.BoxTree
+        r.needs_layout = true
+        r.changes = s^.changes
+        r.recomputed = s^.recomputed
+        return r
+    using s^.keep:
+        host_state(&s^.e)
+    bool walk = false
+    bool all = inv^.all || !inv^.complete
+    if !all:
+        (walk, all) = mark_dirty(s, inv)
+    save_state(s)
+    if !all && !walk:
+        r.kind = RestyleKind.None
+        r.max_level = ChangeLevel.None
+        return r
+    bool full = arena.used(s^.store_mem[s^.store_cur]) > STORE_LIMIT
+    s^.all = all || !REUSE_STYLES
+    walk_session(s, full)
+    {u64: u8} none
+    s^.dirty = none
+    r.kind = RestyleKind.Full if full else RestyleKind.Incremental
+    r.same_tree = !full && s^.same
+    r.max_level = s^.max_level
+    if !r.same_tree:
+        r.max_level = ChangeLevel.BoxTree
+    r.needs_layout = !r.same_tree || i32(r.max_level) > i32(ChangeLevel.Paint)
+    r.changes = s^.changes
+    r.recomputed = s^.recomputed
+    return r
+
+// Remembers the user-action state the walk used (`mark_dirty` compares the next one with it).
+private void save_state(^Session s):
+    s^.old_hovered = s^.e.mctx.hovered
+    s^.old_active = s^.e.mctx.active
+    s^.old_focused = s^.e.mctx.focused
+    s^.old_focus_visible = s^.e.mctx.focus_visible
+    s^.old_target = s^.e.mctx.target
+
+// Forgets which walk diagnostics were reported and the var() substitutions
+// (whose re-parse reports), for a full walk that reports everything again.
+private void diag_reset(^Session s):
+    {u64: bool} r
+    s^.e.reported = r
+    {u64: i32} sc
+    s^.e.subst_cache = sc
+
+// Takes back the style store a layout grew (layout appends the styles of
+// anonymous boxes to the store it is given: veneer's copy of the session's
+// handle). Call before the next `session_restyle`, so the session appends
+// after those styles and the layout's indices stay valid. A store that is
+// not the session's current one (shorter) is ignored.
+void session_adopt_store(^Session s, ^computed.StyleStore st):
+    if !s^.built || #len(st^.styles) < #len(s^.e.store.styles):
+        return
+    s^.e.store = st^

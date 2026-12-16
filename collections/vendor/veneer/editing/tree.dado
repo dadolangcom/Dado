@@ -1,0 +1,382 @@
+// package editing — contenteditable (FORMS.md "contenteditable"): the DOM selection, the editing commands over the
+// lexbor DOM, undo, and execCommand / queryCommandState.
+//
+// Every change goes through dom/'s mutation API (dom.set_text,
+// dom.insert_before, dom.remove, …), so the mutation log tells style and
+// layout what changed: typing is a text-node change (incremental restyle
+// with no selector matching, the paragraph reshaped under its relayout
+// boundary); Enter and formatting are child-list changes. Reads use the
+// lexbor tree directly.
+//
+// Positions (`Pos`) are DOM boundary points with *byte* offsets into a text
+// node's data (UTF-8), child indices otherwise; the script bindings convert
+// to UTF-16 code units (`utf16_offset`, `byte_offset`).
+//
+// No layout here: the caret's geometry, hit-testing and visual moves
+// (lines, Home/End, up/down) are live/editing.dado's, which hands this
+// package DOM positions. Blocks are recognised by tag (`is_block`), as
+// editing needs to know paragraphs before style ran.
+package editing
+
+import "vendor:veneer/dom"
+import unicode "vendor:veneer/unicode"
+import lexbor "vendor:lexbor"
+
+// A DOM boundary point: a node and an offset (bytes into a text node's
+// data, else a child index).
+type Pos:
+    lexbor.Node node
+    i32 offset
+
+// No position.
+const Pos NO_POS = Pos(nil, 0)
+
+// ── nodes ───────────────────────────────────────────────────────────────────
+
+// Whether `n` is a text (or CDATA) node.
+bool is_text(lexbor.Node n):
+    if n == nil:
+        return false
+    lexbor.NodeKind k = lexbor.kind(n)
+    return k == lexbor.NodeKind.Text || k == lexbor.NodeKind.CData
+
+// Whether `n` is an HTML element named `name` (lowercase).
+bool is_tag(lexbor.Node n, []const char8 name):
+    if !lexbor.is_element(n) || lexbor.namespace_of(n) != lexbor.Namespace.Html:
+        return false
+    return lexbor.local_name(n) == name
+
+// The local name of element `n` ("" for anything else).
+[]const char8 tag_of(lexbor.Node n):
+    if !lexbor.is_element(n):
+        return ""
+    return lexbor.local_name(n)
+
+// The node's length (DOM §5.2): a text node's data bytes, else its child count.
+i32 length(lexbor.Node n):
+    if n == nil:
+        return 0
+    if is_text(n):
+        []const char8 d = lexbor.text(n)
+        return i32(#len(d))
+    i32 c = 0
+    lexbor.Node k = lexbor.first_child(n)
+    for k != nil:
+        c += 1
+        k = lexbor.next_sibling(k)
+    return c
+
+// The index of `n` among its parent's children.
+i32 index_of(lexbor.Node n):
+    if n == nil:
+        return 0
+    i32 i = 0
+    lexbor.Node k = lexbor.prev_sibling(n)
+    for k != nil:
+        i += 1
+        k = lexbor.prev_sibling(k)
+    return i
+
+// The child of `n` at `i`, or nil.
+lexbor.Node child_at(lexbor.Node n, i32 i):
+    if n == nil || i < 0:
+        return nil
+    lexbor.Node k = lexbor.first_child(n)
+    i32 j = 0
+    for k != nil && j < i:
+        k = lexbor.next_sibling(k)
+        j += 1
+    return k
+
+// Whether `a` is an inclusive ancestor of `b`.
+bool contains(lexbor.Node a, lexbor.Node b):
+    lexbor.Node x = b
+    for x != nil:
+        if x == a:
+            return true
+        x = lexbor.parent(x)
+    return false
+
+// Whether `n` is in the document (its root is a document node).
+bool connected(lexbor.Node n):
+    if n == nil:
+        return false
+    lexbor.Node top = n
+    for lexbor.parent(top) != nil:
+        top = lexbor.parent(top)
+    return lexbor.kind(top) == lexbor.NodeKind.Doc
+
+// The next node in tree order after `n` (descending), or nil past `root`'s subtree.
+lexbor.Node next_node(lexbor.Node n, lexbor.Node root):
+    return lexbor.next_in_tree(n, root)
+
+// The previous node in tree order (the deepest last descendant of the
+// previous sibling, or the parent), or nil at `root`.
+lexbor.Node prev_node(lexbor.Node n, lexbor.Node root):
+    if n == nil || n == root:
+        return nil
+    lexbor.Node p = lexbor.prev_sibling(n)
+    if p == nil:
+        lexbor.Node up = lexbor.parent(n)
+        return up if up != root else nil
+    for lexbor.last_child(p) != nil:
+        p = lexbor.last_child(p)
+    return p
+
+// The node after `n`'s subtree in tree order within `root`, or nil.
+lexbor.Node next_skipping(lexbor.Node n, lexbor.Node root):
+    lexbor.Node x = n
+    for x != nil && x != root:
+        lexbor.Node s = lexbor.next_sibling(x)
+        if s != nil:
+            return s
+        x = lexbor.parent(x)
+    return nil
+
+// ── blocks ──────────────────────────────────────────────────────────────────
+
+private const [36][]const char8 BLOCK_TAGS = ["address", "article", "aside", "blockquote", "body", "dd", "details", "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "html", "li", "main", "nav", "ol", "p", "pre", "section", "summary", "table", "ul"]
+
+// Whether element `n` starts a paragraph of its own (a block by its tag:
+// editing knows paragraphs before style).
+bool is_block(lexbor.Node n):
+    if !lexbor.is_element(n) || lexbor.namespace_of(n) != lexbor.Namespace.Html:
+        return false
+    []const char8 t = lexbor.local_name(n)
+    for b in BLOCK_TAGS:
+        if t == b:
+            return true
+    return t == "tr" || t == "td" || t == "th" || t == "tbody" || t == "thead" || t == "tfoot" || t == "caption"
+
+// Whether `n` is a list (`ul`/`ol`).
+bool is_list(lexbor.Node n):
+    return is_tag(n, "ul") || is_tag(n, "ol")
+
+// Whether `n` holds block children.
+bool has_block_child(lexbor.Node n):
+    lexbor.Node k = lexbor.first_child(n)
+    for k != nil:
+        if is_block(k):
+            return true
+        k = lexbor.next_sibling(k)
+    return false
+
+// Whether text node `n` is only ASCII white space.
+bool blank_text(lexbor.Node n):
+    for c in lexbor.text(n):
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' && c != '\x0C':
+            return false
+    return true
+
+// Whether `n` is white space between blocks (formatting the source, not content).
+bool ignorable(lexbor.Node n):
+    if !is_text(n) || !blank_text(n):
+        return false
+    lexbor.Node p = lexbor.parent(n)
+    if p == nil:
+        return false
+    if has_block_child(p):
+        return true
+    return false
+
+// ── editability (HTML §6.8.1) ───────────────────────────────────────────────
+
+// The contenteditable state of element `el`: 1 true, 2 plaintext-only, 0
+// false, -1 inherit (absent or invalid).
+i32 ce_state(lexbor.Node el):
+    if !lexbor.is_element(el) || lexbor.namespace_of(el) != lexbor.Namespace.Html:
+        return -1
+    ([]const char8 v, bool has) = lexbor.get_attr(el, "contenteditable")
+    if !has:
+        return -1
+    if #len(v) == 0 || ascii_eq(v, "true"):
+        return 1
+    if ascii_eq(v, "plaintext-only"):
+        return 2
+    if ascii_eq(v, "false"):
+        return 0
+    return -1
+
+private bool ascii_eq([]const char8 a, []const char8 b):
+    if #len(a) != #len(b):
+        return false
+    for i in 0..<#len(a):
+        char8 x = a[i]
+        if x >= 'A' && x <= 'Z':
+            x = char8(i32(x) + 32)
+        if x != b[i]:
+            return false
+    return true
+
+// The editability of `n` (a text node asks its parent): 1, 2, or 0.
+i32 editability(lexbor.Node n):
+    lexbor.Node x = n
+    if x != nil && !lexbor.is_element(x):
+        x = lexbor.parent(x)
+    for x != nil && lexbor.is_element(x):
+        i32 s = ce_state(x)
+        if s >= 0:
+            return s
+        x = lexbor.parent(x)
+    return 0
+
+// Whether `n` is editable (element.isContentEditable; for a text node, its parent's).
+bool is_editable(lexbor.Node n):
+    return editability(n) > 0
+
+// The editing host of `n`: the outermost editable inclusive ancestor
+// element (nil when `n` is not editable).
+lexbor.Node editing_host(lexbor.Node n):
+    lexbor.Node x = n
+    if x != nil && !lexbor.is_element(x):
+        x = lexbor.parent(x)
+    if !is_editable(x):
+        return nil
+    lexbor.Node host = x
+    for x != nil && lexbor.is_element(x):
+        i32 s = ce_state(x)
+        if s == 0:
+            break
+        if s > 0:
+            host = x
+        x = lexbor.parent(x)
+    return host
+
+// Whether `el` is an editing host.
+bool is_host(lexbor.Node el):
+    return lexbor.is_element(el) && editing_host(el) == el
+
+// Whether host `host` is `plaintext-only`.
+bool plaintext_only(lexbor.Node host):
+    return ce_state(host) == 2
+
+// The nearest block inclusive ancestor of `n` inside `host` (the host itself
+// when none).
+lexbor.Node block_of(lexbor.Node n, lexbor.Node host):
+    lexbor.Node x = n
+    for x != nil && x != host:
+        if is_block(x):
+            return x
+        x = lexbor.parent(x)
+    return host
+
+// ── handles ─────────────────────────────────────────────────────────────────
+
+// The dom handle of `n`.
+dom.Node handle(lexbor.Node n):
+    return dom.node_of(n)
+
+// ── UTF-16 ──────────────────────────────────────────────────────────────────
+
+// The UTF-16 offset of byte offset `off` in a text node's data (a child
+// index unchanged for other nodes).
+i32 utf16_offset(lexbor.Node n, i32 off):
+    if !is_text(n):
+        return off
+    []const char8 s = lexbor.text(n)
+    i32 units = 0
+    i32 i = 0
+    i32 m = i32(#len(s))
+    for i < off && i < m:
+        unicode.Decoded d = unicode.decode(s, i)
+        units += 2 if d.cp >= 0x10000 else 1
+        i += d.len if d.len > 0 else 1
+    return units
+
+// The byte offset of UTF-16 offset `units` in a text node's data (a child
+// index unchanged for other nodes). A unit inside a surrogate pair answers
+// the code point's start.
+i32 byte_offset(lexbor.Node n, i32 units):
+    if !is_text(n):
+        return units
+    []const char8 s = lexbor.text(n)
+    i32 u = 0
+    i32 i = 0
+    i32 m = i32(#len(s))
+    for i < m:
+        unicode.Decoded d = unicode.decode(s, i)
+        i32 w = 2 if d.cp >= 0x10000 else 1
+        if u + w > units:
+            return i
+        u += w
+        i += d.len if d.len > 0 else 1
+    return m
+
+// The UTF-16 length of a node (DOM length as scripts see it).
+i32 utf16_length(lexbor.Node n):
+    if !is_text(n):
+        return length(n)
+    return utf16_offset(n, length(n))
+
+// ── boundary points ─────────────────────────────────────────────────────────
+
+// The child of `ancestor` that is an inclusive ancestor of `n`, or nil.
+lexbor.Node child_toward(lexbor.Node ancestor, lexbor.Node n):
+    lexbor.Node x = n
+    for x != nil:
+        lexbor.Node p = lexbor.parent(x)
+        if p == ancestor:
+            return x
+        x = p
+    return nil
+
+// The depth of `n` (the document node is 0).
+private i32 depth_of(lexbor.Node n):
+    i32 d = 0
+    lexbor.Node x = lexbor.parent(n)
+    for x != nil:
+        d += 1
+        x = lexbor.parent(x)
+    return d
+
+// Tree order of two nodes: -1 when `a` precedes `b`, 0 same, 1 follows.
+i32 node_order(lexbor.Node a, lexbor.Node b):
+    if a == b:
+        return 0
+    i32 da = depth_of(a)
+    i32 db = depth_of(b)
+    lexbor.Node x = a
+    lexbor.Node y = b
+    for da > db:
+        x = lexbor.parent(x)
+        da -= 1
+    for db > da:
+        y = lexbor.parent(y)
+        db -= 1
+    if x == y:
+        // One contains the other: the ancestor comes first.
+        return 1 if depth_of(a) > depth_of(b) else -1
+    for lexbor.parent(x) != lexbor.parent(y):
+        x = lexbor.parent(x)
+        y = lexbor.parent(y)
+    if x == nil || y == nil:
+        return 0
+    return -1 if index_of(x) < index_of(y) else 1
+
+// The position of boundary point `a` relative to `b` (DOM §5.2): -1 before, 0 equal, 1 after.
+i32 compare(Pos a, Pos b):
+    if a.node == b.node:
+        if a.offset == b.offset:
+            return 0
+        return -1 if a.offset < b.offset else 1
+    if node_order(a.node, b.node) > 0:
+        return -compare(b, a)
+    // a.node precedes b.node; if a.node contains b.node, compare by child index.
+    if contains(a.node, b.node):
+        lexbor.Node c = child_toward(a.node, b.node)
+        if index_of(c) < a.offset:
+            return 1
+        return -1
+    return -1
+
+// The position before `n` (in its parent).
+Pos before(lexbor.Node n):
+    return Pos(lexbor.parent(n), index_of(n))
+
+// The position after `n` (in its parent).
+Pos after(lexbor.Node n):
+    return Pos(lexbor.parent(n), index_of(n) + 1)
+
+// Whether node `n` lies wholly inside `a ..< b` (`a` ≤ before(n), after(n) ≤ `b`).
+bool node_inside(lexbor.Node n, Pos a, Pos b):
+    return compare(a, before(n)) <= 0 && compare(after(n), b) <= 0

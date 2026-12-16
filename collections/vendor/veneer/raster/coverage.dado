@@ -1,0 +1,429 @@
+package raster
+
+import "core:math"
+
+// Which regions of a self-overlapping path are inside.
+enum u8 FillRule: (NonZero, EvenOdd)
+
+// An integer device rect.
+type IRect:
+    i32 x
+    i32 y
+    i32 w
+    i32 h
+
+// The overlap of two rects (w or h 0 when none).
+IRect irect_intersect(IRect a, IRect b):
+    i32 x0 = math.max(a.x, b.x)
+    i32 y0 = math.max(a.y, b.y)
+    i32 x1 = math.min(a.x + a.w, b.x + b.w)
+    i32 y1 = math.min(a.y + a.h, b.y + b.h)
+    if x1 <= x0 || y1 <= y0:
+        return IRect(x0, y0, 0, 0)
+    return IRect(x0, y0, x1 - x0, y1 - y0)
+
+bool irect_empty(IRect r):
+    return r.w <= 0 || r.h <= 0
+
+// An A8 coverage mask over the device rect (x, y, w, h): `cov[row * w + col]`,
+// 0..255. Its storage is reused when it is filled again.
+type Mask:
+    i32 x
+    i32 y
+    i32 w
+    i32 h
+    ref []u8 cov
+
+IRect mask_rect(^Mask m):
+    return IRect(m^.x, m^.y, m^.w, m^.h)
+
+void free_mask(^Mask m):
+    #delete(m^.cov)
+    m^.w = 0
+    m^.h = 0
+
+// Sets `m` to cover `r` with every byte 0 (storage grown as needed).
+void mask_reset(^Mask m, IRect r):
+    m^.x = r.x
+    m^.y = r.y
+    m^.w = math.max(r.w, 0)
+    m^.h = math.max(r.h, 0)
+    int n = int(m^.w) * int(m^.h)
+    if m^.cov == nil:
+        m^.cov = #make([]u8, n, #heap)
+    else if #len(m^.cov) < n:
+        m^.cov = #resize(m^.cov, n)
+    zero_bytes(m^.cov, n)
+
+// Sets the first `n` bytes of `b` to 0 at block-copy speed (one zeroed
+// window copied onto the rest in doubling sizes).
+void zero_bytes([]u8 b, int n):
+    int head = math.min(n, 64)
+    for i in 0..<head:
+        b[#no_bounds i] = 0
+    int done = head
+    for done < n:
+        int m = done if done * 2 <= n else n - done
+        b[done..<done + m] = b[0..<m]
+        done += m
+
+// Coverage of `m` at device pixel (x, y) (0 outside it).
+u8 mask_at(^Mask m, i32 x, i32 y):
+    if x < m^.x || y < m^.y || x >= m^.x + m^.w || y >= m^.y + m^.h:
+        return 0
+    return m^.cov[int(y - m^.y) * int(m^.w) + int(x - m^.x)]
+
+// Scratch for filling and stroking, reused across calls so that a steady
+// state allocates nothing. Make one with `create` (its storage is on the
+// heap, so it may outlive any arena) and free it with `destroy`.
+type Rasterizer:
+    ref []f32 acc
+    ref []i32 row_min
+    ref []i32 row_max
+    i32 cap_w
+    i32 cap_h
+    Polylines pl
+    Polylines dash
+    Polylines outline
+    Path tmp
+    ref []i32 idx
+
+private ref []f32 heap_f32(int n):
+    ref []f32 r = #make([]f32, n, #heap)
+    #truncate(r, 0)
+    return r
+
+private ref []i32 heap_i32(int n):
+    ref []i32 r = #make([]i32, n, #heap)
+    #truncate(r, 0)
+    return r
+
+private ref []u8 heap_u8(int n):
+    ref []u8 r = #make([]u8, n, #heap)
+    #truncate(r, 0)
+    return r
+
+private Polylines heap_polylines():
+    Polylines p
+    p.xy = heap_f32(512)
+    p.ends = heap_i32(16)
+    p.closed = heap_u8(16)
+    return p
+
+Rasterizer create():
+    Rasterizer r
+    r.pl = heap_polylines()
+    r.dash = heap_polylines()
+    r.outline = heap_polylines()
+    r.tmp.verbs = heap_u8(32)
+    r.tmp.pts = heap_f32(64)
+    r.idx = #make([]i32, 256, #heap)
+    return r
+
+void destroy(^Rasterizer r):
+    #delete(r^.acc)
+    #delete(r^.row_min)
+    #delete(r^.row_max)
+    free_polylines(&r^.pl)
+    free_polylines(&r^.dash)
+    free_polylines(&r^.outline)
+    free_path(&r^.tmp)
+    #delete(r^.idx)
+
+// Makes the accumulation buffer at least (w + 2) × h, zeroed, and the row
+// ranges empty.
+private void ensure_acc(^Rasterizer r, i32 w, i32 h):
+    if w <= r^.cap_w && h <= r^.cap_h && r^.acc != nil:
+        return
+    i32 cw = math.max(w, r^.cap_w)
+    i32 ch = math.max(h, r^.cap_h)
+    #delete(r^.acc)
+    #delete(r^.row_min)
+    #delete(r^.row_max)
+    r^.acc = #make([]f32, int(cw + 2) * int(ch), #heap)
+    r^.row_min = #make([]i32, int(ch), #heap)
+    r^.row_max = #make([]i32, int(ch), #heap)
+    for i in 0..<int(ch):
+        r^.row_min[i] = 2147483647
+        r^.row_max[i] = -1
+    r^.cap_w = cw
+    r^.cap_h = ch
+
+// The device rect a fill of `pl` touches, within `clip`.
+IRect fill_bounds(^Polylines pl, IRect clip):
+    (f32 x0, f32 y0, f32 x1, f32 y1) = bounds(pl)
+    if x1 < x0 || y1 < y0 || !(x0 == x0) || !(x1 == x1) || !(y0 == y0) || !(y1 == y1):
+        return IRect(clip.x, clip.y, 0, 0)
+    // keep the conversions to i32 in range
+    f32 lim = 1.0e8
+    x0 = math.clamp(x0, -lim, lim)
+    y0 = math.clamp(y0, -lim, lim)
+    x1 = math.clamp(x1, -lim, lim)
+    y1 = math.clamp(y1, -lim, lim)
+    i32 ix0 = i32(math.down(f64(x0)))
+    i32 iy0 = i32(math.down(f64(y0)))
+    i32 ix1 = i32(math.up(f64(x1)))
+    i32 iy1 = i32(math.up(f64(y1)))
+    if ix1 == ix0:
+        ix1 += 1
+    if iy1 == iy0:
+        iy1 += 1
+    return irect_intersect(IRect(ix0, iy0, ix1 - ix0, iy1 - iy0), clip)
+
+// Fills `p` transformed by `m` with `rule` into `out`, a mask over the
+// path's device bounds within `clip`.
+void fill_path(^Rasterizer r, ^Path p, Transform m, FillRule rule, IRect clip, ^Mask out):
+    flatten(p, m, TOLERANCE, &r^.pl)
+    fill_polylines(r, &r^.pl, rule, clip, out)
+
+// Fills the contours of `pl` (each closed implicitly) with `rule` into
+// `out`, a mask over their device bounds within `clip`.
+void fill_polylines(^Rasterizer r, ^Polylines pl, FillRule rule, IRect clip, ^Mask out):
+    IRect b = fill_bounds(pl, clip)
+    mask_reset(out, b)
+    if irect_empty(b):
+        return
+    accumulate(r, pl, b)
+    sweep(r, b, rule, out, 1.0)
+
+// Like `fill_polylines`, every coverage value multiplied by `scale` (0..1):
+// hairline strokes thinner than a device pixel use it.
+void fill_polylines_scaled(^Rasterizer r, ^Polylines pl, FillRule rule, IRect clip, f32 scale, ^Mask out):
+    IRect b = fill_bounds(pl, clip)
+    mask_reset(out, b)
+    if irect_empty(b):
+        return
+    accumulate(r, pl, b)
+    sweep(r, b, rule, out, scale)
+
+// Accumulates every edge of `pl` into the buffer for the window `b`.
+private void accumulate(^Rasterizer r, ^Polylines pl, IRect b):
+    ensure_acc(r, b.w, b.h)
+    f32 ox = f32(b.x)
+    f32 oy = f32(b.y)
+    f32 fw = f32(b.w)
+    f32 fh = f32(b.h)
+    i32 nc = contour_count(pl)
+    for c in 0..<nc:
+        i32 s = contour_start(pl, c)
+        i32 e = pl^.ends[c]
+        if e - s < 2:
+            continue
+        f32 px = pl^.xy[int(e - 1) * 2] - ox
+        f32 py = pl^.xy[int(e - 1) * 2 + 1] - oy
+        for i in s..<e:
+            f32 qx = pl^.xy[int(i) * 2] - ox
+            f32 qy = pl^.xy[int(i) * 2 + 1] - oy
+            clip_line(r, b.w, fw, fh, px, py, qx, qy)
+            px = qx
+            py = qy
+
+// Clips the edge to the window's rows and to 0 <= x <= w (what lies left of
+// the window becomes a vertical edge at x = 0; what lies right of it cannot
+// change a visible pixel and is dropped), then accumulates it.
+private void clip_line(^Rasterizer r, i32 w, f32 fw, f32 fh, f32 x0_in, f32 y0_in, f32 x1_in, f32 y1_in):
+    // not-a-number edges draw nothing; huge ones are clamped (paths
+    // reaching far outside the window keep their winding)
+    if !(x0_in == x0_in) || !(y0_in == y0_in) || !(x1_in == x1_in) || !(y1_in == y1_in):
+        return
+    f32 lim = 1.0e7
+    f32 x0 = math.clamp(x0_in, -lim, lim)
+    f32 y0 = math.clamp(y0_in, -lim, lim)
+    f32 x1 = math.clamp(x1_in, -lim, lim)
+    f32 y1 = math.clamp(y1_in, -lim, lim)
+    if y0 == y1:
+        return
+    if (y0 <= 0.0 && y1 <= 0.0) || (y0 >= fh && y1 >= fh):
+        return
+    if x0 >= fw && x1 >= fw:
+        return
+    // vertical clip
+    f32 dxdy = (x1 - x0) / (y1 - y0)
+    if y0 < 0.0:
+        x0 = x0 - y0 * dxdy
+        y0 = 0.0
+    else if y0 > fh:
+        x0 = x0 + (fh - y0) * dxdy
+        y0 = fh
+    if y1 < 0.0:
+        x1 = x1 - y1 * dxdy
+        y1 = 0.0
+    else if y1 > fh:
+        x1 = x1 + (fh - y1) * dxdy
+        y1 = fh
+    if y0 == y1:
+        return
+    // horizontal: split at x = 0 and x = w
+    if x0 <= 0.0 && x1 <= 0.0:
+        draw_line(r, w, 0.0, y0, 0.0, y1)
+        return
+    if x0 >= 0.0 && x1 >= 0.0 && x0 <= fw && x1 <= fw:
+        draw_line(r, w, x0, y0, x1, y1)
+        return
+    // general case: up to three pieces, in order along the edge
+
+    [4]f32 ts
+    int nt = 0
+    ts[0] = 0.0
+    nt = 1
+    f32 ta = (0.0 - x0) / (x1 - x0)
+    f32 tb = (fw - x0) / (x1 - x0)
+    if ta > tb:
+        f32 tt = ta
+        ta = tb
+        tb = tt
+    if ta > 0.0 && ta < 1.0:
+        ts[nt] = ta
+        nt += 1
+    if tb > 0.0 && tb < 1.0:
+        ts[nt] = tb
+        nt += 1
+    ts[nt] = 1.0
+    nt += 1
+
+    for k in 0..<(nt - 1):
+        f32 t0 = ts[k]
+        f32 t1 = ts[k + 1]
+        f32 xa = x0 + (x1 - x0) * t0
+        f32 ya = y0 + (y1 - y0) * t0
+        f32 xb = x0 + (x1 - x0) * t1
+        f32 yb = y0 + (y1 - y0) * t1
+        if k == nt - 2:
+            xb = x1
+            yb = y1
+        f32 xm = (xa + xb) * 0.5
+        if xm >= fw:
+            continue
+        if xm <= 0.0:
+            draw_line(r, w, 0.0, ya, 0.0, yb)
+        else:
+            draw_line(r, w, math.clamp(xa, 0.0, fw), ya, math.clamp(xb, 0.0, fw), yb)
+
+// Accumulates the signed area and cover of one edge, 0 <= x <= w, inside the
+// window's rows (font-rs's `draw_line`).
+private void draw_line(^Rasterizer r, i32 w, f32 xs, f32 ys, f32 xe, f32 ye):
+    if ys == ye:
+        return
+    f32 dir = 1.0
+    f32 x0 = xs
+    f32 y0 = ys
+    f32 x1 = xe
+    f32 y1 = ye
+    if ys > ye:
+        dir = -1.0
+        x0 = xe
+        y0 = ye
+        x1 = xs
+        y1 = ys
+    f32 fw = f32(w)
+    f32 dxdy = (x1 - x0) / (y1 - y0)
+    f32 x = x0
+    i32 ya = i32(y0)
+    i32 yb = i32(math.up(f64(y1)))
+    if yb > r^.cap_h:
+        yb = r^.cap_h
+    int stride = int(w) + 2
+    for y in ya..<yb:
+        f32 dy = math.min(f32(y + 1), y1) - math.max(f32(y), y0)
+        f32 xnext = math.clamp(x + dxdy * dy, 0.0, fw)
+        f32 d = dy * dir
+        f32 xa = x
+        f32 xb = xnext
+        if xa > xb:
+            xa = xnext
+            xb = x
+        f32 xaf = f32(i32(xa))
+        i32 xai = i32(xa)
+        i32 xbi = i32(math.up(f64(xb)))
+        f32 xbc = f32(xbi)
+        int base = int(y) * stride
+        if xbi <= xai + 1:
+            f32 xmf = 0.5 * (x + xnext) - xaf
+            r^.acc[#no_bounds base + int(xai)] += d - d * xmf
+            r^.acc[#no_bounds base + int(xai) + 1] += d * xmf
+            touch(r, y, xai, xai + 1)
+        else:
+            f32 s = 1.0 / (xb - xa)
+            f32 x0f = xa - xaf
+            f32 a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            f32 x1f = xb - xbc + 1.0
+            f32 am = 0.5 * s * x1f * x1f
+            r^.acc[#no_bounds base + int(xai)] += d * a0
+            if xbi == xai + 2:
+                r^.acc[#no_bounds base + int(xai) + 1] += d * (1.0 - a0 - am)
+            else:
+                f32 a1 = s * (1.5 - x0f)
+                r^.acc[#no_bounds base + int(xai) + 1] += d * (a1 - a0)
+                f32 ds = d * s
+                for xi in (xai + 2)..<(xbi - 1):
+                    r^.acc[#no_bounds base + int(xi)] += ds
+                f32 a2 = a1 + f32(xbi - xai - 3) * s
+                r^.acc[#no_bounds base + int(xbi) - 1] += d * (1.0 - a2 - am)
+            r^.acc[#no_bounds base + int(xbi)] += d * am
+            touch(r, y, xai, xbi)
+        x = xnext
+
+private void touch(^Rasterizer r, i32 y, i32 a, i32 b):
+    if a < r^.row_min[#no_bounds y]:
+        r^.row_min[#no_bounds y] = a
+    if b > r^.row_max[#no_bounds y]:
+        r^.row_max[#no_bounds y] = b
+
+// Turns the accumulated rows into coverage bytes (times `scale`) and clears
+// what it read.
+private void sweep(^Rasterizer r, IRect b, FillRule rule, ^Mask out, f32 scale):
+    int stride = int(b.w) + 2
+    int w = int(b.w)
+    bool eo = rule == FillRule.EvenOdd
+    f32 k = 255.0 * scale
+    for y in 0..<b.h:
+        i32 lo = r^.row_min[#no_bounds y]
+        i32 hi = r^.row_max[#no_bounds y]
+        if hi < lo:
+            continue
+        r^.row_min[#no_bounds y] = 2147483647
+        r^.row_max[#no_bounds y] = -1
+        int base = int(y) * stride
+        int ob = int(y) * w
+        f32 a = 0.0
+        int end = math.min(int(hi) + 1, w)
+        if eo:
+            for x in int(lo)..<end:
+                a += r^.acc[#no_bounds base + x]
+                r^.acc[#no_bounds base + x] = 0.0
+                out^.cov[#no_bounds ob + x] = cov_byte(a, true, k)
+        else:
+            // nonzero, inline: min(|a|, 1) · k, rounded (cov_byte's result)
+            for x in int(lo)..<end:
+                a += r^.acc[#no_bounds base + x]
+                r^.acc[#no_bounds base + x] = 0.0
+                f32 c = a if a >= 0.0 else -a
+                if c > 1.0:
+                    c = 1.0
+                out^.cov[#no_bounds ob + x] = u8(c * k + 0.5)
+        // the cells past the window (w, w + 1) only need clearing
+        for x in end..<(int(hi) + 1):
+            r^.acc[#no_bounds base + x] = 0.0
+        if end < w:
+            u8 v = cov_byte(a, eo, k)
+            if v != 0:
+                for x in end..<w:
+                    out^.cov[#no_bounds ob + x] = v
+
+private u8 cov_byte(f32 a, bool eo, f32 k):
+    f32 c = 0.0
+    if eo:
+        c = absf(a - 2.0 * f32(math.nearest(f64(a) * 0.5)))
+    else:
+        c = absf(a)
+    if c > 1.0:
+        c = 1.0
+    f32 v = c * k + 0.5
+    if v < 1.0:
+        return 0
+    if v >= 255.0:
+        return 255
+    return u8(v)
+
+f32 absf(f32 v):
+    return -v if v < 0.0 else v

@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.4 -->
-<!-- commit cc341d1a7513 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:geom/tess
 
 Polygon tessellation with winding rules.
@@ -40,7 +40,7 @@ working state is one private slot, `work`, so that rewrite changes no public nam
 139 declarations, 12 public.
 
 * `distinct enum i32 Error` — Why an add or a run failed. The numbers are this package's, 1800 to 1899,…
-* `string8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.
+* `[]const char8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.
 * `const i32 UNDEF = -1` — An unused polygon slot, a missing neighbour, or a vertex made by an intersection.
 * `const f64 MAX_COORD = 2251799813685248.0` — The largest coordinate magnitude the sweep accepts.
 * `enum i32 Winding: (Odd, Nonzero, Positive, Negative, AbsGeqTwo)` — Which regions are inside, by winding number: odd, nonzero, positive,…

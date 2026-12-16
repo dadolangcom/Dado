@@ -1,0 +1,785 @@
+// package textsys_linux — Veneer's TextSystem on Linux: fontconfig matches
+// and falls back, FreeType opens faces, reads their metrics and rasterises,
+// HarfBuzz shapes. No font data ships with Veneer; whatever the system has
+// installed is what is used.
+//
+// Matching keeps CSS semantics on top of fontconfig: each listed family is
+// tried in order and a match is accepted only when fontconfig's answer really
+// is that family (or a metric-compatible substitute, as Skia's fontconfig
+// interface allows), so `NoSuchFont, monospace` falls through to monospace
+// instead of taking fontconfig's default. Generic families resolve the way
+// Chrome on Linux resolves them (see `generic_candidates`).
+//
+// Metrics follow Chrome on Linux (Skia's FreeType backend, then Blink's
+// rounding): see `face_metrics`.
+//
+// Handles: `font()` answers an index into `insts` (a face at a size with its
+// synthesis). Handles are stable for the life of the LinuxText; every cache is
+// a flat array or a map of indices.
+//
+// Everything is under `when #OS == #LINUX` (as textsys/coretext is under
+// `#DARWIN`): on any other system the package is empty, so its importers name
+// it only in their Linux arm and need no fontconfig/FreeType/HarfBuzz headers.
+package textsys_linux
+
+import "core:strings"
+import "core:math"
+import "vendor:veneer/text"
+
+when #OS == #LINUX:
+    // The knobs a host may turn.
+    type Options:
+        // Blink on Linux with subpixel positioning (which headless Chrome uses
+        // with --font-render-hinting=none): when rounding lowered the descent,
+        // 1px moves from the ascent to the descent
+        // (blink/renderer/platform/fonts/font_metrics.cc, AscentDescentWithHacks).
+        bool subpixel_descent_fix
+
+    // The defaults: Chrome-on-Linux metrics.
+    Options default_options():
+        Options o
+        o.subpixel_descent_fix = false  // Chrome 153 (oracle): Liberation Serif 16px is 14/3/1, i.e. no fix
+        return o
+
+    // One face file (path + index) opened in FreeType and HarfBuzz, with what
+    // matching and metrics need, in font units, following Skia's conventions:
+    // `descent` positive below the baseline, `ul_pos` the underline's top below
+    // the baseline, `so_pos` the strikeout's top above it.
+    type Face:
+        ref []char8 path
+        // FC_INDEX: the face in a collection, a named instance in the high 16 bits.
+        i32 index
+        // The first family name fontconfig gives the face.
+        ref []char8 family
+        // OpenType weight (100..900) and whether it slants.
+        f32 weight
+        bool slanted
+        ^FT_FaceRec ft
+        ^hb_face_t hb
+        f32 upem
+        bool scalable
+        bool color
+        // -1 not asked yet, else 0/1: whether GSUB has `smcp`.
+        i32 small_caps
+        f32 ascent
+        f32 descent
+        f32 line_gap
+        f32 os2_x_height
+        f32 os2_cap_height
+        f32 ul_pos
+        f32 ul_thick
+        f32 so_pos
+        f32 so_thick
+        // OS/2 xAvgCharWidth and the head bbox width xMax − xMin (font units; 0 = none).
+        f32 avg_width
+        f32 max_width
+        // A web font (`add_font_data`): FreeType and HarfBuzz read `data`,
+        // which the face owns (heap); `path` is empty.
+        bool web
+        ref []u8 data
+
+    // A font handle: a face at a size, with synthesis, its HarfBuzz font and its
+    // metrics, and the request it answered (fallback faces are chosen and
+    // synthesised against it).
+    type Inst:
+        // -1 when the system has no usable font at all.
+        i32 face
+        f32 size
+        bool bold
+        // Synthetic slant: x += shear * y (y up). 0 = none.
+        f32 shear
+        ^hb_font_t hb
+        text.FontMetrics metrics
+        f32 req_weight
+        text.FontStyle req_style
+        f32 req_angle
+        f32 req_stretch
+        // The family (or generic alias) fontconfig is asked for fallbacks with.
+        ref []char8 fb_family
+
+    // A cached `font()` answer: the request, and the handle.
+    private type ReqEntry:
+        ref []char8 families
+        f32 size
+        f32 weight
+        text.FontStyle style
+        f32 angle
+        f32 stretch
+        i32 inst
+
+    // The Linux text system. Make one with `create`, free it with `destroy`.
+    type LinuxText using text.TextSystem:
+        Options opt
+        ^FcConfig fc
+        ^FT_LibraryRec ft
+        ^hb_buffer_t buf
+        ref []Face faces
+        ref []Inst insts
+        ref []ReqEntry reqs
+        // (inst << 32 | code point) → the fallback inst for it, -1 for none.
+        {u64: i32} fallback
+        // Scratch: the request key, NUL-terminated copies for C, shaped glyphs.
+        ref []char8 keybuf
+        // cbuf: the text being shaped; nbuf: family names; pbuf: file paths;
+        // lbuf: the language. Separate, because fallback opens faces mid-shaping.
+        ref []char8 cbuf
+        ref []char8 nbuf
+        ref []char8 pbuf
+        ref []char8 lbuf
+        ref []text.Glyph prim
+        ref []text.Glyph sub
+        ref []bool miss
+        // Web fonts (text/webfonts.dado): their `face` is an index into `faces`.
+        text.WebFonts web
+
+        i32 font(^self, []const []const char8 families, text.FontRequest req):
+            return lt_font(self, families, req)
+
+        text.FontMetrics metrics(^self, i32 font0):
+            i32 font = text.web_primary(&self.web, font0)
+            if font < 0 || font >= i32(#len(self.insts)):
+                text.FontMetrics m
+                return m
+            return self.insts[font].metrics
+
+        bool has_small_caps(^self, i32 font):
+            return lt_has_small_caps(self, text.web_primary(&self.web, font))
+
+        void shape(^self, i32 font, []const char8 txt, text.ShapeOptions o, ^text.GlyphRun out):
+            if text.is_web_handle(font):
+                text.web_shape(self, &self.web, font, txt, o, out)
+                return
+            lt_shape(self, font, txt, o, out)
+
+        !i32 add_font_data(^self, []u8 data, text.FontFaceDesc desc):
+            return lt_add_font_data(self, data, desc)
+
+        bool has_glyph(^self, i32 font, u32 cp):
+            if font < 0 || font >= i32(#len(self.insts)) || self.insts[font].hb == nil:
+                return false
+            u32 g = 0
+            return hb_font_get_nominal_glyph(self.insts[font].hb, cp, &g) != 0 && g != 0
+
+        text.GlyphImage rasterize(^self, i32 font, u32 glyph, f32 scale, f32 subpixel_x):
+            return lt_rasterize(self, font, glyph, scale, subpixel_x)
+
+        text.MaskGamma mask_gamma(^self):
+            return text.linux_mask_gamma()
+
+    // A text system with the default options.
+    LinuxText create():
+        return create_with(default_options())
+
+    // A text system with options `o`: loads the fontconfig configuration and
+    // starts FreeType.
+    LinuxText create_with(Options o):
+        LinuxText t
+        t.opt = o
+        t.fc = FcInitLoadConfigAndFonts()
+        ^FT_LibraryRec lib = nil
+        if FT_Init_FreeType(&lib) == 0:
+            t.ft = lib
+        t.buf = hb_buffer_create()
+        return t
+
+    // Give back every face, font, buffer and cache. Handles are invalid after.
+    void destroy(^LinuxText t):
+        for i in 0..<#len(t.insts):
+            if t.insts[i].hb != nil:
+                hb_font_destroy(t.insts[i].hb)
+            #delete(t.insts[i].fb_family)
+        for i in 0..<#len(t.faces):
+            if t.faces[i].hb != nil:
+                hb_face_destroy(t.faces[i].hb)
+            if t.faces[i].ft != nil:
+                _ = FT_Done_Face(t.faces[i].ft)
+            #delete(t.faces[i].path)
+            #delete(t.faces[i].family)
+            using #heap:
+                #delete(t.faces[i].data)
+        for i in 0..<#len(t.reqs):
+            #delete(t.reqs[i].families)
+        #delete(t.insts)
+        #delete(t.faces)
+        #delete(t.reqs)
+        #delete(t.fallback)
+        #delete(t.keybuf)
+        #delete(t.cbuf)
+        #delete(t.nbuf)
+        #delete(t.pbuf)
+        #delete(t.lbuf)
+        #delete(t.prim)
+        #delete(t.sub)
+        #delete(t.miss)
+        text.web_free(&t.web)
+        if t.buf != nil:
+            hb_buffer_destroy(t.buf)
+            t.buf = nil
+        if t.ft != nil:
+            _ = FT_Done_FreeType(t.ft)
+            t.ft = nil
+        if t.fc != nil:
+            FcConfigDestroy(t.fc)
+            t.fc = nil
+
+    // The file and collection index of the face behind `font` ("" when none).
+    []const char8 face_file(^LinuxText t, i32 font0):
+        i32 font = text.web_primary(&t.web, font0)
+        if font < 0 || font >= i32(#len(t.insts)) || t.insts[font].face < 0:
+            return ""
+        []const char8 p = t.faces[t.insts[font].face].path
+        return p
+
+    // The family name of the face behind `font` ("" when none).
+    []const char8 face_family(^LinuxText t, i32 font0):
+        i32 font = text.web_primary(&t.web, font0)
+        if font < 0 || font >= i32(#len(t.insts)) || t.insts[font].face < 0:
+            return ""
+        []const char8 f = t.faces[t.insts[font].face].family
+        return f
+
+    // Whether `font` synthesises bold, and its synthetic slant (0 for none).
+    (bool bold, f32 shear) synthesis(^LinuxText t, i32 font0):
+        i32 font = text.web_primary(&t.web, font0)
+        if font < 0 || font >= i32(#len(t.insts)):
+            return (false, 0.0)
+        return (t.insts[font].bold, t.insts[font].shear)
+
+    // ── small helpers ───────────────────────────────────────────────────────────
+
+    // For C: a `^const u8`, which a written-out pointer type cannot be converted to.
+    private type ConstBytes: ^const u8
+
+    private f32 round_px(f32 v):
+        return f32(math.down(f64(v) + 0.5))
+
+    // `s` copied into `buf` with a NUL after it; answers the C view of it.
+    private cstring to_c(^ref []char8 buf, []const char8 s):
+        using #heap:
+            #truncate(buf^, 0)
+            buf^ = #append(buf^, ..s)
+            return strings.terminated(buf)
+
+    // `s` copied into `buf` with a NUL after it, as fontconfig's `const FcChar8 *`.
+    private ConstBytes to_fc(^ref []char8 buf, []const char8 s):
+        _ = to_c(buf, s)
+        return ConstBytes(rawptr(&buf^[0]))
+
+    // `name` without surrounding white space and quotes.
+    []const char8 clean_family([]const char8 name):
+        []const char8 t = strings.trim(name)
+        i64 n = #len(t)
+        if n >= 2 && ((t[0] == '"' && t[n - 1] == '"') || (t[0] == '\'' && t[n - 1] == '\'')):
+            return strings.trim(t[1..<n - 1])
+        return t
+
+    // ── matching ────────────────────────────────────────────────────────────────
+
+    // Metric-compatible families Skia's fontconfig interface accepts in place of
+    // one another (SkFontConfigInterface_direct.cpp, GetFontEquivClass): a request
+    // for Arial may be answered by Liberation Sans, and so on.
+    private i32 equiv_class([]const char8 f):
+        if strings.equal_fold(f, "Arial") || strings.equal_fold(f, "Arimo") || strings.equal_fold(f, "Liberation Sans") || strings.equal_fold(f, "Albany") || strings.equal_fold(f, "Albany AMT"):
+            return 1
+        if strings.equal_fold(f, "Times New Roman") || strings.equal_fold(f, "Tinos") || strings.equal_fold(f, "Liberation Serif") || strings.equal_fold(f, "Thorndale") || strings.equal_fold(f, "Thorndale AMT"):
+            return 2
+        if strings.equal_fold(f, "Courier New") || strings.equal_fold(f, "Cousine") || strings.equal_fold(f, "Liberation Mono") || strings.equal_fold(f, "Cumberland") || strings.equal_fold(f, "Cumberland AMT"):
+            return 3
+        if strings.equal_fold(f, "Calibri") || strings.equal_fold(f, "Carlito"):
+            return 4
+        if strings.equal_fold(f, "Cambria") || strings.equal_fold(f, "Caladea"):
+            return 5
+        if strings.equal_fold(f, "Symbol") || strings.equal_fold(f, "Symbol Neu"):
+            return 6
+        return 0
+
+    // Whether family `got` (from fontconfig) answers a request for `want`.
+    private bool family_answers([]const char8 got, []const char8 want):
+        if strings.equal_fold(got, want):
+            return true
+        i32 c = equiv_class(want)
+        return c != 0 && c == equiv_class(got)
+
+    // The fontconfig names a CSS family name is tried as, in order, and whether
+    // fontconfig's answer is taken whatever family it is (a generic family maps to
+    // a fontconfig alias, which stands for "whatever the system prefers").
+    //
+    // The generic families follow Chrome on Linux, whose defaults are Times New
+    // Roman (serif, and the standard font), Arial (sans-serif), Monospace
+    // (monospace), Comic Sans MS (cursive) and Impact (fantasy) — each accepted
+    // only as itself or a metric-compatible substitute — and then the fontconfig
+    // alias of the same name. `ui-*` map to their plain counterparts (Chrome on
+    // Linux has no ui-* fonts and skips them; CSS allows either).
+    private i32 generic_candidates([]const char8 name, ^[3][]const char8 names, ^[3]bool any):
+        if strings.equal_fold(name, "serif") || strings.equal_fold(name, "ui-serif"):
+            names^[0] = "Times New Roman"
+            any^[0] = false
+            names^[1] = "serif"
+            any^[1] = true
+            return 2
+        if strings.equal_fold(name, "sans-serif") || strings.equal_fold(name, "ui-sans-serif") || strings.equal_fold(name, "ui-rounded") || strings.equal_fold(name, "sans"):
+            names^[0] = "Arial"
+            any^[0] = false
+            names^[1] = "sans-serif"
+            any^[1] = true
+            return 2
+        if strings.equal_fold(name, "monospace") || strings.equal_fold(name, "ui-monospace"):
+            names^[0] = "monospace"
+            any^[0] = true
+            return 1
+        if strings.equal_fold(name, "cursive"):
+            names^[0] = "Comic Sans MS"
+            any^[0] = false
+            names^[1] = "cursive"
+            any^[1] = true
+            return 2
+        if strings.equal_fold(name, "fantasy"):
+            names^[0] = "Impact"
+            any^[0] = false
+            names^[1] = "fantasy"
+            any^[1] = true
+            return 2
+        if strings.equal_fold(name, "system-ui"):
+            names^[0] = "system-ui"
+            any^[0] = true
+            return 1
+        if strings.equal_fold(name, "math"):
+            names^[0] = "math"
+            any^[0] = true
+            return 1
+        if strings.equal_fold(name, "emoji"):
+            names^[0] = "emoji"
+            any^[0] = true
+            return 1
+        if strings.equal_fold(name, "fangsong"):
+            names^[0] = "fangsong"
+            any^[0] = true
+            return 1
+        names^[0] = name
+        any^[0] = false
+        return 1
+
+    // fontconfig's slant for a CSS style.
+    private i32 fc_slant(text.FontStyle s):
+        if s == text.FontStyle.Italic:
+            return 100
+        if s == text.FontStyle.Oblique:
+            return 110
+        return 0
+
+    // Add the request's weight, slant, width and size to `pat`.
+    private void add_request(^FcPattern pat, text.FontRequest req):
+        _ = FcPatternAddDouble(pat, "weight", FcWeightFromOpenTypeDouble(#c.double(req.weight)))
+        _ = FcPatternAddInteger(pat, "slant", #c.int(fc_slant(req.style)))
+        _ = FcPatternAddInteger(pat, "width", #c.int(round_px(req.stretch)))
+        _ = FcPatternAddDouble(pat, "pixelsize", #c.double(req.size))
+
+    // fontconfig's best face for family `name` ("" for none: the system default),
+    // as an index into `faces`; -1 when it is not `name` (and `any` is false) or
+    // cannot be opened.
+    private i32 match_family(^LinuxText t, []const char8 name, bool any, text.FontRequest req):
+        if t.fc == nil:
+            return -1
+        ^FcPattern pat = FcPatternCreate()
+        if #len(name) > 0:
+            _ = FcPatternAddString(pat, "family", to_fc(&t.nbuf, name))
+        add_request(pat, req)
+        _ = FcConfigSubstitute(t.fc, pat, FcMatchKind.FcMatchPattern)
+        FcDefaultSubstitute(pat)
+        FcResult r = FcResult.FcResultNoMatch
+        ^FcPattern got = FcFontMatch(t.fc, pat, &r)
+        FcPatternDestroy(pat)
+        if got == nil:
+            return -1
+        bool ok = any
+        if !ok:
+            for n in 0..<64:
+                ^u8 s = nil
+                if FcPatternGetString(got, "family", #c.int(n), &s) != FcResult.FcResultMatch:
+                    break
+                []const char8 fam = strings.borrow_from_cstring(cstring(rawptr(s)))
+                if family_answers(fam, name):
+                    ok = true
+                    break
+        i32 face = -1
+        if ok:
+            face = face_from_pattern(t, got)
+        FcPatternDestroy(got)
+        return face
+
+    // The face a fontconfig font pattern names (FC_FILE, FC_INDEX), opened on
+    // first use; -1 when it cannot be.
+    private i32 face_from_pattern(^LinuxText t, ^FcPattern p):
+        ^u8 file = nil
+        if FcPatternGetString(p, "file", 0, &file) != FcResult.FcResultMatch || file == nil:
+            return -1
+        []const char8 path = strings.borrow_from_cstring(cstring(rawptr(file)))
+        #c.int index = 0
+        _ = FcPatternGetInteger(p, "index", 0, &index)
+        for i in 0..<#len(t.faces):
+            []const char8 fp = t.faces[i].path
+            if t.faces[i].index == i32(index) && fp == path:
+                return i32(i)
+        #c.double w = 80.0
+        _ = FcPatternGetDouble(p, "weight", 0, &w)
+        #c.int slant = 0
+        _ = FcPatternGetInteger(p, "slant", 0, &slant)
+        ^u8 fam = nil
+        []const char8 family = ""
+        if FcPatternGetString(p, "family", 0, &fam) == FcResult.FcResultMatch && fam != nil:
+            family = strings.borrow_from_cstring(cstring(rawptr(fam)))
+        return open_face(t, path, i32(index), family, f32(f64(FcWeightToOpenTypeDouble(w))), slant != 0)
+
+    // Open face `index` of `path` in FreeType and HarfBuzz and read its metrics.
+    private i32 open_face(^LinuxText t, []const char8 path, i32 index, []const char8 family, f32 weight, bool slanted):
+        if t.ft == nil:
+            return -1
+        cstring c = to_c(&t.pbuf, path)
+        ^FT_FaceRec ft = nil
+        if FT_New_Face(t.ft, c, #c.long(index), &ft) != 0 || ft == nil:
+            return -1
+        ^hb_blob_t blob = hb_blob_create_from_file(c)
+        ^hb_face_t hb = hb_face_create(blob, #c.uint(index & 0xFFFF))
+        hb_blob_destroy(blob)
+        Face f
+        return adopt_face(t, f, ft, hb, path, index, family, weight, slanted)
+
+    // Reads what matching and metrics need from an opened face and keeps it
+    // (`f` may carry the web font's data already); answers its index.
+    private i32 adopt_face(^LinuxText t, Face f0, ^FT_FaceRec ft, ^hb_face_t hb, []const char8 path, i32 index, []const char8 family, f32 weight, bool slanted):
+        Face f = f0
+        f.index = index
+        f.weight = weight
+        f.slanted = slanted
+        f.ft = ft
+        f.hb = hb
+        f.small_caps = -1
+        [19]i64 v
+        veneer_ft_face_info(ft, &v[0])
+        f.scalable = (v[0] & 1) != 0
+        // FT_FACE_FLAG_COLOR
+        f.color = (v[0] & (1 << 14)) != 0
+        f32 upem = f32(hb_face_get_upem(hb))
+        if upem <= 0.0:
+            upem = f32(v[1])
+        if upem <= 0.0:
+            upem = 1000.0
+        f.upem = upem
+        // Skia (SkScalerContext_FreeType::generateFontMetrics): OS/2 typo metrics
+        // when USE_TYPO_METRICS (fsSelection bit 7) is set, else FreeType's
+        // ascender/descender (hhea, falling back to typo, then win), with the
+        // leading `height + descender - ascender`.
+        if v[8] >= 0 && (v[9] & 128) != 0 && (v[10] != 0 || v[11] != 0):
+            f.ascent = f32(v[10])
+            f.descent = f32(0 - v[11])
+            f.line_gap = f32(v[12])
+        else:
+            f.ascent = f32(v[2])
+            f.descent = f32(0 - v[3])
+            f.line_gap = f32(v[4] + v[3] - v[2])
+        if v[8] >= 0:
+            f.os2_x_height = f32(v[13])
+            f.os2_cap_height = f32(v[14])
+            f.so_thick = f32(v[15])
+            f.so_pos = f32(v[16])
+        f.ul_thick = f32(v[6])
+        f.avg_width = f32(v[17]) if v[17] > 0 else 0.0
+        f.max_width = f32(v[18]) if v[18] > 0 else 0.0
+        // FreeType's underline_position is the stem's centre; Skia adds half the
+        // thickness back (integer division, as Skia) to get its top.
+        f.ul_pos = f32(0 - (v[5] + v[6] / 2))
+        using #heap:
+            f.path = strings.clone(path)
+            f.family = strings.clone(family)
+            i32 fi = i32(#len(t.faces))
+            t.faces = #append(t.faces, f)
+            return fi
+
+    // Opens `data` (an sfnt file; the face at index 0 of a collection) as a
+    // web face and registers it with `desc` (text/webfonts.dado). FreeType
+    // and HarfBuzz read a heap copy of the bytes the face owns until
+    // `destroy`. Fails 1 when FreeType cannot open it.
+    !i32 lt_add_font_data(^LinuxText t, []u8 data, text.FontFaceDesc desc):
+        if t.ft == nil || #len(data) < 12:
+            fail 1
+        Face f
+        f.web = true
+        using #heap:
+            f.data = #make([]u8, #len(data))
+            for i in 0..<#len(data):
+                f.data[i] = data[i]
+        ^FT_FaceRec ft = nil
+        if FT_New_Memory_Face(t.ft, ConstBytes(rawptr(&f.data[0])), #c.long(#len(f.data)), 0, &ft) != 0 || ft == nil:
+            using #heap:
+                #delete(f.data)
+            fail 1
+        ^hb_face_t hb = veneer_hb_face_from_memory(ConstBytes(rawptr(&f.data[0])), #c.uint(#len(f.data)))
+        []const char8 fam = text.unquote_family(desc.family)
+        i32 face = adopt_face(t, f, ft, hb, "", 0, fam, desc.weight_max, desc.style != text.FontStyle.Normal)
+        return text.web_register(&t.web, face, desc)
+
+    // Blink's synthesis rule (font_cache_skia.cc, CreateFontPlatformData): bold
+    // when the requested weight exceeds the face's by more than 200, italic when
+    // italic (here: or oblique) is asked of an upright face. The slant is Skia's
+    // fake-italic skew, 1/4 (font_platform_data.cc: setSkewX(-SK_Scalar1 / 4)),
+    // or tan(angle) for an explicit oblique angle other than the default 14°.
+    //
+    // A web face follows Blink's rule for `@font-face` faces instead
+    // (css_segmented_font_face.cc): bold when 600 or more is asked of a face
+    // whose font-weight descriptor stays under 600 (`Face.weight` holds the
+    // descriptor's upper end).
+    private (bool bold, f32 shear) synthesis_for(^Face f, f32 weight, text.FontStyle style, f32 angle):
+        bool bold = weight > f.weight + 200.0
+        if f.web:
+            bold = weight >= 600.0 && f.weight < 600.0
+        f32 shear = 0.0
+        if style != text.FontStyle.Normal && !f.slanted:
+            shear = 0.25
+            if style == text.FontStyle.Oblique && angle != 0.0 && angle != 14.0:
+                shear = f32(math.tangent(math.radians(f64(angle))))
+        return (bold, shear)
+
+    // The handle for face `face` at `size` with the given synthesis, made on
+    // first use.
+    private i32 make_inst(^LinuxText t, i32 face, text.FontRequest req, []const char8 fb_family):
+        bool bold = false
+        f32 shear = 0.0
+        if face >= 0:
+            (bold, shear) = synthesis_for(&t.faces[face], req.weight, req.style, req.oblique_angle)
+        for i in 0..<#len(t.insts):
+            if t.insts[i].face == face && t.insts[i].size == req.size && t.insts[i].bold == bold && t.insts[i].shear == shear:
+                return i32(i)
+        Inst n
+        n.face = face
+        n.size = req.size
+        n.bold = bold
+        n.shear = shear
+        n.req_weight = req.weight
+        n.req_style = req.style
+        n.req_angle = req.oblique_angle
+        n.req_stretch = req.stretch
+        if face >= 0:
+            ^hb_font_t hf = hb_font_create(t.faces[face].hb)
+            hb_ot_font_set_funcs(hf)
+            // 16.16 px, as Blink's HarfBuzzFace (SkiaScalarToHarfBuzzPosition).
+            #c.int s = #c.int(round_px(req.size * 65536.0))
+            hb_font_set_scale(hf, s, s)
+            i32 inst_index = t.faces[face].index >> 16
+            if inst_index > 0:
+                hb_font_set_var_named_instance(hf, #c.uint(inst_index - 1))
+            n.hb = hf
+            n.metrics = face_metrics(t, &t.faces[face], hf, req.size)
+        else:
+            n.metrics = fallback_metrics(req.size)
+        using #heap:
+            n.fb_family = strings.clone(fb_family)
+            i32 h = i32(#len(t.insts))
+            t.insts = #append(t.insts, n)
+            return h
+
+    // A handle to the best face for `families` / `req` (CSS Fonts 4 §5 as
+    // fontconfig allows): each family in order, accepted only when fontconfig
+    // answers with that family (see `generic_candidates`); then Chrome's last
+    // resort, the standard font (Times New Roman, then fontconfig's serif), then
+    // anything fontconfig has.
+    //
+    // Web fonts first: when a listed family names faces registered with
+    // `add_font_data`, the answer is a composite handle (text/webfonts.dado)
+    // over those faces and the system font of the other families.
+    i32 lt_font(^LinuxText t, []const []const char8 families, text.FontRequest req0):
+        text.FontRequest req = req0
+        if !(req.size > 0.0):
+            req.size = 16.0
+        if !(req.weight >= 1.0 && req.weight <= 1000.0):
+            req.weight = 400.0
+        if !(req.stretch > 0.0):
+            req.stretch = 100.0
+        if #len(t.web.faces) == 0:
+            return system_font(t, families, req)
+        i32 hit = text.web_lookup(&t.web, families, req)
+        if hit >= 0:
+            return hit
+        text.WebPlan p
+        if !text.web_plan(&t.web, families, req, &p):
+            text.web_plan_free(&p)
+            i32 sys = system_font(t, families, req)
+            text.web_store_plain(&t.web, families, req, sys)
+            return sys
+        ref []i32 fonts
+        using #heap:
+            for wf in p.faces:
+                fonts = #append(fonts, make_inst(t, t.web.faces[wf].face, req, ""))
+        i32 sys = system_font(t, p.rest[:], req)
+        i32 h = text.web_store(&t.web, families, req, &p, fonts[:], sys)
+        using #heap:
+            #delete(fonts)
+        text.web_plan_free(&p)
+        return h
+
+    // `lt_font` without web fonts (`req` normalised).
+    private i32 system_font(^LinuxText t, []const []const char8 families, text.FontRequest req):
+        using #heap:
+            #truncate(t.keybuf, 0)
+            for f in families:
+                t.keybuf = #append(t.keybuf, ..f)
+                t.keybuf = #append(t.keybuf, '\n')
+        []const char8 key = t.keybuf
+        for i in 0..<#len(t.reqs):
+            ^ReqEntry e = &t.reqs[i]
+            if e.size != req.size || e.weight != req.weight || e.style != req.style || e.angle != req.oblique_angle || e.stretch != req.stretch:
+                continue
+            []const char8 k = e.families
+            if k == key:
+                return e.inst
+        i32 face = -1
+        []const char8 fb = ""
+        [3][]const char8 names
+        [3]bool any
+        for f in families:
+            []const char8 name = clean_family(f)
+            if #len(name) == 0:
+                continue
+            i32 n = generic_candidates(name, &names, &any)
+            for c in 0..<n:
+                face = match_family(t, names[c], any[c], req)
+                if face >= 0:
+                    fb = names[c]
+                    break
+            if face >= 0:
+                break
+        if face < 0:
+            face = match_family(t, "Times New Roman", false, req)
+            fb = "serif"
+        if face < 0:
+            face = match_family(t, "serif", true, req)
+        if face < 0:
+            face = match_family(t, "", true, req)
+            fb = ""
+        // `fb` may view `names`, `families` or a literal; make_inst copies it.
+        i32 h = make_inst(t, face, req, fb)
+        using #heap:
+            ReqEntry e
+            []const char8 k2 = t.keybuf
+            e.families = strings.clone(k2)
+            e.size = req.size
+            e.weight = req.weight
+            e.style = req.style
+            e.angle = req.oblique_angle
+            e.stretch = req.stretch
+            e.inst = h
+            t.reqs = #append(t.reqs, e)
+        return h
+
+    // ── metrics ─────────────────────────────────────────────────────────────────
+
+    // Metrics when no face could be opened.
+    private text.FontMetrics fallback_metrics(f32 size):
+        text.FontMetrics m
+        m.ascent = round_px(size * 0.8)
+        m.descent = round_px(size * 0.2)
+        m.line_gap = 0.0
+        m.x_height = size * 0.5
+        m.cap_height = size * 0.7
+        m.zero_advance = size * 0.5
+        m.ic_advance = size
+        m.space_advance = size * 0.25
+        m.underline_offset = size * 0.1
+        m.underline_thickness = size / 14.0
+        m.strikeout_offset = size * 0.25
+        m.strikeout_thickness = size / 14.0
+        return m
+
+    // The advance of code point `cp` in `hf` (px), or `none` when it has no glyph.
+    private f32 cp_advance(^hb_font_t hf, u32 cp, f32 none):
+        u32 g = 0
+        if hb_font_get_nominal_glyph(hf, cp, &g) == 0 || g == 0:
+            return none
+        return f32(hb_font_get_glyph_h_advance(hf, g)) / 65536.0
+
+    // The top of code point `cp`'s glyph above the baseline (px), 0 without one.
+    private f32 cp_top(^hb_font_t hf, u32 cp):
+        u32 g = 0
+        if hb_font_get_nominal_glyph(hf, cp, &g) == 0 || g == 0:
+            return 0.0
+        hb_glyph_extents_t e
+        if hb_font_get_glyph_extents(hf, g, &e) == 0:
+            return 0.0
+        return f32(e.y_bearing) / 65536.0
+
+    // Metrics of `f` at `size`, as Chrome on Linux has them.
+    //
+    // Skia (SkScalerContext_FreeType::generateFontMetrics) gives ascent, descent
+    // and leading in px (see `open_face` for which tables), x-height from OS/2
+    // sxHeight (version ≥ 2) else the top of 'x', cap height from sCapHeight else
+    // 'H', underline from FreeType's post values, strikeout from OS/2. Blink
+    // (FontMetrics::AscentDescentWithHacks, SimpleFontData::PlatformInit) then
+    // rounds ascent, descent and line gap to whole px (SkScalarRoundToScalar),
+    // and on Linux with subpixel positioning moves 1px from ascent to descent when
+    // rounding lowered the descent (`Options.subpixel_descent_fix`). x-height, cap
+    // height and the advances stay fractional. DejaVu Sans at 16px: ascent
+    // 1901/2048·16 = 14.85 → 15, descent 483/2048·16 = 3.77 → 4, gap 0.
+    private text.FontMetrics face_metrics(^LinuxText t, ^Face f, ^hb_font_t hf, f32 size):
+        text.FontMetrics m
+        if f.ascent == 0.0 && f.descent == 0.0:
+            m = fallback_metrics(size)
+        f32 k = size / f.upem
+        if f.ascent != 0.0 || f.descent != 0.0:
+            f32 asc = f.ascent * k
+            f32 desc = f.descent * k
+            m.ascent = round_px(asc)
+            m.descent = round_px(desc)
+            if t.opt.subpixel_descent_fix && m.descent < desc && m.ascent >= 1.0:
+                m.descent += 1.0
+                m.ascent -= 1.0
+            m.line_gap = round_px(f.line_gap * k)
+        m.x_height = f.os2_x_height * k
+        if m.x_height <= 0.0:
+            m.x_height = cp_top(hf, 0x78)
+        if m.x_height <= 0.0:
+            m.x_height = size * 0.5
+        m.cap_height = f.os2_cap_height * k
+        if m.cap_height <= 0.0:
+            m.cap_height = cp_top(hf, 0x48)
+        if m.cap_height <= 0.0:
+            m.cap_height = m.ascent
+        m.zero_advance = cp_advance(hf, 0x30, size * 0.5)
+        m.ic_advance = cp_advance(hf, 0x6C34, size)
+        m.space_advance = cp_advance(hf, 0x20, size * 0.25)
+        if f.ul_thick > 0.0:
+            m.underline_offset = f.ul_pos * k
+            m.underline_thickness = f.ul_thick * k
+        else:
+            m.underline_offset = size * 0.1
+            m.underline_thickness = size / 14.0
+        if f.so_thick > 0.0:
+            m.strikeout_offset = f.so_pos * k
+            m.strikeout_thickness = f.so_thick * k
+        else:
+            m.strikeout_offset = m.x_height * 0.5
+            m.strikeout_thickness = m.underline_thickness
+        m.avg_char_width = f.avg_width * k
+        m.max_char_width = f.max_width * k
+        return m
+
+    // Whether `font`'s face has OpenType small capitals (`smcp` in GSUB).
+    bool lt_has_small_caps(^LinuxText t, i32 font):
+        if font < 0 || font >= i32(#len(t.insts)) || t.insts[font].face < 0:
+            return false
+        ^Face f = &t.faces[t.insts[font].face]
+        if f.small_caps >= 0:
+            return f.small_caps == 1
+        u32 smcp = tag("smcp")
+        bool found = false
+        [32]u32 tags
+        #c.uint start = 0
+        for start < 4096:
+            #c.uint count = 32
+            _ = hb_ot_layout_table_get_feature_tags(f.hb, tag("GSUB"), start, &count, &tags[0])
+            for i in 0..<i64(count):
+                if tags[i] == smcp:
+                    found = true
+            if count < 32 || found:
+                break
+            start += 32
+        f.small_caps = 1 if found else 0
+        return found

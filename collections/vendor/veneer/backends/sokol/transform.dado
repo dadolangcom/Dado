@@ -1,0 +1,333 @@
+// push_transform / pop_transform (backend.Backend), as
+// the raylib backend does them (backends/raylib/transform.dado): a pure
+// translation moves the view; anything else renders into a layer target in
+// local space (scale quantised to eighth octaves, capped by the frame
+// size), composited as one linearly sampled, transformed textured polygon
+// (sgp_draw with uvs) clipped to the parent's clip; a singular matrix or an
+// invisible region pushes an empty clip.
+//
+// Kept layers, as in the raylib backend: an animated transform (a `key`)
+// renders its whole `bounds` into a target of its own (sized to them), kept
+// with its `serial`; a later frame with the same key, serial, bounds and
+// scale draws nothing (push_transform answers false) and pop_transform
+// composites the kept target with the new matrix.
+package sokol_backend
+
+import "core:math"
+import "vendor:sokol/sokol_gfx"
+import "vendor:sokol/sokol_gp"
+import "vendor:veneer/base"
+
+const u32 KEEP_FRAMES = 120
+const i32 KEEP_MAX = 32
+
+// A kept transform layer (see the file comment).
+type TCache:
+    u64 key
+    i64 serial
+    Target target
+    bool has_target
+    f32 ox
+    f32 oy
+    f32 ls
+    base.Rect bounds
+    f32 rw
+    f32 rh
+    u32 used
+    bool valid
+
+// Releases every kept layer.
+void tcache_clear(^SokolBackend b):
+    if b.gfx_ready:
+        for c in b.tcache:
+            if c.has_target:
+                destroy_target(c.target)
+    #truncate(b.tcache, 0)
+
+private void tcache_age(^SokolBackend b):
+    for i in 0..<#len(b.tcache):
+        ^TCache c = &b.tcache[i]
+        if c^.has_target && c^.valid && b.frame_no - c^.used > KEEP_FRAMES:
+            destroy_target(c^.target)
+            c^.has_target = false
+            c^.valid = false
+            c^.key = 0
+
+private i32 tcache_slot(^SokolBackend b, u64 key):
+    i32 free = -1
+    for i in 0..<i32(#len(b.tcache)):
+        if b.tcache[i].key == key:
+            return i
+        if b.tcache[i].key == 0 && free < 0:
+            free = i
+    if free >= 0:
+        return free
+    if i32(#len(b.tcache)) >= KEEP_MAX:
+        return -1
+    TCache c
+    using #heap:
+        b.tcache = #append(b.tcache, c)
+    return i32(#len(b.tcache)) - 1
+
+// One open push_transform.
+type TLevel:
+    bool layer
+    i32 layer_index
+    i32 rt
+    f32 px
+    f32 py
+    f32 ps
+    i32 clip_base
+    base.Affine m
+    f32 rw
+    f32 rh
+    // A kept layer (index in `tcache`, -1: none).
+    i32 cache
+
+// A textured polygon vertex (target px, uv).
+type TexVert:
+    f32 x
+    f32 y
+    f32 u
+    f32 v
+
+void transforms_reset(^SokolBackend b):
+    tcache_age(b)
+    #truncate(b.tlevels, 0)
+    b.view_x = 0.0
+    b.view_y = 0.0
+    b.view_scale = 0.0
+
+private f32 quantise_scale(f32 s):
+    if s <= 0.0:
+        return 1.0
+    f64 l = math.log_2(f64(s))
+    f64 q = math.nearest(l * 8.0) / 8.0
+    return f32(math.two_to(q))
+
+private void push_raw_clip(^SokolBackend b, base.Rect r):
+    using #heap:
+        b.clips.rects = #append(b.clips.rects, r)
+    apply_scissor(b)
+
+// push_transform for an animated transform: 0 the kept layer is reused,
+// 1 it is (re)drawn, -1 it cannot be kept (the caller falls back).
+private i32 cached_push(^SokolBackend b, base.Affine m, base.Rect bounds, u64 key, i64 serial, ^TLevel lv):
+    if base.is_empty(bounds) || !base.invertible(m):
+        return -1
+    f32 s = device_scale(b)
+    f32 ls = quantise_scale(s * base.max_scale(m))
+    f32 pad = 1.0 / ls
+    i32 rw = i32(math.up(f64(bounds.w * ls))) + 2
+    i32 rh = i32(math.up(f64(bounds.h * ls))) + 2
+    if rw > b.width || rh > b.height || rw <= 0 || rh <= 0:
+        return -1
+    i32 ci = tcache_slot(b, key)
+    if ci < 0:
+        return -1
+    ^TCache c = &b.tcache[ci]
+    bool hit = c^.valid && c^.key == key && c^.serial == serial && c^.ls == ls && c^.bounds == bounds
+    lv^.layer = true
+    lv^.cache = ci
+    lv^.rw = f32(rw)
+    lv^.rh = f32(rh)
+    c^.used = b.frame_no
+    if hit:
+        using #heap:
+            lv^.layer_index = i32(#len(b.layers))
+            b.layers = #append(b.layers, Layer(-1, 1.0, false))
+            b.tlevels = #append(b.tlevels, lv^)
+        return 0
+    seg_close(b)
+    if !c^.has_target || c^.target.w < rw || c^.target.h < rh:
+        if c^.has_target:
+            destroy_target(c^.target)
+        c^.target = make_target(rw if rw > 64 else 64, rh if rh > 64 else 64)
+        c^.has_target = true
+    c^.target.cleared = false
+    c^.key = key
+    c^.serial = serial
+    c^.ls = ls
+    c^.bounds = bounds
+    c^.ox = bounds.x - pad
+    c^.oy = bounds.y - pad
+    c^.rw = f32(rw)
+    c^.rh = f32(rh)
+    c^.valid = true
+    using #heap:
+        lv^.layer_index = i32(#len(b.layers))
+        b.layers = #append(b.layers, Layer(ci, 1.0, true))
+        b.tlevels = #append(b.tlevels, lv^)
+        b.clips.rects = #append(b.clips.rects, base.Rect(0.0, 0.0, f32(rw), f32(rh)))
+    b.view_x = c^.ox
+    b.view_y = c^.oy
+    b.view_scale = ls
+    seg_begin(b, CACHE_TARGET + ci)
+    return 1
+
+bool transform_push(^SokolBackend b, base.Affine m, base.Rect bounds, u64 key, i64 serial):
+    TLevel lv
+    lv.px = b.view_x
+    lv.py = b.view_y
+    lv.ps = b.view_scale
+    lv.clip_base = i32(#len(b.clips.rects))
+    lv.m = m
+    lv.rt = -1
+    lv.layer_index = -1
+    lv.cache = -1
+    f32 s = device_scale(b)
+    if !b.in_frame:
+        using #heap:
+            b.tlevels = #append(b.tlevels, lv)
+        return true
+    if key != 0 && serial != 0:
+        i32 k = cached_push(b, m, bounds, key, serial, &lv)
+        if k >= 0:
+            return k == 1
+    if base.is_translation(m):
+        b.view_x = b.view_x - m.e
+        b.view_y = b.view_y - m.f
+        b.view_scale = s
+        using #heap:
+            b.tlevels = #append(b.tlevels, lv)
+        return true
+    base.Rect ct = clip_current(&b.clips)
+    base.Rect parent_css = base.Rect(ct.x / s + b.view_x, ct.y / s + b.view_y, ct.w / s, ct.h / s)
+    base.Rect region = base.Rect(0.0, 0.0, 0.0, 0.0)
+    if base.invertible(m) && !base.is_empty(parent_css):
+        region = base.bounds(base.invert(m), parent_css)
+        if !base.is_empty(bounds):
+            region = base.intersect(bounds, region)
+    if base.is_empty(region):
+        using #heap:
+            b.tlevels = #append(b.tlevels, lv)
+        push_raw_clip(b, base.Rect(0.0, 0.0, 0.0, 0.0))
+        return false
+    f32 ls = quantise_scale(s * base.max_scale(m))
+    f32 fw = f32(b.width - 2)
+    f32 fh = f32(b.height - 2)
+    if region.w * ls > fw:
+        ls = fw / region.w
+    if region.h * ls > fh:
+        ls = fh / region.h
+    if ls <= 0.0:
+        ls = 1.0
+    f32 pad = 1.0 / ls
+    f32 rw = f32(math.up(f64(region.w * ls))) + 2.0
+    f32 rh = f32(math.up(f64(region.h * ls))) + 2.0
+    if rw > f32(b.width):
+        rw = f32(b.width)
+    if rh > f32(b.height):
+        rh = f32(b.height)
+    i32 rt = acquire_layer(b)
+    seg_close(b)
+    lv.layer = true
+    lv.rt = rt
+    lv.rw = rw
+    lv.rh = rh
+    using #heap:
+        lv.layer_index = i32(#len(b.layers))
+        b.layers = #append(b.layers, Layer(rt, 1.0, false))
+        b.tlevels = #append(b.tlevels, lv)
+        b.clips.rects = #append(b.clips.rects, base.Rect(0.0, 0.0, rw, rh))
+    b.layer_targets[rt].cleared = false
+    b.view_x = region.x - pad
+    b.view_y = region.y - pad
+    b.view_scale = ls
+    seg_begin(b, rt)
+    return true
+
+private ref []TexVert clip_tex(ref []TexVert vs, i32 axis, f32 v, bool ge):
+    ref []TexVert out
+    i64 n = #len(vs)
+    for i in 0..<n:
+        TexVert p = vs[i]
+        TexVert q = vs[(i + 1) % n]
+        f32 pc = p.x if axis == 0 else p.y
+        f32 qc = q.x if axis == 0 else q.y
+        bool pin = pc >= v if ge else pc <= v
+        bool qin = qc >= v if ge else qc <= v
+        if pin:
+            out = #append(out, p)
+        if pin != qin:
+            f32 t = (v - pc) / (qc - pc)
+            out = #append(out, TexVert(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.u + (q.u - p.u) * t, p.v + (q.v - p.v) * t))
+    #delete(vs)
+    return out
+
+void transform_pop(^SokolBackend b):
+    i64 n = #len(b.tlevels)
+    if n == 0:
+        return
+    TLevel lv = b.tlevels[n - 1]
+    #truncate(b.tlevels, n - 1)
+    if !lv.layer:
+        b.view_x = lv.px
+        b.view_y = lv.py
+        b.view_scale = lv.ps
+        if i32(#len(b.clips.rects)) > lv.clip_base:
+            #truncate(b.clips.rects, lv.clip_base)
+            apply_scissor(b)
+        return
+    for i32(#len(b.layers)) > lv.layer_index + 1:
+        layer_pop(b)
+    f32 ls = b.view_scale
+    f32 ox = b.view_x
+    f32 oy = b.view_y
+    sokol_gfx.sg_view tview = b.layer_targets[lv.rt].tex if lv.rt >= 0 else b.frame.tex
+    f32 tw = f32(b.width)
+    f32 th = f32(b.height)
+    bool drew = true
+    if lv.cache >= 0:
+        ^TCache c = &b.tcache[lv.cache]
+        ls = c^.ls
+        ox = c^.ox
+        oy = c^.oy
+        tview = c^.target.tex
+        tw = f32(c^.target.w)
+        th = f32(c^.target.h)
+        drew = b.layers[lv.layer_index].cache
+    #truncate(b.layers, lv.layer_index)
+    #truncate(b.clips.rects, lv.clip_base)
+    b.view_x = lv.px
+    b.view_y = lv.py
+    b.view_scale = lv.ps
+    if drew:
+        seg_close(b)
+        seg_begin(b, current_target(b))
+    else:
+        apply_scissor(b)
+    f32 ps = device_scale(b)
+    ref []TexVert vs
+    for k in 0..<4:
+        f32 ux = lv.rw if k == 1 || k == 2 else 0.0
+        f32 uy = lv.rh if k >= 2 else 0.0
+        base.Point pp = base.apply(lv.m, base.Point(ox + ux / ls, oy + uy / ls))
+        f32 tv = (th - uy) / th if b.flip_v else uy / th
+        vs = #append(vs, TexVert((pp.x - b.view_x) * ps, (pp.y - b.view_y) * ps, ux / tw, tv))
+    base.Rect c = clip_current(&b.clips)
+    vs = clip_tex(vs, 0, c.x, true)
+    vs = clip_tex(vs, 0, c.x + c.w, false)
+    vs = clip_tex(vs, 1, c.y, true)
+    vs = clip_tex(vs, 1, c.y + c.h, false)
+    i64 m = #len(vs)
+    if m >= 3 && ensure_room(b, i32(m - 2) * 3):
+        ref []sokol_gp.sgp_vertex tris
+        for i in 1..<(m - 1):
+            for v in [vs[0], vs[i], vs[i + 1]]:
+                sokol_gp.sgp_vertex x
+                x.position.x = v.x
+                x.position.y = v.y
+                x.texcoord.x = v.u
+                x.texcoord.y = v.v
+                x.color = sokol_gp.sgp_color_ub4(255, 255, 255, 255)
+                tris = #append(tris, x)
+        sokol_gp.sgp_set_view(0, tview)
+        sokol_gp.sgp_set_sampler(0, image_sampler(b))
+        sokol_gp.sgp_draw(u32(sokol_gfx.sg_primitive_type.SG_PRIMITIVETYPE_TRIANGLES), &tris[0], u32(#len(tris)))
+        sokol_gp.sgp_reset_sampler(0)
+        sokol_gp.sgp_reset_view(0)
+        #delete(tris)
+    #delete(vs)
+    if lv.cache < 0:
+        b.layer_busy[lv.rt] = false

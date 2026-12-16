@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6cb64404021e (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:shader
 
 core:shader — what a compiled DadoGL shader looks like to the program that
@@ -49,9 +49,9 @@ implementer's code does.
 * `enum Format: (Wgsl, Glsl, Essl, Hlsl, Msl, Spirv, Dxil, Metallib)` — The closed set of formats a shader is compiled to, one per `--shader=`
 * `bool is_text(Format f)` — Whether `f` is a text format, answered by `to_string`, rather than a binary…
 * `enum Stage: (Vertex, Fragment, Compute)` — The pipeline stage an entry point runs in.
-* `type EntryPoint: (string8 name, Stage stage)` — One entry point: its name in the compiled code, and its stage.
+* `type EntryPoint: ([]const char8 name, Stage stage)` — One entry point: its name in the compiled code, and its stage.
 * `enum BindingKind: (UniformBuffer, StorageBuffer, ReadOnlyStorageBuffer, Sampler, ComparisonSampler, SampledTexture, StorageTexture)` — What a binding slot holds.
-* `type Binding: (u32 group, u32 slot, BindingKind kind, string8 name)` — One resource binding: the group (WebGPU; a descriptor set in Vulkan, a…
+* `type Binding: (u32 group, u32 slot, BindingKind kind, []const char8 name)` — One resource binding: the group (WebGPU; a descriptor set in Vulkan, a…
 * `enum VertexFormat: (F32, F32x2, F32x3, F32x4, I32, I32x2, I32x3, I32x4, U32, U32x2, U32x3, U32x4, U8x4Norm, I8x4Norm, U16x2Norm, U16x4Norm, F16x2, F16x4)` — The type of one vertex attribute as the vertex buffer holds it.
 * `type VertexAttribute: (u32 location, u32 buffer, u64 offset, VertexFormat format)` — One vertex attribute: the shader's input location, the vertex buffer it is…
 * `type VertexBuffer: (u32 slot, u64 stride, bool per_instance)` — One vertex buffer: its slot, the bytes from one element to the next, and…

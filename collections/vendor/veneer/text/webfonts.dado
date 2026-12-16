@@ -1,0 +1,516 @@
+// Web fonts (CSS `@font-face`) inside a TextSystem: the faces a document
+// registered from font data, CSS Fonts 4 §5.2 matching among them, and the
+// composite fonts that put them in front of the system's own fonts.
+//
+// A TextSystem that takes font data (`TextSystem.add_font_data`) keeps one
+// `WebFonts` and does three things with it:
+//
+// - `add_font_data` opens the bytes as one of its own faces and calls
+//   `web_register` with that face's id and the rule's descriptors.
+// - `font(families, req)` first asks `web_lookup` (a cached answer), then
+//   `web_plan`: when any listed family names registered faces, it makes a
+//   font handle of its own for each planned face (`plan.faces`, at the
+//   request's size, with bold/oblique synthesis where the face lacks them),
+//   the system font for the families that name no web face (`plan.rest`,
+//   then its default), and stores them with `web_store`, which answers a
+//   *composite handle* (`WEB_HANDLE | index`). Families with no web face
+//   are cached with `web_store_plain`.
+// - `metrics`, `has_small_caps` and `shape` of a composite handle go to
+//   `web_primary` / `web_shape`: each character is shaped in the first
+//   member whose `unicode-range` covers it and whose face has a glyph for
+//   it (web faces first, in CSS order; the faces of one family that match
+//   equally are tried last-defined first), else in the system member, which
+//   falls back per character through the system as it always does. Glyphs
+//   carry the member's own handle, never the composite one, so
+//   `rasterize` never sees a composite handle.
+//
+// Registering a face makes the cached answers whose family lists name its
+// family stale (a new `font()` call for them answers a new handle, so
+// shaped-run caches keyed by handle miss and re-shape only text in that
+// family), while handles answered before stay valid.
+package text
+
+import "core:strings"
+
+// Composite font handles have this bit set (system handles never do).
+const i32 WEB_HANDLE = 0x40000000
+
+// What an `@font-face` rule says about its face, as `add_font_data` takes it.
+// Ranges are inclusive. `ranges` holds (first, last) code point pairs, flat;
+// empty means every character (`unicode-range`'s initial value).
+type FontFaceDesc:
+    []const char8 family
+    f32 weight_min
+    f32 weight_max
+    FontStyle style
+    // For `Oblique`: the angle range in degrees.
+    f32 angle_min
+    f32 angle_max
+    // font-stretch percentages.
+    f32 stretch_min
+    f32 stretch_max
+    []u32 ranges
+
+// The descriptors of `@font-face`'s initial values for `family`.
+FontFaceDesc default_desc([]const char8 family):
+    FontFaceDesc d
+    d.family = family
+    d.weight_min = 400.0
+    d.weight_max = 400.0
+    d.style = FontStyle.Normal
+    d.angle_min = 0.0
+    d.angle_max = 0.0
+    d.stretch_min = 100.0
+    d.stretch_max = 100.0
+    return d
+
+// One registered face.
+type WebFace:
+    // The TextSystem's own id for the opened face.
+    i32 face
+    ref []char8 family
+    f32 weight_min
+    f32 weight_max
+    FontStyle style
+    f32 angle_min
+    f32 angle_max
+    f32 stretch_min
+    f32 stretch_max
+    // (first, last) pairs; empty: everything.
+    ref []u32 ranges
+
+// One member of a composite font.
+type WebMember:
+    // The TextSystem's handle.
+    i32 font
+    // The web face (index into `WebFonts.faces`), -1 for the system member.
+    i32 face
+
+// A cached `font()` answer.
+type WebAnswer:
+    ref []char8 key
+    // A face of a family the key names was registered since: not reused.
+    bool stale
+    // What `font()` answers: a composite handle, or a system handle when no
+    // listed family names a web face.
+    i32 handle
+
+// A composite font: members in order (the system member last).
+type WebComposite:
+    i32 member_begin
+    i32 member_count
+    // The member whose metrics are the font's: the first web member whose
+    // unicode-range covers U+0020 (CSS Fonts 4's "first available font"),
+    // else the system member.
+    i32 primary
+
+// The web fonts of a TextSystem (zero value: none).
+type WebFonts:
+    ref []WebFace faces
+    ref []WebComposite comps
+    ref []WebMember members
+    ref []WebAnswer answers
+    // Bumped by every registration.
+    i64 generation
+    ref []char8 keybuf
+    // Scratch for `web_shape`.
+    ref []i32 choice
+
+// What `web_plan` found for a family list.
+type WebPlan:
+    // Web faces, in the order they are tried.
+    ref []i32 faces
+    // The listed families that name no web face (views of the caller's).
+    ref [][]const char8 rest
+
+// Whether `h` is a composite (web) font handle.
+bool is_web_handle(i32 h):
+    return h >= 0 && (h & WEB_HANDLE) != 0
+
+// Frees everything `w` holds.
+void web_free(^WebFonts w):
+    using #heap:
+        for i in 0..<#len(w^.faces):
+            #delete(w^.faces[i].family)
+            #delete(w^.faces[i].ranges)
+        for i in 0..<#len(w^.answers):
+            #delete(w^.answers[i].key)
+        #delete(w^.faces)
+        #delete(w^.comps)
+        #delete(w^.members)
+        #delete(w^.answers)
+        #delete(w^.keybuf)
+        #delete(w^.choice)
+    WebFonts none
+    w^ = none
+
+// `name` without surrounding white space and quotes.
+[]const char8 unquote_family([]const char8 name):
+    []const char8 t = strings.trim(name)
+    i64 n = #len(t)
+    if n >= 2 && ((t[0] == '"' && t[n - 1] == '"') || (t[0] == '\'' && t[n - 1] == '\'')):
+        return strings.trim(t[1..<n - 1])
+    return t
+
+// Registers the TextSystem's face `face` as a web face with descriptors
+// `d`; answers its index. The same face with the same descriptors again
+// answers the earlier index.
+i32 web_register(^WebFonts w, i32 face, FontFaceDesc d):
+    []const char8 fam = unquote_family(d.family)
+    for i in 0..<#len(w^.faces):
+        ^WebFace f = &w^.faces[i]
+        []const char8 ff = f.family
+        if f.face == face && ff == fam && f.weight_min == d.weight_min && f.weight_max == d.weight_max && f.style == d.style && f.angle_min == d.angle_min && f.angle_max == d.angle_max && f.stretch_min == d.stretch_min && f.stretch_max == d.stretch_max && same_ranges(f.ranges, d.ranges):
+            return i32(i)
+    WebFace n
+    n.face = face
+    n.weight_min = d.weight_min
+    n.weight_max = d.weight_max
+    if n.weight_max < n.weight_min:
+        n.weight_max = n.weight_min
+    n.style = d.style
+    n.angle_min = d.angle_min
+    n.angle_max = d.angle_max
+    n.stretch_min = d.stretch_min
+    n.stretch_max = d.stretch_max
+    if n.stretch_max < n.stretch_min:
+        n.stretch_max = n.stretch_min
+    using #heap:
+        n.family = strings.clone(fam)
+        for r in d.ranges:
+            n.ranges = #append(n.ranges, r)
+        w^.faces = #append(w^.faces, n)
+    w^.generation += 1
+    for i in 0..<#len(w^.answers):
+        if !w^.answers[i].stale && key_names(w^.answers[i].key, fam):
+            w^.answers[i].stale = true
+    return i32(#len(w^.faces) - 1)
+
+// Whether request key `key` (families one per line, then the request)
+// lists family `fam`.
+private bool key_names([]const char8 key, []const char8 fam):
+    i64 b = 0
+    for i in 0..<#len(key):
+        if key[i] == '\n':
+            if strings.equal_fold(unquote_family(key[b..<i]), fam):
+                return true
+            b = i + 1
+    return false
+
+private bool same_ranges([]u32 a, []u32 b):
+    if #len(a) != #len(b):
+        return false
+    for i in 0..<#len(a):
+        if a[i] != b[i]:
+            return false
+    return true
+
+// Whether web face `face`'s unicode-range covers `cp`.
+bool web_covers(^WebFonts w, i32 face, u32 cp):
+    ^WebFace f = &w^.faces[face]
+    i64 n = #len(f.ranges)
+    if n == 0:
+        return true
+    i64 i = 0
+    for i + 1 < n:
+        if cp >= f.ranges[i] && cp <= f.ranges[i + 1]:
+            return true
+        i += 2
+    return false
+
+// Whether any registered face belongs to family `name` (ASCII case-insensitive).
+bool web_has_family(^WebFonts w, []const char8 name):
+    []const char8 n = unquote_family(name)
+    for i in 0..<#len(w^.faces):
+        []const char8 f = w^.faces[i].family
+        if strings.equal_fold(f, n):
+            return true
+    return false
+
+// The cache key of a request, in `w.keybuf`.
+private []const char8 request_key(^WebFonts w, []const []const char8 families, FontRequest req):
+    using #heap:
+        #truncate(w^.keybuf, 0)
+        for f in families:
+            w^.keybuf = #append(w^.keybuf, ..f)
+            w^.keybuf = #append(w^.keybuf, '\n')
+        ref []char8 tail = #format(req.size, "|", req.weight, "|", i32(req.style), "|", req.oblique_angle, "|", req.stretch)
+        []const char8 t = tail
+        w^.keybuf = #append(w^.keybuf, ..t)
+        #delete(tail)
+    []const char8 k = w^.keybuf
+    return k
+
+// The handle `font()` answered for this request since the last
+// registration, or -1.
+i32 web_lookup(^WebFonts w, []const []const char8 families, FontRequest req):
+    if #len(w^.answers) == 0:
+        return -1
+    []const char8 key = request_key(w, families, req)
+    for i in 0..<#len(w^.answers):
+        if w^.answers[i].stale:
+            continue
+        []const char8 k = w^.answers[i].key
+        if k == key:
+            return w^.answers[i].handle
+    return -1
+
+private void remember(^WebFonts w, []const []const char8 families, FontRequest req, i32 handle):
+    []const char8 key = request_key(w, families, req)
+    WebAnswer a
+    a.handle = handle
+    using #heap:
+        a.key = strings.clone(key)
+        w^.answers = #append(w^.answers, a)
+
+// ── CSS Fonts 4 §5.2 step 4 ─────────────────────────────────────────────────
+
+// Smaller is better. A value inside the face's range is 0; otherwise the
+// spec's search order (towards narrower first at or below 100%, wider first
+// above) becomes a distance key.
+f32 stretch_key(f32 lo, f32 hi, f32 want):
+    if want >= lo && want <= hi:
+        return 0.0
+    if want <= 100.0:
+        if hi < want:
+            return want - hi
+        return 10000.0 + lo - want
+    if lo > want:
+        return lo - want
+    return 10000.0 + want - hi
+
+// Italic asks italic, then oblique, then normal; oblique asks oblique
+// (closest angle), then italic, then normal; normal asks normal, then
+// oblique, then italic.
+f32 style_key(FontStyle have, f32 alo, f32 ahi, FontStyle want, f32 angle):
+    if want == FontStyle.Normal:
+        if have == FontStyle.Normal:
+            return 0.0
+        return 1.0 if have == FontStyle.Oblique else 2.0
+    if want == FontStyle.Italic:
+        if have == FontStyle.Italic:
+            return 0.0
+        return 1.0 if have == FontStyle.Oblique else 2.0
+    if have == FontStyle.Oblique:
+        f32 a = angle if angle != 0.0 else 14.0
+        if a >= alo && a <= ahi:
+            return 0.0
+        f32 d = alo - a if a < alo else a - ahi
+        return d / 1000.0
+    return 1.0 if have == FontStyle.Italic else 2.0
+
+// The weight order of §5.2 step 4c.
+f32 weight_key(f32 lo, f32 hi, f32 want):
+    if want >= lo && want <= hi:
+        return 0.0
+    if want >= 400.0 && want <= 500.0:
+        if lo > want && lo <= 500.0:
+            return lo - want
+        if hi < want:
+            return 1000.0 + want - hi
+        return 2000.0 + lo - want
+    if want < 400.0:
+        if hi < want:
+            return want - hi
+        return 1000.0 + lo - want
+    if lo > want:
+        return lo - want
+    return 1000.0 + want - hi
+
+// The faces of family `name` that §5.2 matches for `req`, appended to
+// `out`: every face whose (stretch, style, weight) keys equal the best
+// ones, last-defined first (CSS Fonts 4 §4.5: of equally matching faces,
+// the last rule defined is checked first).
+void web_match_family(^WebFonts w, []const char8 name, FontRequest req, ^ref []i32 out):
+    []const char8 n = unquote_family(name)
+    f32 bs = 1.0e30
+    f32 bt = 1.0e30
+    f32 bw = 1.0e30
+    bool any = false
+    for i in 0..<#len(w^.faces):
+        ^WebFace f = &w^.faces[i]
+        []const char8 ff = f.family
+        if !strings.equal_fold(ff, n):
+            continue
+        any = true
+        f32 s = stretch_key(f.stretch_min, f.stretch_max, req.stretch)
+        f32 t = style_key(f.style, f.angle_min, f.angle_max, req.style, req.oblique_angle)
+        f32 k = weight_key(f.weight_min, f.weight_max, req.weight)
+        if s < bs || (s == bs && (t < bt || (t == bt && k < bw))):
+            bs = s
+            bt = t
+            bw = k
+    if !any:
+        return
+    i64 i = #len(w^.faces) - 1
+    for i >= 0:
+        ^WebFace f = &w^.faces[i]
+        []const char8 ff = f.family
+        if strings.equal_fold(ff, n) && stretch_key(f.stretch_min, f.stretch_max, req.stretch) == bs && style_key(f.style, f.angle_min, f.angle_max, req.style, req.oblique_angle) == bt && weight_key(f.weight_min, f.weight_max, req.weight) == bw:
+            using #heap:
+                out^ = #append(out^, i32(i))
+        i -= 1
+
+// Plans a `font()` answer: false when no listed family names a web face
+// (then the TextSystem answers as it would without web fonts). Otherwise
+// `p.faces` are the web faces to make handles for, in order, and `p.rest`
+// the other families, for the system member. The caller frees `p`
+// (`web_plan_free`).
+bool web_plan(^WebFonts w, []const []const char8 families, FontRequest req, ^WebPlan p):
+    if #len(w^.faces) == 0:
+        return false
+    bool any = false
+    for f in families:
+        if web_has_family(w, f):
+            any = true
+            web_match_family(w, f, req, &p^.faces)
+        else:
+            using #heap:
+                p^.rest = #append(p^.rest, f)
+    return any
+
+// Frees a plan.
+void web_plan_free(^WebPlan p):
+    using #heap:
+        #delete(p^.faces)
+        #delete(p^.rest)
+
+// Stores the composite font of a plan: `fonts[i]` is the TextSystem's
+// handle for `p.faces[i]`, `system` its handle for `p.rest`. Answers the
+// composite handle (and caches it for the request).
+i32 web_store(^WebFonts w, []const []const char8 families, FontRequest req, ^WebPlan p, []i32 fonts, i32 system):
+    WebComposite c
+    c.member_begin = i32(#len(w^.members))
+    c.primary = -1
+    using #heap:
+        for i in 0..<#len(p^.faces):
+            if i >= #len(fonts) || fonts[i] < 0:
+                continue
+            if c.primary < 0 && web_covers(w, p^.faces[i], 0x20):
+                c.primary = fonts[i]
+            w^.members = #append(w^.members, WebMember(fonts[i], p^.faces[i]))
+        w^.members = #append(w^.members, WebMember(system, -1))
+    c.member_count = i32(#len(w^.members)) - c.member_begin
+    if c.primary < 0:
+        c.primary = system
+    i32 h = WEB_HANDLE | i32(#len(w^.comps))
+    using #heap:
+        w^.comps = #append(w^.comps, c)
+    remember(w, families, req, h)
+    return h
+
+// Caches a `font()` answer that involves no web face.
+void web_store_plain(^WebFonts w, []const []const char8 families, FontRequest req, i32 handle):
+    remember(w, families, req, handle)
+
+// The member whose metrics a composite handle has (see `WebComposite`);
+// `h` itself when it is not a composite handle.
+i32 web_primary(^WebFonts w, i32 h):
+    if !is_web_handle(h):
+        return h
+    i32 c = h & (WEB_HANDLE - 1)
+    if c >= i32(#len(w^.comps)):
+        return -1
+    return w^.comps[c].primary
+
+// The code point at byte `i` of `s` and its length (U+FFFD, 1 for a
+// malformed sequence).
+(u32 cp, i64 n) utf8_decode([]const char8 s, i64 i):
+    i64 len = #len(s)
+    u32 c0 = u32(u8(s[i]))
+    if c0 < 0x80:
+        return (c0, 1)
+    i64 need = 0
+    u32 cp = 0
+    u32 min = 0
+    if c0 >= 0xC2 && c0 <= 0xDF:
+        need = 1
+        cp = c0 & 0x1F
+        min = 0x80
+    else if c0 >= 0xE0 && c0 <= 0xEF:
+        need = 2
+        cp = c0 & 0x0F
+        min = 0x800
+    else if c0 >= 0xF0 && c0 <= 0xF4:
+        need = 3
+        cp = c0 & 0x07
+        min = 0x10000
+    else:
+        return (0xFFFD, 1)
+    if i + need >= len:
+        return (0xFFFD, 1)
+    for k in 1..=need:
+        u32 c = u32(u8(s[i + k]))
+        if (c & 0xC0) != 0x80:
+            return (0xFFFD, 1)
+        cp = (cp << 6) | (c & 0x3F)
+    if cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF):
+        return (0xFFFD, 1)
+    return (cp, need + 1)
+
+// Characters that stay in the font of the character before them: combining
+// marks, joiners, variation selectors, emoji modifiers and tags.
+bool cluster_extender(u32 cp):
+    if cp >= 0x0300 && cp <= 0x036F:
+        return true
+    if (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF):
+        return true
+    if cp == 0x200C || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F):
+        return true
+    if (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF):
+        return true
+    return false
+
+// Shapes `txt` in composite handle `h` of `ts` (whose WebFonts is `w`):
+// each character goes to the first member that covers it (see the package
+// comment), and each run of characters with one member is shaped by `ts`
+// in that member's handle, clusters offset to `txt`. Replaces `out`.
+void web_shape(^TextSystem ts, ^WebFonts w, i32 h, []const char8 txt, ShapeOptions o, ^GlyphRun out):
+    #truncate(out^.glyphs, 0)
+    out^.width = 0.0
+    i32 c = h & (WEB_HANDLE - 1)
+    if !is_web_handle(h) || c >= i32(#len(w^.comps)) || #len(txt) == 0:
+        return
+    WebComposite comp = w^.comps[c]
+    i32 last = comp.member_begin + comp.member_count - 1
+    // The member index per byte (only a character's first byte is read).
+    using #heap:
+        #truncate(w^.choice, 0)
+        for _ in 0..<#len(txt):
+            w^.choice = #append(w^.choice, last)
+    i64 i = 0
+    i32 prev = -1
+    for i < #len(txt):
+        (u32 cp, i64 n) = utf8_decode(txt, i)
+        i32 pick = last
+        if prev >= 0 && cluster_extender(cp):
+            pick = prev
+        else:
+            for m in comp.member_begin..<last:
+                WebMember mb = w^.members[m]
+                if web_covers(w, mb.face, cp) && ts^.has_glyph(mb.font, cp):
+                    pick = m
+                    break
+        w^.choice[i] = pick
+        prev = pick
+        i += n
+    // Shape each run of one member.
+    GlyphRun part
+    i64 b = 0
+    for b < #len(txt):
+        i32 m = w^.choice[b]
+        i64 e = b
+        for e < #len(txt):
+            (u32 _, i64 n2) = utf8_decode(txt, e)
+            if w^.choice[e] != m:
+                break
+            e += n2
+        i32 font = w^.members[m].font
+        ts^.shape(font, txt[b..<e], o, &part)
+        for g in part.glyphs:
+            Glyph x = g
+            x.cluster += i32(b)
+            out^.glyphs = #append(out^.glyphs, x)
+        out^.width += part.width
+        b = e
+    #delete(part.glyphs)

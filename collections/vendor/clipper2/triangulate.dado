@@ -1,0 +1,1295 @@
+// Constrained Delaunay triangulation, ported from upstream's clipper.triangulation.cpp
+// (Angus Johnson, 2.0's newest module; `Triangulate(Paths64 …)` and
+// `Triangulate(PathsD, decPlaces, …)`). It does not use the boolean engine.
+//
+// The algorithm, as upstream: every path is walked from a local minimum into vertices and
+// fixed edges ("ascend" and "descend" bounds); edges that cross by at most a unit are
+// split (`FixupEdgeIntersects`) and coincident vertices merged; a sweep from the bottom
+// (largest y) up joins each vertex to the active edges below it with triangles and
+// "loose" edges; then, for Delaunay output, loose edges are flipped until each pair of
+// triangles passes the in-circle test (`ForceLegal`).
+//
+// Exactness. The output is upstream's, triangle for triangle:
+//   * The control flow is upstream's, statement for statement, over index pools (`TriV`,
+//     `TriE`, `TriF`) instead of pointers. Every std::vector order upstream relies on is
+//     kept: a vertex's edge list is a run in one slab, appended to and erased from in
+//     upstream's order (erase shifts down, as vector::erase does; see `tri_vremove`).
+//   * The two `std::sort` calls are libstdc++'s exact introsort (sort.dado, `std_sort`),
+//     because the result depends on how an unstable sort orders equal keys.
+//   * `CrossProductSign` is exact (core.dado). The real-valued tests — `InCircleTest`,
+//     `ShortestDistFromSegment`, `SegsIntersect`, `GetAngle`, `DistSqr` — evaluate
+//     upstream's expressions in upstream's order, each i64 difference converted where
+//     upstream converts it; `atan2` is core:math's `angle` (libm, hosted).
+//   * The recursion in `DoTriangulateLeft/Right` is a tail call and is a loop here, so no
+//     input can exhaust the stack.
+//
+// Termination (upstream defect U-2 in UPSTREAM). Upstream's `AddPath` never
+// returns on some inputs — about one random small lattice polygon in ten — allocating
+// until memory runs out. The port answers `Fail` there instead, and nowhere else: see
+// `tri_walk` for why upstream loops and how the port decides, exactly, that it would.
+// `ForceLegal` is also bounded (`tri_legalize`), though no input has been found that
+// needs it. UPSTREAM records both as port-only behaviour.
+package clipper2
+
+import "core:math"
+import "core:runtime"
+
+// ── entry points ────────────────────────────────────────────────────────────
+
+// `paths.triangulate(delaunay = true)`: upstream's `Triangulate(Paths64, …)`. The
+// closed paths are polygons and holes (they must not cross; upstream repairs only
+// crossings of about a unit, and otherwise answers `PathsIntersect`); the answer is a
+// set of triangles covering them, each a 3-point path with the orientation upstream
+// gives it, and a `TriangulateResult`: `Success`, `NoPolygons` (no path has three
+// usable vertices), `PathsIntersect`, or `Fail`. With `delaunay`, loose edges are
+// flipped until the triangulation is Delaunay (constrained by the paths' own edges).
+// Only `Success` comes with triangles.
+//
+// Where upstream never returns (defect U-2: a path whose collinear vertices double
+// back, e.g. `-2,-2 -1,-1 -48,-48 108,60`), the port answers `Fail` (see UPSTREAM).
+// Fails with `E_UNDEFINED` where upstream throws its "undefined error" (an internal
+// consistency check on degenerate input), and with `E_OUT_OF_MEMORY`.
+private !(PathSet64 tris, TriangulateResult result) triangulate(Paths64 paths, bool delaunay = true):
+    // The result rule (result.dado): the result is reserved in the caller's
+    // ambient, with room for the usual answer (`TRI_EST`), filled inside the scratch frame
+    // within that room, and what does not fit is spilled and appended after the frame.
+    i64 total = #len(paths.pts)
+    try PathSet64 out = new_set(Point64, 3 * TRI_EST * total / 2, TRI_EST * total / 2)
+    owner_frame()
+    (i32 code, TriangulateResult r, Fill f) = tri_fill(paths, delaunay, &out)
+    bool drew = false
+    if code == 0:
+        code = take_spill(&out, &f, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy(&out)
+        fail code
+    return (out, r)
+
+// Triangles per input point a triangulation reserves, in halves: a polygon of n
+// vertices gives n - 2 triangles, and each hole two more; 1.46 per point is the most any
+// corpus or stress input has needed. What overflows is spilled.
+private const i64 TRI_EST = 3
+
+// The triangulation in its own scratch frame, filling `out` within its capacity and
+// spilling the rest (handed out of the frame).
+private (i32 code, TriangulateResult result, Fill fill) tri_fill(Paths64 paths, bool delaunay, ^PathSet64 out):
+    Fill f = fill_fixed()
+    Fill none = fill_fixed()
+    (i32 code, TriangulateResult r) = tri_fill_run(paths, delaunay, out, &f) using runtime.enter_temp()
+    if !close_fill_frame(&f, &none) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, r, f)
+
+private (i32 code, TriangulateResult result) tri_fill_run(Paths64 paths, bool delaunay, ^PathSet64 out, ^Fill f):
+    try TriangulateResult r = tri_execute(paths, delaunay, out, f) else code:
+        return (code, TriangulateResult.Fail)
+    return (0, r)
+
+// `paths.triangulate(dec_places, delaunay = true)` on a `PathsD`: upstream's
+// `Triangulate(PathsD, decPlaces, …)`. The paths are scaled by 10^`dec_places` and
+// rounded to integers, triangulated, and the triangles scaled back. As upstream, a
+// `dec_places` of 0 or less scales by 1, and one above 8 by 10^8 (it is not
+// `check_precision_range`'s ±8 clamp, and no precision error is reported). Fails
+// with `E_RANGE` when a scaled coordinate would be outside ±`MAX_COORD`, and
+// otherwise as `triangulate`.
+private !(PathSetD tris, TriangulateResult result) triangulate_d(PathsD paths, i32 dec_places, bool delaunay = true):
+    f64 scale = 1.0
+    if dec_places > MAX_DEC_PRECISION:
+        scale = pow10(MAX_DEC_PRECISION)
+    else if dec_places > 0:
+        scale = pow10(dec_places)
+    // (the result rule, as `triangulate`)
+    i64 total = #len(paths.pts)
+    try PathSetD out = new_set(PointD, 3 * TRI_EST * total / 2, TRI_EST * total / 2)
+    owner_frame()
+    (i32 code, TriangulateResult r, Fill f) = tri_fill_d(paths, scale, delaunay, &out)
+    bool drew = false
+    if code == 0:
+        code = take_spill(&out, &f, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy(&out)
+        fail code
+    return (out, r)
+
+private (i32 code, TriangulateResult result, Fill fill) tri_fill_d(PathsD paths, f64 scale, bool delaunay, ^PathSetD out):
+    Fill f = fill_fixed()
+    Fill none = fill_fixed()
+    (i32 code, TriangulateResult r) = tri_fill_run_d(paths, scale, delaunay, out, &f) using runtime.enter_temp()
+    if !close_fill_frame(&f, &none) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, r, f)
+
+private (i32 code, TriangulateResult result) tri_fill_run_d(PathsD paths, f64 scale, bool delaunay, ^PathSetD out, ^Fill f):
+    try TriangulateResult r = tri_execute_d(paths, scale, delaunay, out, f) else code:
+        return (code, TriangulateResult.Fail)
+    return (0, r)
+
+// `Triangulate(PathsD, decPlaces, …)`'s body, in the caller's scratch frame: scale to
+// integers (`ScalePaths<int64_t, double>`, whose range error upstream throws), run the
+// integer triangulation into a growable set in this frame, and scale the triangles back
+// into `out` through the fill `f` (`ScalePaths<double, int64_t>(sol, 1 / scale)`).
+private !TriangulateResult tri_execute_d(PathsD paths, f64 scale, bool delaunay, ^PathSetD out, ^Fill f):
+    try (PathSet64 p64, i32 err) = scale_paths_to_64(paths, scale, scale)
+    if err & E_RANGE != 0:
+        fail E_RANGE
+    try PathSet64 sol = new_set(Point64, 0, 0)
+    Fill g = fill_growable()
+    try TriangulateResult r = tri_execute(paths_of(p64), delaunay, &sol, &g)
+    f64 inv = 1.0 / scale
+    Paths64 sv = paths_of(sol)
+    for i in 0..<count(sv):
+        for q in path(sv, i):
+            if !fill_point(out, f, (f64(q.x) * inv, f64(q.y) * inv)):
+                fail E_OUT_OF_MEMORY
+        if !fill_end(out, f):
+            fail E_OUT_OF_MEMORY
+    return r
+
+// ── the state ───────────────────────────────────────────────────────────────
+
+// Ids into the pools. -1 is upstream's nullptr.
+private distinct type TriV: i32
+private distinct type TriE: i32
+private distinct type TriF: i32
+
+private const TriV NO_V = TriV(0 - 1)
+private const TriE NO_E = TriE(0 - 1)
+private const TriF NO_F = TriF(0 - 1)
+
+// `EdgeKind`: loose, or one of the two fixed kinds (upstream's enum order).
+private const u8 TRI_LOOSE = 0
+private const u8 TRI_ASCEND = 1
+private const u8 TRI_DESCEND = 2
+
+// `Vertex2`: its point, its `edges` list (a run of `ecap` slots at `eoff` in the state's
+// `vedges` slab, the first `elen` in use), and `innerLM`.
+private type TriVert: (Point64 pt, i32 eoff, i32 elen, i32 ecap, bool inner_lm)
+
+// `Edge`: left/right, bottom/top (larger y is "bottom"), kind, its two triangles, and its
+// links in the active list.
+private type TriEdge: (TriV vl, TriV vr, TriV vb, TriV vt, TriE next_e, TriE prev_e, TriF tri_a, TriF tri_b, u8 kind, bool active)
+
+// `Delaunay`: the pools, the order lists and stacks, and the sweep's scalars.
+private type TriState: (
+    ref []TriVert verts,       // allVertices, by id (creation order)
+    ref []TriE vedges,         // the slab of every vertex's edge list
+    ref []TriEdge edges,       // the edge pool, by id
+    ref [][3]TriE faces,       // allTriangles
+    ref []TriE all_edges,      // allEdges: creation order, then sorted, then appended to
+    ref []TriV all_verts,      // allVertices after the sort
+    ref []TriE pending,        // pendingDelaunayStack (the first n_pending slots)
+    ref []TriE horz,           // horzEdgeStack (the first n_horz)
+    ref []TriV locmins,        // locMinStack (the first n_locmins)
+    ref []SortKey keys,        // sort buffer (sort.dado)
+    ref []u8 seen,             // tri_walk's dry-run marks
+    i64 n_pending,
+    i64 n_horz,
+    i64 n_locmins,
+    bool use_delaunay,
+    TriV lowermost,
+    TriE first_active,
+    i64 flip_cap,              // tri_legalize's bound; -1 is n(n-1)/2 + 1 (tests lower it)
+)
+
+// `stack.push(x)` onto a run used as a stack of depth n^ (a pop is `n^ -= 1`, which
+// keeps the run's allocation: `#resize` would reallocate at every pop).
+private !void tri_push(^ref []$T run, ^i64 n, T x):
+    if n^ < #len(run^):
+        run^[n^] = x
+    else: run^ = #append(run^, x)
+    n^ += 1
+
+private ^TriVert tri_v(^TriState t, TriV v):
+    return &t.verts[i32(v)]
+
+private ^TriEdge tri_e(^TriState t, TriE e):
+    return &t.edges[i32(e)]
+
+private Point64 tri_pt(^TriState t, TriV v):
+    return t.verts[i32(v)].pt
+
+// Edge `k` of vertex `v`'s list. Reads the slot even past `elen`, as upstream's
+// `v->edges[k]` reads a cleared vector's old storage (see `tri_loc_min_angle`).
+private TriE tri_vedge(^TriState t, TriV v, i32 k):
+    return t.vedges[t.verts[i32(v)].eoff + k]
+
+private i32 tri_vlen(^TriState t, TriV v):
+    return t.verts[i32(v)].elen
+
+// ── vertex edge lists (std::vector<Edge*>) ─────────────────────────────────
+
+// A new vertex; its list starts with room for 2, as upstream's `edges.reserve(2)`.
+private !TriV tri_new_vertex(^TriState t, Point64 pt):
+    TriV v = TriV(i32(#len(t.verts)))
+    i32 off = i32(#len(t.vedges))
+    t.vedges = #append(t.vedges, NO_E)
+    t.vedges = #append(t.vedges, NO_E)
+    t.verts = #append(t.verts, (pt, off, 0, 2, false))
+    return v
+
+// `v->edges.push_back(e)`. A full list moves to the slab's end with twice the room
+// (libstdc++'s growth), keeping its elements.
+private !void tri_vpush(^TriState t, TriV v, TriE e):
+    TriVert x = t.verts[i32(v)]
+    if x.elen == x.ecap:
+        i32 ncap = x.ecap * 2
+        i32 noff = i32(#len(t.vedges))
+        for _ in 0..<ncap:
+            t.vedges = #append(t.vedges, NO_E)
+        for k in 0..<x.elen:
+            t.vedges[noff + k] = t.vedges[x.eoff + k]
+        x.eoff = noff
+        x.ecap = ncap
+    t.vedges[x.eoff + x.elen] = e
+    x.elen += 1
+    t.verts[i32(v)] = x
+
+// `RemoveEdgeFromVertex(v, e)`: erase the first `e`, shifting the rest down (the last
+// slot keeps its old value, as vector::erase leaves it). Not found is upstream's
+// `DoError(undefined_error_i)`.
+private !void tri_vremove(^TriState t, TriV v, TriE e):
+    ^TriVert x = tri_v(t, v)
+    i32 base = x.eoff
+    i32 n = x.elen
+    for k in 0..<n:
+        if t.vedges[base + k] == e:
+            for j in k..<n - 1:
+                t.vedges[base + j] = t.vedges[base + j + 1]
+            x.elen = n - 1
+            return
+    fail E_UNDEFINED
+
+// ── small predicates (upstream's static helpers) ───────────────────────────
+
+private bool tri_left_turning(Point64 p1, Point64 p2, Point64 p3):
+    return cross_product_sign(p1, p2, p3) < 0
+
+private bool tri_right_turning(Point64 p1, Point64 p2, Point64 p3):
+    return cross_product_sign(p1, p2, p3) > 0
+
+private bool tri_is_horizontal(^TriState t, TriE e):
+    ^TriEdge x = tri_e(t, e)
+    return tri_pt(t, x.vb).y == tri_pt(t, x.vt).y
+
+// `EdgeCompleted`.
+private bool tri_edge_completed(^TriState t, TriE e):
+    ^TriEdge x = tri_e(t, e)
+    if x.tri_a == NO_F:
+        return false
+    if x.tri_b != NO_F:
+        return true
+    return x.kind != TRI_LOOSE
+
+// `GetAngle(a, b, c)`: the signed angle at b, `atan2(cp, dp)`.
+private f64 tri_get_angle(Point64 a, Point64 b, Point64 c):
+    f64 abx = f64(b.x - a.x)
+    f64 aby = f64(b.y - a.y)
+    f64 bcx = f64(b.x - c.x)
+    f64 bcy = f64(b.y - c.y)
+    f64 dp = abx * bcx + aby * bcy
+    f64 cp = abx * bcy - aby * bcx
+    return math.angle(cp, dp)
+
+// `GetLocMinAngle(v)`: the angle from v's descending edge's top, through v, to its
+// ascending edge's top. It reads `edges[0]` and `edges[1]` whatever the list's length:
+// upstream's precondition is two edges, and on a vertex of a path `AddPath` discarded
+// (its list cleared, not freed) libstdc++'s cleared vector still holds the old two, which
+// the slab keeps too.
+private !f64 tri_loc_min_angle(^TriState t, TriV v):
+    TriE e0 = tri_vedge(t, v, 0)
+    TriE e1 = tri_vedge(t, v, 1)
+    if e0 == NO_E || e1 == NO_E:
+        fail E_UNDEFINED
+    TriE asc = e1
+    TriE des = e0
+    if tri_e(t, e0).kind == TRI_ASCEND:
+        asc = e0
+        des = e1
+    return tri_get_angle(tri_pt(t, tri_e(t, des).vt), tri_pt(t, v), tri_pt(t, tri_e(t, asc).vt))
+
+// `FindLinkingEdge(v1, v2, preferAscending)`.
+private TriE tri_find_linking_edge(^TriState t, TriV v1, TriV v2, bool prefer_ascending):
+    TriE res = NO_E
+    for k in 0..<tri_vlen(t, v1):
+        TriE e = tri_vedge(t, v1, k)
+        ^TriEdge x = tri_e(t, e)
+        if x.vl == v2 || x.vr == v2:
+            if x.kind == TRI_LOOSE || ((x.kind == TRI_ASCEND) == prefer_ascending):
+                return e
+            res = e
+    return res
+
+// `InCircleTest(A, B, C, D)`: the 3×3 determinant, in upstream's order of operations.
+private f64 tri_in_circle(Point64 pa, Point64 pb, Point64 pc, Point64 pd):
+    f64 m00 = f64(pa.x - pd.x)
+    f64 m01 = f64(pa.y - pd.y)
+    f64 m02 = m00 * m00 + m01 * m01
+    f64 m10 = f64(pb.x - pd.x)
+    f64 m11 = f64(pb.y - pd.y)
+    f64 m12 = m10 * m10 + m11 * m11
+    f64 m20 = f64(pc.x - pd.x)
+    f64 m21 = f64(pc.y - pd.y)
+    f64 m22 = m20 * m20 + m21 * m21
+    return m00 * (m11 * m22 - m21 * m12) - m10 * (m01 * m22 - m21 * m02) + m20 * (m01 * m12 - m11 * m02)
+
+// `ShortestDistFromSegment(pt, seg1, seg2)`: squared.
+private f64 tri_shortest_dist(Point64 pt, Point64 s1, Point64 s2):
+    f64 dx = f64(s2.x - s1.x)
+    f64 dy = f64(s2.y - s1.y)
+    f64 ax = f64(pt.x - s1.x)
+    f64 ay = f64(pt.y - s1.y)
+    f64 qnum = ax * dx + ay * dy
+    if qnum < 0.0:
+        return distance_sqr(pt, s1)
+    if qnum > dx * dx + dy * dy:
+        return distance_sqr(pt, s2)
+    return sqr(ax * dy - dx * ay) / (dx * dx + dy * dy)
+
+// `SegsIntersect(s1a, s1b, s2a, s2b)`: true for upstream's `IntersectKind::intersect`
+// (a proper crossing; segments sharing an end, and parallel ones, are not).
+private bool tri_segs_intersect(Point64 s1a, Point64 s1b, Point64 s2a, Point64 s2b):
+    if s1a == s2a || s1b == s2a || s1b == s2b:
+        return false
+    f64 dy1 = f64(s1b.y - s1a.y)
+    f64 dx1 = f64(s1b.x - s1a.x)
+    f64 dy2 = f64(s2b.y - s2a.y)
+    f64 dx2 = f64(s2b.x - s2a.x)
+    f64 cp = dy1 * dx2 - dy2 * dx1
+    if cp == 0.0:
+        return false
+    f64 t = f64(s1a.x - s2a.x) * dy2 - f64(s1a.y - s2a.y) * dx2
+    if t >= 0.0:
+        if cp < 0.0 || t >= cp:
+            return false
+    else if cp > 0.0 || t <= cp:
+        return false
+    t = f64(s1a.x - s2a.x) * dy1 - f64(s1a.y - s2a.y) * dx1
+    if t >= 0.0:
+        return cp > 0.0 && t < cp
+    return cp < 0.0 && t > cp
+
+// ── edges, triangles and the active list ───────────────────────────────────
+
+// `CreateEdge(v1, v2, kind)`.
+private !TriE tri_create_edge(^TriState t, TriV v1, TriV v2, u8 kind):
+    TriE id = TriE(i32(#len(t.edges)))
+    Point64 p1 = tri_pt(t, v1)
+    Point64 p2 = tri_pt(t, v2)
+    TriV vb = v1
+    TriV vt = v2
+    if p1.y != p2.y && p1.y < p2.y:
+        vb = v2
+        vt = v1
+    TriV vl = v1
+    TriV vr = v2
+    if p1.x > p2.x:
+        vl = v2
+        vr = v1
+    TriEdge e = (vl, vr, vb, vt, NO_E, NO_E, NO_F, NO_F, kind, false)
+    t.edges = #append(t.edges, e)
+    t.all_edges = #append(t.all_edges, id)
+    try tri_vpush(t, v1, id)
+    try tri_vpush(t, v2, id)
+    if kind == TRI_LOOSE:
+        try tri_push(&t.pending, &t.n_pending, id)
+        tri_add_active(t, id)
+    return id
+
+// `CreateTriangle(e1, e2, e3)`: an edge's first triangle is `triA`, its second `triB`;
+// an edge leaves the active list at its second triangle, or at its first if fixed.
+private !TriF tri_create_face(^TriState t, TriE e1, TriE e2, TriE e3):
+    TriF f = TriF(i32(#len(t.faces)))
+    [3]TriE es = [e1, e2, e3]
+    t.faces = #append(t.faces, es)
+    for e in es:
+        ^TriEdge x = tri_e(t, e)
+        if x.tri_a != NO_F:
+            x.tri_b = f
+            try tri_remove_active(t, e)
+        else:
+            x.tri_a = f
+            if x.kind != TRI_LOOSE:
+                try tri_remove_active(t, e)
+    return f
+
+// `AddEdgeToActives`: push at the front, once.
+private void tri_add_active(^TriState t, TriE e):
+    ^TriEdge x = tri_e(t, e)
+    if x.active:
+        return
+    x.prev_e = NO_E
+    x.next_e = t.first_active
+    x.active = true
+    if t.first_active != NO_E:
+        t.edges[i32(t.first_active)].prev_e = e
+    t.first_active = e
+
+// `AddEdgeToActives(lm->edges[k])`, reading the slot as upstream reads the vector (see
+// `tri_vedge`). A slot never written would be uninitialised memory upstream.
+private !void tri_add_active_slot(^TriState t, TriV v, i32 k):
+    TriE e = tri_vedge(t, v, k)
+    if e == NO_E:
+        fail E_UNDEFINED
+    tri_add_active(t, e)
+
+// `RemoveEdgeFromActives`: out of both vertices' lists, then unlinked. As upstream, the
+// unlinking reads the edge's links whether or not it is active.
+private !void tri_remove_active(^TriState t, TriE e):
+    try tri_vremove(t, tri_e(t, e).vb, e)
+    try tri_vremove(t, tri_e(t, e).vt, e)
+    ^TriEdge x = tri_e(t, e)
+    TriE prev = x.prev_e
+    TriE next = x.next_e
+    x.active = false
+    if next != NO_E:
+        t.edges[i32(next)].prev_e = prev
+    if prev != NO_E:
+        t.edges[i32(prev)].next_e = next
+    if t.first_active == e:
+        t.first_active = next
+
+// ── ForceLegal ──────────────────────────────────────────────────────────────
+
+// `ForceLegal(edge)`: if the edge's two triangles fail the in-circle test, flip it to
+// join their two opposite vertices, and queue the loose edges around them. Answers
+// whether it flipped.
+private !bool tri_force_legal(^TriState t, TriE edge):
+    TriEdge ed = t.edges[i32(edge)]
+    if ed.tri_a == NO_F || ed.tri_b == NO_F:
+        return false
+    TriV vert_a = NO_V
+    TriV vert_b = NO_V
+    [3]TriE edges_a = [NO_E, NO_E, NO_E]
+    [3]TriE edges_b = [NO_E, NO_E, NO_E]
+    [3]TriE fa = t.faces[i32(ed.tri_a)]
+    for k in 0..<3:
+        TriE e = fa[k]
+        if e == edge:
+            continue
+        ^TriEdge x = tri_e(t, e)
+        if x.vl == ed.vl:
+            edges_a[1] = e
+            vert_a = x.vr
+        else if x.vr == ed.vl:
+            edges_a[1] = e
+            vert_a = x.vl
+        else:
+            edges_b[1] = e
+    [3]TriE fb = t.faces[i32(ed.tri_b)]
+    for k in 0..<3:
+        TriE e = fb[k]
+        if e == edge:
+            continue
+        ^TriEdge x = tri_e(t, e)
+        if x.vl == ed.vl:
+            edges_a[2] = e
+            vert_b = x.vr
+        else if x.vr == ed.vl:
+            edges_a[2] = e
+            vert_b = x.vl
+        else:
+            edges_b[2] = e
+    // Upstream dereferences vertA and vertB here; a triangle that does not hold `edge`'s
+    // left vertex would be a null dereference (a crash) upstream.
+    if vert_a == NO_V || vert_b == NO_V:
+        fail E_UNDEFINED
+    Point64 pa = tri_pt(t, vert_a)
+    Point64 pl = tri_pt(t, ed.vl)
+    Point64 pr = tri_pt(t, ed.vr)
+    if cross_product_sign(pa, pl, pr) == 0:
+        return false
+    f64 ict = tri_in_circle(pa, pl, pr, tri_pt(t, vert_b))
+    if ict == 0.0 || (tri_right_turning(pa, pl, pr) == (ict < 0.0)):
+        return false
+
+    // Not Delaunay: flip. (From here vL and vR no longer mean left and right.)
+    ^TriEdge x = tri_e(t, edge)
+    x.vl = vert_a
+    x.vr = vert_b
+    TriF ta = ed.tri_a
+    TriF tb = ed.tri_b
+    t.faces[i32(ta)][0] = edge
+    for k in 1..<3:
+        TriE ek = edges_a[k]
+        t.faces[i32(ta)][k] = ek
+        if ek == NO_E:
+            fail E_UNDEFINED
+        ^TriEdge y = tri_e(t, ek)
+        if y.kind == TRI_LOOSE:
+            try tri_push(&t.pending, &t.n_pending, ek)
+        if y.tri_a == ta || y.tri_b == ta:
+            continue
+        if y.tri_a == tb:
+            y.tri_a = ta
+        else if y.tri_b == tb:
+            y.tri_b = ta
+        else:
+            fail E_UNDEFINED
+    t.faces[i32(tb)][0] = edge
+    for k in 1..<3:
+        TriE ek = edges_b[k]
+        t.faces[i32(tb)][k] = ek
+        if ek == NO_E:
+            fail E_UNDEFINED
+        ^TriEdge y = tri_e(t, ek)
+        if y.kind == TRI_LOOSE:
+            try tri_push(&t.pending, &t.n_pending, ek)
+        if y.tri_a == tb || y.tri_b == tb:
+            continue
+        if y.tri_a == ta:
+            y.tri_a = tb
+        else if y.tri_b == ta:
+            y.tri_b = tb
+        else:
+            fail E_UNDEFINED
+    return true
+
+// The Delaunay pass: `ForceLegal` on each queued edge until the queue is empty.
+//
+// Port-only bound. In exact arithmetic an edge flipped away never comes back (each flip
+// lowers the triangulation's lift onto the paraboloid), so there are at most
+// n(n-1)/2 flips for n vertices. Upstream's in-circle test is floating point, and if its
+// sign were inconsistent on a near-cocircular quadrilateral, flips could cycle — and the
+// queue grow — forever. Past that bound the port stops and answers false (the caller
+// reports `Fail`). No input has been found that reaches it; triangulate_test.dado lowers
+// the bound (`tri_execute_capped`) to hold the answer.
+private !bool tri_legalize(^TriState t):
+    i64 n = #len(t.verts)
+    i64 limit = n * (n - 1) / 2 + 1
+    if t.flip_cap >= 0:
+        limit = t.flip_cap
+    i64 flips = 0
+    for t.n_pending > 0:
+        t.n_pending -= 1
+        TriE e = t.pending[t.n_pending]
+        try bool flipped = tri_force_legal(t, e)
+        if flipped:
+            flips += 1
+            if flips > limit:
+                return false
+    return true
+
+// ── fixing crossings and merging duplicates ─────────────────────────────────
+
+// `RemoveIntersection(e1, e2)`: if some end vertex lies within a unit of the other
+// edge, split that edge there. False (a real crossing) otherwise.
+private !bool tri_remove_intersection(^TriState t, TriE e1, TriE e2):
+    TriEdge a = t.edges[i32(e1)]
+    TriEdge b = t.edges[i32(e2)]
+    TriV v = a.vl
+    TriE tmp = e2
+    f64 d = tri_shortest_dist(tri_pt(t, a.vl), tri_pt(t, b.vl), tri_pt(t, b.vr))
+    f64 d2 = tri_shortest_dist(tri_pt(t, a.vr), tri_pt(t, b.vl), tri_pt(t, b.vr))
+    if d2 < d:
+        d = d2
+        v = a.vr
+    d2 = tri_shortest_dist(tri_pt(t, b.vl), tri_pt(t, a.vl), tri_pt(t, a.vr))
+    if d2 < d:
+        d = d2
+        tmp = e1
+        v = b.vl
+    d2 = tri_shortest_dist(tri_pt(t, b.vr), tri_pt(t, a.vl), tri_pt(t, a.vr))
+    if d2 < d:
+        d = d2
+        tmp = e1
+        v = b.vr
+    if d > 1.0:
+        return false
+
+    // split `tmp` into two edges at v
+    TriV v2 = tri_e(t, tmp).vt
+    try tri_vremove(t, v2, tmp)
+    ^TriEdge x = tri_e(t, tmp)
+    if x.vl == v2:
+        x.vl = v
+    else:
+        x.vr = v
+    x.vt = v
+    u8 kind = x.kind
+    TriV vb = x.vb
+    try tri_vpush(t, v, tmp)
+    t.verts[i32(v)].inner_lm = false                                 // #47
+    if tri_v(t, vb).inner_lm:
+        try f64 angle = tri_loc_min_angle(t, vb)
+        if angle <= 0.0:
+            t.verts[i32(vb)].inner_lm = false                        // #44, #52
+    try TriE _ = tri_create_edge(t, v, v2, kind)
+    return true
+
+// `FixupEdgeIntersects`, over `all_edges` sorted by vL.x. The bounds are re-read each
+// step, so edges this loop creates are visited too, as upstream's are. Upstream reads
+// e1's points afresh at every step; only a split can change them (when it splits e1),
+// so they are read once and again after each split.
+private !bool tri_fixup_edge_intersects(^TriState t):
+    i64 i1 = 0
+    for i1 < #len(t.all_edges):
+        TriE e1 = t.all_edges[i1]
+        TriEdge a = t.edges[i32(e1)]
+        Point64 al = tri_pt(t, a.vl)
+        Point64 ar = tri_pt(t, a.vr)
+        i64 aby = tri_pt(t, a.vb).y
+        i64 aty = tri_pt(t, a.vt).y
+        i64 i2 = i1 + 1
+        for i2 < #len(t.all_edges):
+            TriE e2 = t.all_edges[i2]
+            ^TriEdge b = tri_e(t, e2)
+            Point64 bl = tri_pt(t, b.vl)
+            if bl.x >= ar.x:
+                break
+            if tri_pt(t, b.vt).y < aby && tri_pt(t, b.vb).y > aty:
+                if tri_segs_intersect(bl, tri_pt(t, b.vr), al, ar):
+                    try bool fixed = tri_remove_intersection(t, e2, e1)
+                    if !fixed:
+                        return false
+                    a = t.edges[i32(e1)]
+                    al = tri_pt(t, a.vl)
+                    ar = tri_pt(t, a.vr)
+                    aby = tri_pt(t, a.vb).y
+                    aty = tri_pt(t, a.vt).y
+            i2 += 1
+        i1 += 1
+    return true
+
+// `SplitEdge(longE, shortE)`: both rise from one vertex along one line; cut the long one
+// at the short one's top and add the rest as a new edge.
+private !void tri_split_edge(^TriState t, TriE long_e, TriE short_e):
+    TriV old_t = tri_e(t, long_e).vt
+    TriV new_t = tri_e(t, short_e).vt
+    try tri_vremove(t, old_t, long_e)
+    ^TriEdge x = tri_e(t, long_e)
+    x.vt = new_t
+    if x.vl == old_t:
+        x.vl = new_t
+    else:
+        x.vr = new_t
+    u8 kind = x.kind
+    try tri_vpush(t, new_t, long_e)
+    try TriE _ = tri_create_edge(t, new_t, old_t, kind)
+
+// `MergeDupOrCollinearVertices`, over `all_verts` sorted.
+private !void tri_merge_dup_vertices(^TriState t):
+    i64 n = #len(t.all_verts)
+    i64 i1 = 0
+    for i2 in 1..<n:
+        TriV v1 = t.all_verts[i1]
+        TriV v2 = t.all_verts[i2]
+        if tri_pt(t, v1) != tri_pt(t, v2):
+            i1 = i2
+            continue
+        if !tri_v(t, v1).inner_lm || !tri_v(t, v2).inner_lm:
+            t.verts[i32(v1)].inner_lm = false
+        // re-point v2's edges at v1, then move them to v1's list
+        for k in 0..<tri_vlen(t, v2):
+            ^TriEdge x = tri_e(t, tri_vedge(t, v2, k))
+            if x.vb == v2:
+                x.vb = v1
+            else:
+                x.vt = v1
+            if x.vl == v2:
+                x.vl = v1
+            else:
+                x.vr = v1
+        for k in 0..<tri_vlen(t, v2):
+            try tri_vpush(t, v1, tri_vedge(t, v2, k))
+        t.verts[i32(v2)].elen = 0
+        // Two non-horizontal edges rising from v1 along one line: split the longer.
+        i32 j1 = 0
+        for j1 < tri_vlen(t, v1):
+            TriE e1 = tri_vedge(t, v1, j1)
+            if !tri_is_horizontal(t, e1) && tri_e(t, e1).vb == v1:
+                i32 j2 = j1 + 1
+                for j2 < tri_vlen(t, v1):
+                    TriE e2 = tri_vedge(t, v1, j2)
+                    Point64 t1 = tri_pt(t, tri_e(t, e1).vt)
+                    Point64 t2 = tri_pt(t, tri_e(t, e2).vt)
+                    if tri_e(t, e2).vb == v1 && t1.y != t2.y && cross_product_sign(t1, tri_pt(t, v1), t2) == 0:
+                        if t1.y < t2.y:
+                            try tri_split_edge(t, e1, e2)
+                        else:
+                            try tri_split_edge(t, e2, e1)
+                        break
+                    j2 += 1
+            j1 += 1
+
+// ── the sweep ───────────────────────────────────────────────────────────────
+
+// `CreateInnerLocMinLooseEdge(vAbove)`: join an inner local minimum to the best vertex of
+// the nearest active edge below it that no active edge crosses. NO_E is upstream's
+// nullptr ("oops").
+private !TriE tri_inner_loc_min_edge(^TriState t, TriV v_above):
+    if t.first_active == NO_E:
+        return NO_E
+    Point64 pa = tri_pt(t, v_above)
+    i64 x_above = pa.x
+    i64 y_above = pa.y
+    TriE e = t.first_active
+    TriE e_below = NO_E
+    f64 best_d = 0.0 - 1.0
+    for e != NO_E:
+        TriEdge x = t.edges[i32(e)]
+        Point64 pl = tri_pt(t, x.vl)
+        Point64 pr = tri_pt(t, x.vr)
+        if pl.x <= x_above && pr.x >= x_above && tri_pt(t, x.vb).y >= y_above && x.vb != v_above && x.vt != v_above && !tri_left_turning(pl, pa, pr):
+            f64 d = tri_shortest_dist(pa, pl, pr)
+            if e_below == NO_E || d < best_d:
+                e_below = e
+                best_d = d
+        e = x.next_e
+    if e_below == NO_E:
+        return NO_E
+
+    TriEdge eb = t.edges[i32(e_below)]
+    TriV v_best = eb.vb if tri_pt(t, eb.vt).y <= y_above else eb.vt
+    Point64 pb = tri_pt(t, v_best)
+    e = t.first_active
+    if pb.x < x_above:
+        for e != NO_E:
+            TriEdge x = t.edges[i32(e)]
+            Point64 xb = tri_pt(t, x.vb)
+            Point64 xt = tri_pt(t, x.vt)
+            if tri_pt(t, x.vr).x > pb.x && tri_pt(t, x.vl).x < x_above && xb.y > y_above && xt.y < pb.y && tri_segs_intersect(xb, xt, pb, pa):
+                v_best = x.vt if xt.y > y_above else x.vb
+                pb = tri_pt(t, v_best)
+            e = x.next_e
+    else:
+        for e != NO_E:
+            TriEdge x = t.edges[i32(e)]
+            Point64 xb = tri_pt(t, x.vb)
+            Point64 xt = tri_pt(t, x.vt)
+            if tri_pt(t, x.vr).x < pb.x && tri_pt(t, x.vl).x > x_above && xb.y > y_above && xt.y < pb.y && tri_segs_intersect(xb, xt, pb, pa):
+                v_best = x.vt if xt.y > y_above else x.vb
+                pb = tri_pt(t, v_best)
+            e = x.next_e
+    try TriE made = tri_create_edge(t, v_best, v_above, TRI_LOOSE)
+    return made
+
+// `HorizontalBetween(v1, v2)`: an active horizontal edge at v1's y lying within
+// [v1.x, v2.x] (either order), other than a point.
+private bool tri_horizontal_between(^TriState t, TriV v1, TriV v2):
+    Point64 p1 = tri_pt(t, v1)
+    Point64 p2 = tri_pt(t, v2)
+    i64 y = p1.y
+    i64 l = p1.x
+    i64 r = p2.x
+    if p1.x > p2.x:
+        l = p2.x
+        r = p1.x
+    TriE e = t.first_active
+    for e != NO_E:
+        TriEdge x = t.edges[i32(e)]
+        Point64 pl = tri_pt(t, x.vl)
+        Point64 pr = tri_pt(t, x.vr)
+        if pl.y == y && pr.y == y && pl.x >= l && pr.x <= r && (pl.x != l || pl.x != r):
+            return true
+        e = x.next_e
+    return false
+
+// `DoTriangulateLeft(edge, pivot, minY)` (left) and `DoTriangulateRight` (!left): fan
+// triangles around `pivot` from `edge`, turning left (or right), while each new edge is
+// incomplete. Upstream's tail recursion is the loop.
+private !void tri_fan(^TriState t, TriE edge_in, TriV pivot_in, i64 min_y, bool left):
+    TriE edge = edge_in
+    TriV pivot = pivot_in
+    for:
+        TriEdge ed = t.edges[i32(edge)]
+        TriV v = ed.vt if ed.vb == pivot else ed.vb
+        Point64 pp = tri_pt(t, pivot)
+        Point64 pv = tri_pt(t, v)
+        TriV v_alt = NO_V
+        TriE e_alt = NO_E
+        for k in 0..<tri_vlen(t, pivot):
+            TriE e = tri_vedge(t, pivot, k)
+            TriEdge x = t.edges[i32(e)]
+            if e == edge || !x.active:
+                continue
+            TriV vx = x.vb if x.vt == pivot else x.vt
+            if vx == v:
+                continue
+            Point64 px = tri_pt(t, vx)
+            i32 cps = cross_product_sign(pv, pp, px)
+            if cps == 0:
+                // collinear: skip it if pivot lies between v and vx
+                if (pv.x > pp.x) == (pp.x > px.x):
+                    continue
+            else if left:
+                if cps > 0 || (v_alt != NO_V && !tri_left_turning(px, pp, tri_pt(t, v_alt))):
+                    continue
+            else if cps < 0 || (v_alt != NO_V && !tri_right_turning(px, pp, tri_pt(t, v_alt))):
+                continue
+            v_alt = vx
+            e_alt = e
+
+        if v_alt == NO_V:
+            return
+        Point64 pa = tri_pt(t, v_alt)
+        if pa.y < min_y:
+            return
+        // don't triangulate across fixed edges
+        u8 alt_kind = tri_e(t, e_alt).kind
+        if pa.y < pp.y:
+            if alt_kind == (TRI_ASCEND if left else TRI_DESCEND):
+                return
+        else if pa.y > pp.y:
+            if alt_kind == (TRI_DESCEND if left else TRI_ASCEND):
+                return
+
+        TriE ex = tri_find_linking_edge(t, v_alt, v, pa.y < pv.y if left else pa.y > pv.y)
+        if ex == NO_E:
+            // be very careful creating loose horizontals at minY
+            if pa.y == pv.y && pv.y == min_y && tri_horizontal_between(t, v_alt, v):
+                return
+            try ex = tri_create_edge(t, v_alt, v, TRI_LOOSE)
+
+        if left:
+            try TriF _ = tri_create_face(t, edge, e_alt, ex)
+        else:
+            try TriF _ = tri_create_face(t, edge, ex, e_alt)
+        if tri_edge_completed(t, ex):
+            return
+        edge = ex
+        pivot = v_alt
+
+// ── AddPath: a path into vertices and fixed edges ──────────────────────────
+
+private i64 tri_prev_i(i64 i, i64 len):
+    return len - 1 if i == 0 else i - 1
+
+private i64 tri_next_i(i64 i, i64 len):
+    return (i + 1) % len
+
+// `FindLocMinIdx(path, len, idx)`: from `idx`, down (y not increasing) and then up (y
+// not decreasing) to the next local minimum — a local *maximum* of y, since larger y is
+// the bottom. False when the path is horizontal throughout. Answers the new idx too.
+private (bool found, i64 idx) tri_find_loc_min([]Point64 path, i64 idx_in):
+    i64 len = #len(path)
+    if len < 3:
+        return (false, idx_in)
+    i64 i0 = idx_in
+    i64 idx = idx_in
+    i64 n = (idx + 1) % len
+    for path[n].y <= path[idx].y:
+        idx = n
+        n = (n + 1) % len
+        if idx == i0:
+            return (false, idx)
+    for path[n].y >= path[idx].y:
+        idx = n
+        n = (n + 1) % len
+    return (true, idx)
+
+// `AddPath(path)`. Answers false where upstream never returns (the caller answers `Fail`).
+private !bool tri_add_path(^TriState t, []Point64 path):
+    i64 len = #len(path)
+    (bool found, i64 i0) = tri_find_loc_min(path, 0)
+    if !found:
+        return true
+    i64 ip = tri_prev_i(i0, len)
+    for path[ip] == path[i0]:
+        ip = tri_prev_i(ip, len)
+    i64 inx = tri_next_i(i0, len)
+
+    // A local minimum can be a collinear spike, to be skipped. FindLocMinIdx visits the
+    // local minima in turn; if `len` visits do not return to i0, they never will (a value
+    // has repeated, in a cycle without i0), and upstream loops here forever.
+    i64 i = i0
+    i64 visits = 0
+    for cross_product_sign(path[ip], path[i], path[inx]) == 0:
+        if visits == len:
+            return false
+        visits += 1
+        (bool _, i64 next_min) = tri_find_loc_min(path, i)
+        i = next_min
+        if i == i0:
+            return true                        // an entirely collinear path
+        ip = tri_prev_i(i, len)
+        for path[ip] == path[i]:
+            ip = tri_prev_i(ip, len)
+        inx = tri_next_i(i, len)
+
+    i64 vert_cnt = #len(t.verts)
+    []u8 no_seen
+    try bool returns = tri_walk(t, path, i, ip, inx, i0, false, no_seen)
+    if !returns:
+        return false
+
+    // ignore this path if it is not a polygon, or a very tiny triangle
+    i64 made = #len(t.verts) - vert_cnt
+    bool tiny = made < 3
+    if made == 3:
+        Point64 a = t.verts[vert_cnt].pt
+        Point64 b = t.verts[vert_cnt + 1].pt
+        Point64 c = t.verts[vert_cnt + 2].pt
+        tiny = distance_sqr(a, b) <= 1.0 || distance_sqr(b, c) <= 1.0 || distance_sqr(c, a) <= 1.0
+    if tiny:
+        for j in vert_cnt..<#len(t.verts):
+            t.verts[j].elen = 0
+    return true
+
+// The walk's advance sites, one bit each (see `tri_walk`).
+private const u8 SITE_TOP = 1
+private const u8 SITE_ASC = 2
+private const u8 SITE_ASC_SKIP = 4
+private const u8 SITE_DESC = 8
+private const u8 SITE_DESC_SKIP = 16
+
+// AddPath's walk from the local minimum `start`: up each bound to a local maximum
+// ("ascend") and down to the next local minimum ("descend"), making a vertex at each
+// non-collinear point and a fixed edge between each two, until it is back at `i0`.
+//
+// Why upstream can loop forever (U-2). The walk stops only when, at the descend step's
+// test, its index `i` equals `i0` — the *first local minimum FindLocMinIdx found*. When
+// that one was a collinear spike, the walk starts from the next real minimum instead,
+// but `i0` is not updated; and the walk skips points collinear with the last vertex
+// made, so it can step over `i0` without testing it. It then goes round again, making
+// new vertices and edges each lap, until memory runs out.
+//
+// Deciding it exactly. Every step moves `i` on by one, and what the walk does next
+// depends only on where it is in the code (`SITE_*`), the index `e` of the last vertex
+// made, and `i`. So each time it leaves `i0` untested it is in a state `(site, e)`; if a
+// state recurs, the walk is in a cycle that never tests `i0` at a descend step, and
+// upstream never returns. The real walk does nothing extra until it first leaves `i0`
+// (a walk that returns does so the first time it comes back to i0, on every input
+// measured), and then replays itself `dry` — no vertices, no edges, one byte of marks
+// per path point — to decide. Only a walk that would never return is answered
+// differently from upstream; every other walk is upstream's, step for step.
+//
+// Answers true when the walk returns, false when upstream's never would.
+private !bool tri_walk(^TriState t, []Point64 path, i64 start, i64 ip, i64 inx, i64 i0, bool dry, []u8 seen):
+    i64 len = #len(path)
+    TriV v0 = NO_V
+    TriV vprev = NO_V
+    if !dry:
+        try v0 = tri_new_vertex(t, path[start])
+        if tri_left_turning(path[ip], path[start], path[inx]):
+            t.verts[i32(v0)].inner_lm = true
+        vprev = v0
+    i64 e = start                 // the index of vprev's point
+    i64 epp = start
+    i64 i = inx
+    i64 i_next = 0
+    bool checked = false
+    u8 site = 0
+    for:
+        if !dry:
+            // vprev is a local minimum here
+            try tri_push(&t.locmins, &t.n_locmins, vprev)
+            Point64 pv = path[e]
+            if t.lowermost == NO_V:
+                t.lowermost = vprev
+            else:
+                Point64 pl = tri_pt(t, t.lowermost)
+                if pv.y > pl.y || (pv.y == pl.y && pv.x < pl.x):
+                    t.lowermost = vprev
+        i_next = tri_next_i(i, len)
+        if cross_product_sign(path[e], path[i], path[i_next]) == 0:
+            site = SITE_TOP
+            if i == i0:
+                try bool loops = tri_left_i0(t, path, start, ip, inx, i0, dry, seen, &checked, site, e)
+                if loops:
+                    return false
+            i = i_next
+            continue
+
+        // ascend the next bound to a local maximum
+        for path[i].y <= path[e].y:
+            if !dry:
+                try TriV v = tri_new_vertex(t, path[i])
+                try TriE _ = tri_create_edge(t, vprev, v, TRI_ASCEND)
+                vprev = v
+            e = i
+            site = SITE_ASC
+            if i == i0:
+                try bool loops = tri_left_i0(t, path, start, ip, inx, i0, dry, seen, &checked, site, e)
+                if loops:
+                    return false
+            i = i_next
+            i_next = tri_next_i(i, len)
+            for cross_product_sign(path[e], path[i], path[i_next]) == 0:
+                site = SITE_ASC_SKIP
+                if i == i0:
+                    try bool loops = tri_left_i0(t, path, start, ip, inx, i0, dry, seen, &checked, site, e)
+                    if loops:
+                        return false
+                i = i_next
+                i_next = tri_next_i(i, len)
+
+        // at a local maximum: descend to the next local minimum
+        epp = e
+        for i != i0 && path[i].y >= path[e].y:
+            if !dry:
+                try TriV v = tri_new_vertex(t, path[i])
+                try TriE _ = tri_create_edge(t, v, vprev, TRI_DESCEND)
+                vprev = v
+            epp = e
+            e = i
+            site = SITE_DESC
+            // (i != i0 here, by the loop's test)
+            i = i_next
+            i_next = tri_next_i(i, len)
+            for cross_product_sign(path[e], path[i], path[i_next]) == 0:
+                site = SITE_DESC_SKIP
+                if i == i0:
+                    try bool loops = tri_left_i0(t, path, start, ip, inx, i0, dry, seen, &checked, site, e)
+                    if loops:
+                        return false
+                i = i_next
+                i_next = tri_next_i(i, len)
+
+        // at the next local minimum
+        if i == i0:
+            break
+        if !dry && tri_left_turning(path[epp], path[e], path[i]):
+            t.verts[i32(vprev)].inner_lm = true
+    if !dry:
+        try TriE _ = tri_create_edge(t, v0, vprev, TRI_DESCEND)
+    return true
+
+// The walk is leaving `i0` without having stopped there, from `site` with last vertex `e`.
+// Dry: record the state, and answer true (loops) if it was seen before. Real: the first
+// time, replay the walk dry to decide; answer what it decides.
+private !bool tri_left_i0(^TriState t, []Point64 path, i64 start, i64 ip, i64 inx, i64 i0, bool dry, []u8 seen, ^bool checked, u8 site, i64 e):
+    if dry:
+        if seen[e] & site != 0:
+            return true
+        seen[e] = seen[e] | site
+        return false
+    if checked^:
+        return false
+    checked^ = true
+    i64 len = #len(path)
+    if #len(t.seen) < len:
+        t.seen = #make([]u8, len)
+        if t.seen == nil:
+            fail E_OUT_OF_MEMORY
+    []u8 marks = t.seen[0..<len]
+    for &m in marks:
+        m^ = 0
+    try bool returns = tri_walk(t, path, start, ip, inx, i0, true, marks)
+    return !returns
+
+// ── Execute ─────────────────────────────────────────────────────────────────
+
+// Room for the sweep, once the paths passed: about three edges and two triangles per
+// vertex, edge lists that grow to 4 and 8 slots, and the Delaunay queue.
+private !void tri_reserve_sweep(^TriState t):
+    i64 v = #len(t.verts)
+    t.edges = #reserve(t.edges, #len(t.edges) + 2 * v + 8)
+    t.all_edges = #reserve(t.all_edges, #len(t.all_edges) + 2 * v + 8)
+    t.faces = #reserve(t.faces, 2 * v + 8)
+    t.vedges = #reserve(t.vedges, #len(t.vedges) + 6 * v + 8)
+    if #len(t.pending) < 4 * v + 8:
+        ref []TriE bigger = #make([]TriE, 4 * v + 8)
+        if bigger == nil:
+            fail E_OUT_OF_MEMORY
+        for k in 0..<t.n_pending:
+            bigger[k] = t.pending[k]
+        t.pending = bigger
+
+// An empty run with room for `cap`, made in the ambient (the scratch).
+private !ref []T tri_run(type T, i64 cap):
+    ref []T r = #make([]T, 0)
+    if r == nil:
+        fail E_OUT_OF_MEMORY
+    r = #reserve(r, cap)
+    return r
+
+// `Delaunay::Execute`: the triangles go into `out` through the fill `f` (result.dado;
+// only on Success): a fixed fill for a result in the caller's ambient, a growable one
+// for a set in this same frame (`tri_execute_d`'s).
+private !TriangulateResult tri_execute(Paths64 paths, bool use_delaunay, ^PathSet64 out, ^Fill f):
+    try TriangulateResult r = tri_execute_capped(paths, use_delaunay, out, f, 0 - 1)
+    return r
+
+// `tri_execute` with the Delaunay pass's flip bound given (-1: the default), so that
+// triangulate_test.dado can reach the bound, which no input has been found to reach.
+private !TriangulateResult tri_execute_capped(Paths64 paths, bool use_delaunay, ^PathSet64 out, ^Fill f, i64 flip_cap):
+    i64 total = #len(paths.pts)
+    if total == 0:
+        return TriangulateResult.NoPolygons
+    // Each run is made and at once reserved, so that the reserve grows it in place at
+    // the top of the scratch arena rather than copying it. Here, room for the paths'
+    // own vertices and edges; the sweep's room is reserved once the paths are known
+    // to be triangulable (`tri_reserve_sweep`), so an early answer allocates little
+    // (every allocation is zeroed).
+    TriState t
+    t.use_delaunay = use_delaunay
+    t.lowermost = NO_V
+    t.first_active = NO_E
+    t.flip_cap = flip_cap
+    try t.verts = tri_run(TriVert, total + 1)
+    try t.vedges = tri_run(TriE, 2 * total + 8)
+    try t.edges = tri_run(TriEdge, total + 8)
+    try t.all_edges = tri_run(TriE, total + 8)
+    try t.faces = tri_run([3]TriE, 8)
+    // the stacks keep their own depth (n_*), so they are made at a working size
+    t.pending = #make([]TriE, 16)
+    t.horz = #make([]TriE, 16)
+    t.locmins = #make([]TriV, 16)
+    if t.pending == nil || t.horz == nil || t.locmins == nil:
+        fail E_OUT_OF_MEMORY
+
+    // AddPaths
+    for k in 0..<count(paths):
+        try bool returns = tri_add_path(&t, path(paths, k))
+        if !returns:
+            return TriangulateResult.Fail      // upstream never returns (U-2)
+    if #len(t.verts) <= 2:
+        return TriangulateResult.NoPolygons
+
+    // Upstream expects clockwise outers and counter-clockwise holes; if the lowermost
+    // local minimum is an inner one, every orientation is the other way round.
+    if tri_v(&t, t.lowermost).inner_lm:
+        i64 s = t.n_locmins
+        for s > 0:
+            s -= 1
+            ^TriVert lm = tri_v(&t, t.locmins[s])
+            lm.inner_lm = !lm.inner_lm
+        for &x in t.edges:
+            x.kind = TRI_DESCEND if x.kind == TRI_ASCEND else TRI_ASCEND
+    t.n_locmins = 0
+
+    // sort edges on vL.x; fix the unit crossings
+    try tri_sort_edges(&t)
+    try bool fixed = tri_fixup_edge_intersects(&t)
+    if !fixed:
+        return TriangulateResult.PathsIntersect
+
+    // sort vertices bottom-up, then left to right; merge duplicates
+    try tri_sort_vertices(&t)
+    try tri_merge_dup_vertices(&t)
+    try tri_reserve_sweep(&t)
+
+    // the sweep
+    i64 curr_y = tri_pt(&t, t.all_verts[0]).y
+    for vi in 0..<#len(t.all_verts):
+        TriV v = t.all_verts[vi]
+        if tri_vlen(&t, v) == 0:
+            continue
+        Point64 pv = tri_pt(&t, v)
+        if pv.y != curr_y:
+            // join each inner local minimum to a suitable edge below it
+            for t.n_locmins > 0:
+                t.n_locmins -= 1
+                TriV lm = t.locmins[t.n_locmins]
+                try TriE e = tri_inner_loc_min_edge(&t, lm)
+                if e == NO_E:
+                    return TriangulateResult.Fail
+                TriEdge ed = t.edges[i32(e)]
+                if tri_is_horizontal(&t, e):
+                    try tri_fan(&t, e, ed.vb, curr_y, ed.vl == ed.vb)
+                else:
+                    try tri_fan(&t, e, ed.vb, curr_y, true)
+                    if !tri_edge_completed(&t, e):
+                        try tri_fan(&t, e, ed.vb, curr_y, false)
+                // adding local-minimum edges to the actives was delayed until now
+                try tri_add_active_slot(&t, lm, 0)
+                try tri_add_active_slot(&t, lm, 1)
+            for t.n_horz > 0:
+                t.n_horz -= 1
+                TriE e = t.horz[t.n_horz]
+                if tri_edge_completed(&t, e):
+                    continue
+                TriEdge ed = t.edges[i32(e)]
+                if ed.vb == ed.vl:                                   // #45
+                    if ed.kind == TRI_ASCEND:
+                        try tri_fan(&t, e, ed.vb, curr_y, true)
+                else if ed.kind == TRI_DESCEND:
+                    try tri_fan(&t, e, ed.vb, curr_y, false)
+            curr_y = pv.y
+
+        // v's edges, by descending index (the list can change as the loop runs; any
+        // edge it gains is loose and so is skipped)
+        i32 k = tri_vlen(&t, v) - 1
+        for k >= 0:
+            if k < tri_vlen(&t, v):
+                TriE e = tri_vedge(&t, v, k)
+                TriEdge ed = t.edges[i32(e)]
+                if !tri_edge_completed(&t, e) && ed.kind != TRI_LOOSE:
+                    if v == ed.vb:
+                        if tri_is_horizontal(&t, e):
+                            try tri_push(&t.horz, &t.n_horz, e)
+                        // adding local-minimum edges to the actives is delayed
+                        if !tri_v(&t, v).inner_lm:
+                            tri_add_active(&t, e)
+                    else if tri_is_horizontal(&t, e):
+                        try tri_push(&t.horz, &t.n_horz, e)
+                    else:
+                        try tri_fan(&t, e, ed.vb, pv.y, ed.kind == TRI_ASCEND)
+            k -= 1
+        if tri_v(&t, v).inner_lm:
+            try tri_push(&t.locmins, &t.n_locmins, v)
+
+    for t.n_horz > 0:
+        t.n_horz -= 1
+        TriE e = t.horz[t.n_horz]
+        TriEdge ed = t.edges[i32(e)]
+        if !tri_edge_completed(&t, e) && ed.vb == ed.vl:
+            try tri_fan(&t, e, ed.vb, curr_y, true)
+
+    if use_delaunay:
+        try bool settled = tri_legalize(&t)
+        if !settled:
+            return TriangulateResult.Fail
+
+    // the triangles, clockwise in upstream's sense (positive cross product); empty
+    // ones are skipped
+    for face in t.faces:
+        [3]Point64 p = tri_face_path(&t, face)
+        i32 cps = cross_product_sign(p[0], p[1], p[2])
+        if cps == 0:
+            continue
+        if cps < 0:
+            p = [p[2], p[1], p[0]]
+        if !fill_point(out, f, p[0]) || !fill_point(out, f, p[1]) || !fill_point(out, f, p[2]) || !fill_end(out, f):
+            fail E_OUT_OF_MEMORY
+    return TriangulateResult.Success
+
+// `PathFromTriangle`: edge 0's two ends, then whichever end of edge 1 is not one of them
+// (compared as points).
+private [3]Point64 tri_face_path(^TriState t, [3]TriE f):
+    TriEdge e0 = t.edges[i32(f[0])]
+    TriEdge e1 = t.edges[i32(f[1])]
+    Point64 a = tri_pt(t, e0.vl)
+    Point64 b = tri_pt(t, e0.vr)
+    Point64 l = tri_pt(t, e1.vl)
+    Point64 c = tri_pt(t, e1.vr) if l == a || l == b else l
+    return [a, b, c]
+
+// `std::sort(allEdges, EdgeListSort)`: on vL.x.
+private !void tri_sort_edges(^TriState t):
+    i64 n = #len(t.all_edges)
+    try tri_need_keys(t, n)
+    for k in 0..<n:
+        TriE e = t.all_edges[k]
+        t.keys[k] = (tri_pt(t, t.edges[i32(e)].vl).x, 0, 0, i32(e))
+    []SortKey keys = t.keys[0..<n]
+    std_sort(keys)
+    for k in 0..<n:
+        t.all_edges[k] = TriE(t.keys[k].id)
+
+// `std::sort(allVertices, VertexListSort)`: y descending, then x ascending — the key
+// (~y, x), since ~y = -1 - y reverses the order of every i64 without overflow.
+private !void tri_sort_vertices(^TriState t):
+    i64 n = #len(t.verts)
+    try tri_need_keys(t, n)
+    t.all_verts = #make([]TriV, n)
+    if t.all_verts == nil:
+        fail E_OUT_OF_MEMORY
+    for k in 0..<n:
+        Point64 p = t.verts[k].pt
+        t.keys[k] = (~p.y, p.x, 0, i32(k))
+    []SortKey keys = t.keys[0..<n]
+    std_sort(keys)
+    for k in 0..<n:
+        t.all_verts[k] = TriV(t.keys[k].id)
+
+// The sort buffer, at least `n` long; made the first time with room for both sorts.
+private !void tri_need_keys(^TriState t, i64 n):
+    if #len(t.keys) >= n:
+        return
+    i64 m = n if n > #len(t.verts) else #len(t.verts)
+    t.keys = #make([]SortKey, m)
+    if t.keys == nil:
+        fail E_OUT_OF_MEMORY

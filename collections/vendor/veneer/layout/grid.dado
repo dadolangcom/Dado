@@ -1,0 +1,1279 @@
+package layout
+
+// Grid layout: CSS Grid Layout 1 with Grid 2's refinements (no subgrid), as
+// Blink's GridNG does it: the explicit grid from the
+// templates (repeat(), auto-fill/auto-fit, line names, areas), placement
+// (§8: line resolution, the auto-placement algorithm), the track sizing
+// algorithm (§11; grid_sizing.dado), content alignment, the items laid out
+// in their grid areas with self-alignment (§10), container baselines, and
+// the grid areas of absolutely positioned children (§9).
+//
+// Axes: 0 = columns (x), 1 = rows (y). Line indices are 0-based. While
+// placing, "explicit" coordinates have the explicit grid's first line at 0
+// (lines before it are negative); after placement every index is
+// "implicit": 0 is the implicit grid's first line, and the explicit grid's
+// first line is `off[axis]`.
+
+import "vendor:veneer/base"
+import "vendor:veneer/css/computed"
+
+// Infinity for growth limits (an f32 well past any layout size).
+const f32 GINF = 1.0e30
+
+// Lines further than this from the explicit grid are clamped (Blink's limit
+// is larger; real pages never come near).
+const i32 GRID_MAX_LINE = 10000
+
+// A line name of a grid container's explicit grid (from its templates): the
+// name (in the StyleStore pool) and its explicit line in `axis`.
+type GridName:
+    i32 axis
+    computed.StrRef name
+    i32 line
+
+// What a grid container's layout left for its absolutely positioned
+// children (Ctx.grid_saves): its explicit grid's place in the implicit one,
+// the implicit track counts, line positions (Ctx.grid_pos, relative to the
+// container's border box: count[0] + 1 column lines, then count[1] + 1 row
+// lines) and line names (Ctx.grid_names).
+type GridSave:
+    i32 box
+    i32 style
+    [2]i32 off
+    [2]i32 explicit
+    [2]i32 count
+    i32 pos_begin
+    i32 names_begin
+    i32 names_count
+
+// One track during layout: its sizing functions (Lp resolved to px; a
+// percentage of an indefinite size is `auto`), the algorithm's state, and
+// its final position (from the content box's start) and size (`base`).
+type GTrack:
+    computed.TrackKind min_kind
+    f32 min_px
+    computed.TrackKind max_kind
+    f32 max_px
+    f32 fr
+    bool fit
+    f32 fit_px
+    f32 base
+    f32 limit
+    bool inf_grow
+    f32 planned
+    // An empty track of a repeat(auto-fit): size 0, its gutters collapse.
+    bool collapsed
+    // Its sizing function had a percentage (sized again once the size is known).
+    bool pct
+    f32 pos
+
+// One grid item during layout.
+type GItem:
+    i32 box
+    i32 style
+    // Its area: [s, e) per axis (implicit after placement).
+    [2]i32 s
+    [2]i32 e
+    // Placement inputs: definite in this axis, or auto with this span.
+    [2]bool def
+    [2]i32 span
+    bool placed
+    // Contributions per axis (outer sizes): minimum, min-content, max-content.
+    [2]f32 c_min
+    [2]f32 c_minc
+    [2]f32 c_maxc
+    [2]bool have
+    // The content width it is laid out at, its margins (auto as 0), its
+    // measured border-box height and baselines (relative to its border-box top).
+    f32 w
+    f32 ml
+    f32 mr
+    f32 mt
+    f32 mb
+    f32 h
+    f32 first_bl
+    f32 last_bl
+    // Baseline alignment in its row: 0 none, 1 first, 2 last; its shim.
+    i32 bl
+    f32 shim
+    // Final border-box position (relative to the content box), size, baselines.
+    f32 x
+    f32 y
+    f32 bw
+    f32 bh
+    f32 fin_first
+    f32 fin_last
+
+// The state of laying out (or measuring) one grid container.
+type GState:
+    i32 box
+    i32 frag
+    i32 style
+    // Content width (-1: indefinite, when measuring intrinsic sizes),
+    // definite content height or -1, and the content min/max height.
+    f32 cw
+    f32 ch
+    f32 min_h
+    f32 max_h
+    // Gutters per axis.
+    [2]f32 gap
+    // Tracks sized by the template per axis, the explicit grid's track
+    // count, and where the explicit grid starts in the implicit one.
+    [2]i32 templ
+    [2]i32 explicit
+    [2]i32 off
+    // The repeat(auto-fit) tracks, in explicit indices [auto_b, auto_b + auto_n).
+    [2]i32 auto_b
+    [2]i32 auto_n
+    [2]bool auto_fit
+    // The template track sizes (explicit indices) per axis.
+    ref []computed.TrackSize tcols
+    ref []computed.TrackSize trows
+    ref []GridName names
+    ref []GTrack cols
+    ref []GTrack rows
+    // In order-modified document order.
+    ref []GItem items
+
+// The tracks of `axis`.
+^ref []GTrack tracks_of(^GState g, i32 axis):
+    if axis == 0:
+        return &g.cols
+    return &g.rows
+
+private ^ref []computed.TrackSize templ_of(^GState g, i32 axis):
+    if axis == 0:
+        return &g.tcols
+    return &g.trows
+
+private i32 clampi(i32 v, i32 lo, i32 hi):
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+// The gutter of `axis` (`normal` is 0; a percentage of an indefinite size is 0).
+private f32 grid_gap(^Ctx c, computed.LpNormal v, f32 basis):
+    if v.normal:
+        return 0.0
+    if computed.has_percent(v.lp) && basis < 0.0:
+        return maxf(lp(c, v.lp, 0.0), 0.0)
+    return maxf(lp(c, v.lp, basis), 0.0)
+
+// ---------------------------------------------------------------------
+// The explicit grid
+
+// Whether entry `k` of `list` is a fixed size for counting auto
+// repetitions; answers its px (its max function if fixed, else its min).
+private f32 repeat_size(^Ctx c, computed.TrackSize ts, f32 basis):
+    if ts.max.kind == computed.TrackKind.Lp:
+        return maxf(lp(c, ts.max.lp, basis), 0.0)
+    if ts.min.kind == computed.TrackKind.Lp:
+        return maxf(lp(c, ts.min.lp, basis), 0.0)
+    return 0.0
+
+private void add_name(^GState g, i32 axis, computed.StrRef name, i32 line, ^Ctx c):
+    []const char8 t = computed.text_of(c.ss, name)
+    for n in g.names:
+        if n.axis == axis && n.line == line && computed.text_of(c.ss, n.name) == t:
+            return
+    g.names = #append(g.names, GridName(axis, name, line))
+
+private void add_names(^Ctx c, ^GState g, i32 axis, computed.ListRef names, i32 line):
+    for k in 0..<names.count:
+        add_name(g, axis, c.ss.strings[names.begin + k], line, c)
+
+// The number of repetitions of an auto repeat over `size` (Grid 1
+// §7.2.3.2): as many as fit, at least 1; `at_least`: the fewest that reach it.
+private i32 auto_repeats(^Ctx c, computed.ListRef list, i32 rep, f32 size, f32 gap, bool at_least):
+    f32 fixed = 0.0
+    i32 nfixed = 0
+    f32 rsum = 0.0
+    i32 rn = 0
+    i32 k = 0
+    for k < list.count:
+        computed.TrackEntry en = c.ss.grid_tracks[list.begin + k]
+        if en.kind == computed.TrackEntryKind.Size:
+            fixed += repeat_size(c, en.size, size)
+            nfixed += 1
+        else if en.kind == computed.TrackEntryKind.Repeat:
+            for j in 0..<en.len:
+                computed.TrackEntry x = c.ss.grid_tracks[list.begin + k + 1 + j]
+                if x.kind == computed.TrackEntryKind.Size:
+                    fixed += f32(en.count) * repeat_size(c, x.size, size)
+                    nfixed += en.count
+            k += en.len
+        else if en.kind == computed.TrackEntryKind.AutoFill || en.kind == computed.TrackEntryKind.AutoFit:
+            for j in 0..<en.len:
+                computed.TrackEntry x = c.ss.grid_tracks[list.begin + k + 1 + j]
+                if x.kind == computed.TrackEntryKind.Size:
+                    rsum += repeat_size(c, x.size, size)
+                    rn += 1
+            k += en.len
+        k += 1
+    f32 per = rsum + f32(rn) * gap
+    if per <= 0.0 || rn == 0:
+        return 1
+    f32 room = size - fixed - gap * f32(nfixed - 1)
+    if nfixed == 0:
+        room = size + gap
+    f32 q = room / per
+    i32 r = i32(q)
+    if at_least && f32(r) < q:
+        r += 1
+    if r < 1:
+        r = 1
+    i32 most = GRID_MAX_LINE / rn
+    if r > most:
+        r = most
+    return r
+
+// Expands track list `list` of `axis` into the template sizes and line
+// names; `size` is the content size for auto repetitions (-1: use the
+// container's max, then min size `alt_max` / `alt_min`, else one).
+private void expand_template(^Ctx c, ^GState g, i32 axis, computed.ListRef list, f32 size, f32 alt_max, f32 alt_min):
+    ^ref []computed.TrackSize out = templ_of(g, axis)
+    i32 k = 0
+    for k < list.count:
+        computed.TrackEntry en = c.ss.grid_tracks[list.begin + k]
+        if en.kind == computed.TrackEntryKind.Size:
+            out^ = #append(out^, en.size)
+        else if en.kind == computed.TrackEntryKind.Names:
+            add_names(c, g, axis, en.names, i32(#len(out^)))
+        else:
+            i32 times = en.count
+            if en.kind != computed.TrackEntryKind.Repeat:
+                if size >= 0.0:
+                    times = auto_repeats(c, list, k, size, g.gap[axis], false)
+                else if alt_max >= 0.0:
+                    times = auto_repeats(c, list, k, alt_max, g.gap[axis], false)
+                else if alt_min > 0.0:
+                    times = auto_repeats(c, list, k, alt_min, g.gap[axis], true)
+                else:
+                    times = 1
+                g.auto_b[axis] = i32(#len(out^))
+                g.auto_fit[axis] = en.kind == computed.TrackEntryKind.AutoFit
+            for t in 0..<times:
+                for j in 0..<en.len:
+                    computed.TrackEntry x = c.ss.grid_tracks[list.begin + k + 1 + j]
+                    if x.kind == computed.TrackEntryKind.Size:
+                        out^ = #append(out^, x.size)
+                    else if x.kind == computed.TrackEntryKind.Names:
+                        add_names(c, g, axis, x.names, i32(#len(out^)))
+                if i32(#len(out^)) > GRID_MAX_LINE:
+                    break
+            if en.kind != computed.TrackEntryKind.Repeat:
+                g.auto_n[axis] = i32(#len(out^)) - g.auto_b[axis]
+            k += en.len
+        k += 1
+
+// A size that is a fixed length, as a content size (-1 otherwise: keywords
+// and percentages of the indefinite size).
+private f32 fixed_content_size(^Ctx c, computed.Size sz, f32 bp, bool bb):
+    if sz.kind != computed.SizeKind.Lp || computed.has_percent(sz.lp):
+        return -1.0
+    f32 v = lp(c, sz.lp, 0.0)
+    if bb:
+        v -= bp
+    return maxf(v, 0.0)
+
+// The template's tracks and names, the explicit grid's size (the larger of
+// the template's and the areas'), and the gutters.
+private void build_explicit(^Ctx c, ^GState g):
+    computed.ComputedStyle s = st(c, g.style)
+    g.gap[0] = grid_gap(c, s.flex.column_gap, g.cw)
+    g.gap[1] = grid_gap(c, s.flex.row_gap, g.ch)
+    // The sizes auto repetitions are counted against (Grid 1 §7.2.3.2).
+    base.Edges bd = border_of(c, g.style)
+    base.Edges pd = padding_of(c, g.style, g.cw)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    f32 bph = bd.left + bd.right + pd.left + pd.right
+    f32 bpv = bd.top + bd.bottom + pd.top + pd.bottom
+    f32 wmax = fixed_content_size(c, s.box.max_width, bph, bb) if g.cw < 0.0 else -1.0
+    f32 wmin = fixed_content_size(c, s.box.min_width, bph, bb) if g.cw < 0.0 else -1.0
+    f32 hmax = -1.0
+    if g.max_h < computed.LARGE_PX * 0.5:
+        hmax = g.max_h
+    expand_template(c, g, 0, s.grid.template_columns, g.cw, wmax, wmin)
+    expand_template(c, g, 1, s.grid.template_rows, g.ch, hmax, g.min_h)
+    for a in 0..<2:
+        ^ref []computed.TrackSize ts = templ_of(g, i32(a))
+        g.templ[a] = i32(#len(ts^))
+    g.explicit[0] = g.templ[0]
+    g.explicit[1] = g.templ[1]
+    if s.grid.areas.rows > 0:
+        if s.grid.areas.columns > g.explicit[0]:
+            g.explicit[0] = s.grid.areas.columns
+        if s.grid.areas.rows > g.explicit[1]:
+            g.explicit[1] = s.grid.areas.rows
+    _ = bpv
+
+// ---------------------------------------------------------------------
+// Line resolution (Grid 1 §8.3)
+
+// The explicit lines of `axis` named `name` (from the templates, and the
+// areas' implicit -start/-end names), ascending.
+private ref []i32 lines_named(^Ctx c, []const GridName names, i32 style, i32 axis, []const char8 name):
+    ref []i32 out
+    for n in names:
+        if n.axis == axis && computed.text_of(c.ss, n.name) == name:
+            out = #append(out, n.line)
+    computed.ComputedStyle s = st(c, style)
+    computed.GridAreas ar = s.grid.areas
+    for k in 0..<ar.areas.count:
+        computed.GridArea a = c.ss.grid_areas[ar.areas.begin + k]
+        []const char8 an = computed.text_of(c.ss, a.name)
+        i32 nl = i32(#len(name))
+        i32 al = i32(#len(an))
+        if nl == al + 6 && name[0..<al] == an && name[al..<nl] == "-start":
+            out = #append(out, a.col0 if axis == 0 else a.row0)
+        else if nl == al + 4 && name[0..<al] == an && name[al..<nl] == "-end":
+            out = #append(out, a.col1 if axis == 0 else a.row1)
+    // Sort ascending, without duplicates.
+    i32 n = i32(#len(out))
+    for i in 1..<n:
+        i32 v = out[i]
+        i32 j = i32(i) - 1
+        for j >= 0 && out[j] > v:
+            out[j + 1] = out[j]
+            j -= 1
+        out[j + 1] = v
+    ref []i32 uniq
+    for v in out:
+        if #len(uniq) == 0 || uniq[#len(uniq) - 1] != v:
+            uniq = #append(uniq, v)
+    #delete(out)
+    return uniq
+
+// The `n`th line named `name` (n < 0: from the end); missing ones are the
+// implicit lines after (before) the explicit grid's `nlines` - 1 tracks.
+private i32 nth_named(^Ctx c, []const GridName names, i32 style, i32 axis, i32 explicit, []const char8 name, i32 n):
+    ref []i32 ls = lines_named(c, names, style, axis, name)
+    i32 m = i32(#len(ls))
+    i32 r = 0
+    if n > 0:
+        r = ls[n - 1] if n <= m else explicit + (n - m)
+    else:
+        i32 k = 0 - n
+        r = ls[m - k] if k <= m else 0 - (k - m)
+    #delete(ls)
+    return r
+
+// A definite line (Ident or Line) in explicit coordinates.
+private i32 resolve_line(^Ctx c, []const GridName names, i32 style, i32 axis, i32 explicit, computed.GridLine l, bool start):
+    []const char8 name = computed.text_of(c.ss, l.name)
+    if l.kind == computed.GridLineKind.Ident:
+        ref []char8 edge = #format(name, "-start" if start else "-end")
+        []const char8 en = edge
+        ref []i32 ls = lines_named(c, names, style, axis, en)
+        i32 r = 0
+        bool found = #len(ls) > 0
+        if found:
+            r = ls[0]
+        #delete(ls)
+        #delete(edge)
+        if found:
+            return r
+        return nth_named(c, names, style, axis, explicit, name, 1)
+    if #len(name) == 0:
+        return l.n - 1 if l.n > 0 else explicit + 1 + l.n
+    return nth_named(c, names, style, axis, explicit, name, l.n)
+
+// A span `l` from line `from`, forward (`forward`) or backward.
+private i32 span_from(^Ctx c, []const GridName names, i32 style, i32 axis, i32 explicit, computed.GridLine l, i32 from, bool forward):
+    []const char8 name = computed.text_of(c.ss, l.name)
+    i32 n = l.n if l.n > 0 else 1
+    if #len(name) == 0:
+        return from + n if forward else from - n
+    ref []i32 ls = lines_named(c, names, style, axis, name)
+    i32 r = 0
+    if forward:
+        i32 m = 0
+        r = -1
+        for v in ls:
+            if v > from:
+                m += 1
+                if m == n:
+                    r = v
+                    break
+        if r < 0:
+            r = maxi(explicit, from) + (n - m)
+    else:
+        i32 m = 0
+        r = GRID_MAX_LINE * 4
+        i32 k = i32(#len(ls)) - 1
+        for k >= 0:
+            if ls[k] < from:
+                m += 1
+                if m == n:
+                    r = ls[k]
+                    break
+            k -= 1
+        if r == GRID_MAX_LINE * 4:
+            r = mini(0, from) - (n - m)
+    #delete(ls)
+    return r
+
+private i32 maxi(i32 a, i32 b):
+    return a if a > b else b
+
+private i32 mini(i32 a, i32 b):
+    return a if a < b else b
+
+private bool definite_line(computed.GridLine l):
+    return l.kind == computed.GridLineKind.Ident || l.kind == computed.GridLineKind.Line
+
+// Grid 1 §8.3.1: one axis of item `i`'s placement: definite [s, e) in
+// explicit coordinates, or auto with a span.
+private void resolve_axis(^Ctx c, ^GState g, i32 i, i32 axis):
+    computed.ComputedStyle s = st(c, g.items[i].style)
+    computed.GridLine a = s.grid.column_start if axis == 0 else s.grid.row_start
+    computed.GridLine b = s.grid.column_end if axis == 0 else s.grid.row_end
+    i32 n = g.explicit[axis]
+    if a.kind == computed.GridLineKind.Span && b.kind == computed.GridLineKind.Span:
+        b = computed.LINE_AUTO
+    i32 st0 = 0
+    i32 en0 = 0
+    bool def = true
+    i32 span = 1
+    if definite_line(a) && definite_line(b):
+        st0 = resolve_line(c, g.names, g.style, axis, n, a, true)
+        en0 = resolve_line(c, g.names, g.style, axis, n, b, false)
+        if en0 < st0:
+            i32 t = st0
+            st0 = en0
+            en0 = t
+        if en0 == st0:
+            en0 = st0 + 1
+    else if definite_line(a):
+        st0 = resolve_line(c, g.names, g.style, axis, n, a, true)
+        en0 = span_from(c, g.names, g.style, axis, n, b, st0, true) if b.kind == computed.GridLineKind.Span else st0 + 1
+    else if definite_line(b):
+        en0 = resolve_line(c, g.names, g.style, axis, n, b, false)
+        st0 = span_from(c, g.names, g.style, axis, n, a, en0, false) if a.kind == computed.GridLineKind.Span else en0 - 1
+    else:
+        def = false
+        // A named span of an auto-placed item is a span of 1 (§8.3.1).
+        if a.kind == computed.GridLineKind.Span && a.name.len == 0:
+            span = a.n
+        else if b.kind == computed.GridLineKind.Span && b.name.len == 0:
+            span = b.n
+    st0 = clampi(st0, 0 - GRID_MAX_LINE, GRID_MAX_LINE)
+    en0 = clampi(en0, 0 - GRID_MAX_LINE, GRID_MAX_LINE)
+    if en0 <= st0:
+        en0 = st0 + 1
+    g.items[i].def[axis] = def
+    g.items[i].s[axis] = st0
+    g.items[i].e[axis] = en0
+    g.items[i].span[axis] = clampi(span, 1, GRID_MAX_LINE) if !def else en0 - st0
+
+// ---------------------------------------------------------------------
+// Placement (Grid 1 §8.5)
+
+// The in-flow children of `box` as grid items, in order-modified document order.
+private void gather_grid_items(^Ctx c, ^GState g):
+    i32 ch = c.out.boxes[g.box].first_child
+    for ch >= 0:
+        Box b = c.out.boxes[ch]
+        if (b.flags & BOX_OUT_OF_FLOW) == 0:
+            GItem it
+            it.box = ch
+            it.style = b.style
+            it.first_bl = NO_BASELINE
+            it.last_bl = NO_BASELINE
+            g.items = #append(g.items, it)
+        ch = b.next_sibling
+    i32 n = i32(#len(g.items))
+    for i in 1..<n:
+        GItem cur = g.items[i]
+        i32 key = st(c, cur.style).flex.order
+        i32 j = i32(i) - 1
+        for j >= 0 && st(c, g.items[j].style).flex.order > key:
+            g.items[j + 1] = g.items[j]
+            j -= 1
+        g.items[j + 1] = cur
+
+// Whether the area [s0, e0) × [s1, e1) (columns × rows) overlaps a placed item.
+private bool occupied(^GState g, i32 cs, i32 ce, i32 rs, i32 re):
+    for it in g.items:
+        if it.placed && it.s[0] < ce && cs < it.e[0] && it.s[1] < re && rs < it.e[1]:
+            return true
+    return false
+
+// Whether item `i` at minor start `m` and major start `j` fits.
+private bool fits(^GState g, i32 i, i32 minor, i32 m, i32 j):
+    i32 major = 1 - minor
+    [2]i32 s = [0, 0]
+    [2]i32 e = [0, 0]
+    s[minor] = m
+    e[minor] = m + g.items[i].span[minor]
+    s[major] = j
+    e[major] = j + g.items[i].span[major]
+    return !occupied(g, s[0], e[0], s[1], e[1])
+
+private void put(^GState g, i32 i, i32 minor, i32 m, i32 j):
+    i32 major = 1 - minor
+    g.items[i].s[minor] = m
+    g.items[i].e[minor] = m + g.items[i].span[minor]
+    g.items[i].s[major] = j
+    g.items[i].e[major] = j + g.items[i].span[major]
+    g.items[i].placed = true
+
+// Places every item (§8.5) and sizes the implicit grid's track lists.
+private void place_items(^Ctx c, ^GState g):
+    computed.ComputedStyle s = st(c, g.style)
+    bool column_flow = (s.grid.auto_flow & computed.GRID_FLOW_COLUMN) != 0
+    bool dense = (s.grid.auto_flow & computed.GRID_FLOW_DENSE) != 0
+    i32 minor = 1 if column_flow else 0
+    i32 major = 1 - minor
+    i32 n = i32(#len(g.items))
+    for i in 0..<n:
+        resolve_axis(c, g, i32(i), 0)
+        resolve_axis(c, g, i32(i), 1)
+    // Lines before the explicit grid: shift everything to implicit indices.
+    for a in 0..<2:
+        i32 lo = 0
+        for it in g.items:
+            if it.def[a] && it.s[a] < lo:
+                lo = it.s[a]
+        g.off[a] = 0 - lo
+        for i in 0..<n:
+            if g.items[i].def[a]:
+                g.items[i].s[a] += g.off[a]
+                g.items[i].e[a] += g.off[a]
+    // 1. Items with definite positions in both axes.
+    for i in 0..<n:
+        if g.items[i].def[0] && g.items[i].def[1]:
+            g.items[i].placed = true
+    // 2. Items locked to a major track: definite major, auto minor.
+    ref []i32 cur_key
+    ref []i32 cur_val
+    for i in 0..<n:
+        GItem it = g.items[i]
+        if it.placed || !it.def[major] || it.def[minor]:
+            continue
+        i32 j = it.s[major]
+        i32 m = 0
+        if !dense:
+            for k in 0..<#len(cur_key):
+                if cur_key[k] == j:
+                    m = cur_val[k]
+        for !fits(g, i32(i), minor, m, j):
+            m += 1
+        put(g, i32(i), minor, m, j)
+        if !dense:
+            bool set = false
+            for k in 0..<#len(cur_key):
+                if cur_key[k] == j:
+                    cur_val[k] = m + it.span[minor]
+                    set = true
+            if !set:
+                cur_key = #append(cur_key, j)
+                cur_val = #append(cur_val, m + it.span[minor])
+    #delete(cur_key)
+    #delete(cur_val)
+    // 3. The minor axis's track count of the implicit grid.
+    i32 count = g.off[minor] + g.explicit[minor]
+    for it in g.items:
+        if it.placed || it.def[minor]:
+            count = maxi(count, it.e[minor])
+        else:
+            count = maxi(count, it.span[minor])
+    // 4. The rest, with the auto-placement cursor.
+    i32 cm = 0
+    i32 cj = 0
+    for i in 0..<n:
+        GItem it = g.items[i]
+        if it.placed:
+            continue
+        if it.def[minor]:
+            i32 m = it.s[minor]
+            if dense:
+                cj = 0
+            else if m < cm:
+                cj += 1
+            cm = m
+            for !fits(g, i32(i), minor, m, cj):
+                cj += 1
+            put(g, i32(i), minor, m, cj)
+            continue
+        if dense:
+            cm = 0
+            cj = 0
+        i32 guard = 0
+        for guard < GRID_MAX_LINE * 2:
+            guard += 1
+            bool found = false
+            for cm + it.span[minor] <= count:
+                if fits(g, i32(i), minor, cm, cj):
+                    found = true
+                    break
+                cm += 1
+            if found:
+                break
+            cj += 1
+            cm = 0
+        put(g, i32(i), minor, cm, cj)
+
+// The sizing functions of implicit track `t` of `axis`, from the template
+// or grid-auto-*.
+private computed.TrackSize track_function(^Ctx c, ^GState g, i32 axis, i32 t):
+    i32 x = t - g.off[axis]
+    if x >= 0 && x < g.templ[axis]:
+        return templ_of(g, axis)^[x]
+    computed.ComputedStyle s = st(c, g.style)
+    computed.ListRef auto = s.grid.auto_columns if axis == 0 else s.grid.auto_rows
+    if auto.count == 0:
+        return computed.TRACK_AUTO
+    i32 L = auto.count
+    i32 k = 0
+    if x >= 0:
+        k = (x - g.templ[axis]) % L
+    else:
+        k = L - 1 - ((0 - x - 1) % L)
+    return c.ss.grid_tracks[auto.begin + k].size
+
+// One bound's kind and px against `basis` (-1: indefinite: a percentage is auto).
+private (computed.TrackKind, f32, bool) bound_of(^Ctx c, computed.TrackBreadth b, f32 basis):
+    if b.kind != computed.TrackKind.Lp:
+        return (b.kind, 0.0, false)
+    if computed.has_percent(b.lp) && basis < 0.0:
+        return (computed.TrackKind.Auto, 0.0, true)
+    return (computed.TrackKind.Lp, maxf(lp(c, b.lp, basis), 0.0), computed.has_percent(b.lp))
+
+// The tracks of `axis` (count from the placed items), sized against `basis`.
+private void build_tracks(^Ctx c, ^GState g, i32 axis, f32 basis):
+    i32 count = g.off[axis] + g.explicit[axis]
+    for it in g.items:
+        count = maxi(count, it.e[axis])
+    ^ref []GTrack tr = tracks_of(g, axis)
+    #truncate(tr^, 0)
+    for t in 0..<count:
+        computed.TrackSize ts = track_function(c, g, axis, i32(t))
+        GTrack k
+        (computed.TrackKind mk, f32 mpx, bool mp) = bound_of(c, ts.min, basis)
+        (computed.TrackKind xk, f32 xpx, bool xp) = bound_of(c, ts.max, basis)
+        k.min_kind = mk
+        k.min_px = mpx
+        k.max_kind = xk
+        k.max_px = xpx
+        k.fr = ts.max.fr
+        k.pct = mp || xp
+        if ts.fit:
+            if computed.has_percent(ts.limit) && basis < 0.0:
+                k.pct = true
+            else:
+                k.fit = true
+                k.fit_px = maxf(lp(c, ts.limit, basis), 0.0)
+                k.pct = k.pct || computed.has_percent(ts.limit)
+        // A flexible min is auto (a lone fr was made minmax(auto, fr)).
+        if k.min_kind == computed.TrackKind.Flex:
+            k.min_kind = computed.TrackKind.Auto
+        tr^ = #append(tr^, k)
+    // repeat(auto-fit): empty repeated tracks collapse.
+    tr = tracks_of(g, axis)
+    if g.auto_fit[axis]:
+        for t in 0..<g.auto_n[axis]:
+            i32 ti = g.off[axis] + g.auto_b[axis] + i32(t)
+            bool empty = true
+            for it in g.items:
+                if it.s[axis] <= ti && ti < it.e[axis]:
+                    empty = false
+            if empty && ti < count:
+                tr^[ti].collapsed = true
+
+// ---------------------------------------------------------------------
+// Items
+
+// The resolved self-alignment of item `i` in `axis` (0: justify-self, 1:
+// align-self): AL_* of flex.dado's family (STRETCH, LOW = start, HIGH =
+// end, CENTER, BASELINE_FIRST/LAST) and whether it is `safe`.
+private const i32 GA_STRETCH = 0
+private const i32 GA_START = 1
+private const i32 GA_END = 2
+private const i32 GA_CENTER = 3
+private const i32 GA_BASELINE = 4
+private const i32 GA_LAST_BASELINE = 5
+
+private (i32, bool) self_align(^Ctx c, ^GState g, i32 i, i32 axis):
+    computed.ComputedStyle s = st(c, g.items[i].style)
+    computed.ComputedStyle cs = st(c, g.style)
+    computed.AlignValue v = s.flex.justify_self if axis == 0 else s.flex.align_self
+    if v.keyword == computed.AlignKeyword.Auto:
+        v = cs.flex.justify_items if axis == 0 else cs.flex.align_items
+    bool safe = v.overflow == computed.OverflowPosition.Safe
+    computed.AlignKeyword k = v.keyword
+    if k == computed.AlignKeyword.Legacy || k == computed.AlignKeyword.Auto:
+        k = computed.AlignKeyword.Normal
+    if k == computed.AlignKeyword.Normal:
+        // Normal is stretch, but start for a box with an aspect ratio (replaced ones too).
+        Box b = c.out.boxes[g.items[i].box]
+        if (b.flags & BOX_REPLACED) != 0 || s.box.aspect_ratio != computed.INITIAL_VALUES.box.aspect_ratio:
+            return (GA_START, safe)
+        return (GA_STRETCH, safe)
+    if k == computed.AlignKeyword.Stretch:
+        return (GA_STRETCH, safe)
+    if k == computed.AlignKeyword.Center:
+        return (GA_CENTER, safe)
+    if k == computed.AlignKeyword.End || k == computed.AlignKeyword.SelfEnd || k == computed.AlignKeyword.FlexEnd || k == computed.AlignKeyword.Right:
+        return (GA_END, safe)
+    if k == computed.AlignKeyword.Baseline:
+        if axis == 1:
+            return (GA_LAST_BASELINE if v.last_baseline else GA_BASELINE, safe)
+        // Baseline in the inline axis falls back to start / end (Box Alignment 3 §9.3).
+        return (GA_END if v.last_baseline else GA_START, safe)
+    return (GA_START, safe)
+
+// Whether item `i` has an auto margin on either side of `axis`.
+private bool auto_margins(^Ctx c, ^GState g, i32 i, i32 axis):
+    computed.ComputedStyle s = st(c, g.items[i].style)
+    if axis == 0:
+        return s.box.margin_left.auto || s.box.margin_right.auto
+    return s.box.margin_top.auto || s.box.margin_bottom.auto
+
+// The start of track line `l` of `axis` and the span size of [a, b), from
+// the final track positions.
+private f32 line_pos(^GState g, i32 axis, i32 l):
+    ^ref []GTrack tr = tracks_of(g, axis)
+    i32 n = i32(#len(tr^))
+    if n == 0:
+        return 0.0
+    if l >= n:
+        return tr^[n - 1].pos + tr^[n - 1].base
+    return tr^[l].pos
+
+private f32 area_size(^GState g, i32 axis, i32 a, i32 b):
+    ^ref []GTrack tr = tracks_of(g, axis)
+    if b <= a || #len(tr^) == 0:
+        return 0.0
+    return maxf(line_pos(g, axis, b - 1) + tr^[b - 1].base - line_pos(g, axis, a), 0.0)
+
+// The size of the tracks [a, b) of `axis` plus the gutters between them,
+// from the sizes the algorithm has now (base sizes).
+f32 span_base(^GState g, i32 axis, i32 a, i32 b):
+    ^ref []GTrack tr = tracks_of(g, axis)
+    f32 sum = 0.0
+    i32 n = 0
+    for t in a..<b:
+        if !tr^[t].collapsed:
+            sum += tr^[t].base
+            n += 1
+    if n > 1:
+        sum += g.gap[axis] * f32(n - 1)
+    return sum
+
+// The used min-width / min-height of item `i` as a content size: its own,
+// or for `auto` the automatic minimum (§6.6) when it applies.
+private f32 item_min(^Ctx c, ^GState g, i32 i, i32 axis, f32 basis, f32 bp):
+    GItem it = g.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    computed.Size mn = s.box.min_width if axis == 0 else s.box.min_height
+    if mn.kind != computed.SizeKind.Auto:
+        f32 v = resolve_width(c, it.box, mn, basis, bp, bb, -1.0) if axis == 0 else resolve_height(c, mn, basis, bp, bb)
+        return maxf(v, 0.0)
+    if !automin_applies(c, g, i, axis):
+        return 0.0
+    return content_min(c, g, i, axis, basis, bp)
+
+// Whether the automatic minimum size of §6.6 applies to item `i` in `axis`:
+// not a scroll container, spanning an `auto`-min track, and no flexible
+// track when it spans several.
+bool automin_applies(^Ctx c, ^GState g, i32 i, i32 axis):
+    GItem it = g.items[i]
+    if (c.out.boxes[it.box].flags & BOX_SCROLL) != 0:
+        return false
+    ^ref []GTrack tr = tracks_of(g, axis)
+    bool any_auto = false
+    bool any_flex = false
+    for t in it.s[axis]..<it.e[axis]:
+        if t < #len(tr^):
+            if tr^[t].min_kind == computed.TrackKind.Auto:
+                any_auto = true
+            if tr^[t].max_kind == computed.TrackKind.Flex:
+                any_flex = true
+    if !any_auto:
+        return false
+    return it.e[axis] - it.s[axis] == 1 || !any_flex
+
+// The content-based minimum size of item `i` in `axis` (content box):
+// its specified size if definite, else its min-content size, capped by its
+// max size and, when it spans only fixed-max tracks, by their sum.
+private f32 content_min(^Ctx c, ^GState g, i32 i, i32 axis, f32 basis, f32 bp):
+    GItem it = g.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    f32 v = -1.0
+    if axis == 0:
+        computed.Size w = s.box.width
+        if w.kind == computed.SizeKind.Lp && !computed.has_percent(w.lp):
+            v = resolve_width(c, it.box, w, -1.0, bp, bb, -1.0)
+        if v < 0.0:
+            v = min_content(c, it.box)
+        f32 mx = resolve_width(c, it.box, s.box.max_width, basis, bp, bb, -1.0)
+        if mx >= 0.0:
+            v = minf(v, mx)
+    else:
+        computed.Size hh = s.box.height
+        if hh.kind == computed.SizeKind.Lp && !computed.has_percent(hh.lp):
+            v = resolve_height(c, hh, -1.0, bp, bb)
+        if v < 0.0:
+            u32 opts = LB_AUTO_HEIGHT if hh.kind != computed.SizeKind.Auto else 0
+            f32 aw = area_size(g, 0, it.s[0], it.e[0])
+            Measured m = measure(c, it.box, aw, -1.0, g.frag, it.w, -1.0, opts)
+            v = maxf(m.height - bp, 0.0)
+        f32 mx = resolve_height(c, s.box.max_height, -1.0, bp, bb)
+        if mx >= 0.0:
+            v = minf(v, mx)
+    // Spanning only fixed max tracks: at most their stretch fit.
+    ^ref []GTrack tr = tracks_of(g, axis)
+    bool all_fixed = true
+    f32 sum = 0.0
+    i32 n = 0
+    for t in it.s[axis]..<it.e[axis]:
+        GTrack k = tr^[t]
+        if k.max_kind != computed.TrackKind.Lp:
+            all_fixed = false
+        sum += k.max_px
+        n += 1
+    if all_fixed && n > 0:
+        f32 m0 = it.ml + it.mr if axis == 0 else it.mt + it.mb
+        f32 cap = sum + g.gap[axis] * f32(n - 1) - m0 - bp
+        v = minf(v, maxf(cap, 0.0))
+    return maxf(v, 0.0)
+
+// Border + padding of item `i` in `axis` (padding percentages against `basis`).
+private f32 item_bp(^Ctx c, ^GState g, i32 i, i32 axis, f32 basis):
+    base.Edges bd = border_of(c, g.items[i].style)
+    base.Edges pd = padding_of(c, g.items[i].style, basis)
+    if axis == 0:
+        return bd.left + bd.right + pd.left + pd.right
+    return bd.top + bd.bottom + pd.top + pd.bottom
+
+// The content width item `i` is laid out at in a column area `area_w` wide
+// (§10.3–10.4: stretched, or fit-content in the area, within min/max), with
+// its margins resolved against the area.
+private void item_width(^Ctx c, ^GState g, i32 i, f32 area_w):
+    GItem it = g.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    f32 bph = item_bp(c, g, i, 0, area_w)
+    g.items[i].ml = margin(c, s.box.margin_left, area_w)
+    g.items[i].mr = margin(c, s.box.margin_right, area_w)
+    g.items[i].mt = margin(c, s.box.margin_top, area_w)
+    g.items[i].mb = margin(c, s.box.margin_bottom, area_w)
+    f32 avail = maxf(area_w - g.items[i].ml - g.items[i].mr - bph, 0.0)
+    f32 w = resolve_width(c, it.box, s.box.width, area_w, bph, bb, avail)
+    if w < 0.0:
+        f32 rw = ratio_width(c, it.box, -1.0)
+        if rw >= 0.0 && (c.out.boxes[it.box].flags & BOX_REPLACED) == 0:
+            w = rw
+    if w < 0.0:
+        (i32 al, _) = self_align(c, g, i, 0)
+        if al == GA_STRETCH && !auto_margins(c, g, i, 0):
+            w = avail
+        else:
+            w = fit_content(c, it.box, avail)
+    f32 mx = resolve_width(c, it.box, s.box.max_width, area_w, bph, bb, avail)
+    if mx >= 0.0 && w > mx:
+        w = mx
+    f32 mn = item_min(c, g, i, 0, area_w, bph)
+    if w < mn:
+        w = mn
+    g.items[i].w = maxf(w, 0.0)
+
+// ---------------------------------------------------------------------
+// Track positions and content alignment
+
+// The leading offset and extra gap of justify-content / align-content
+// `v` with `free` space over `n` tracks (Box Alignment 3 §5; `normal` and
+// `stretch` were handled by stretching auto tracks: start).
+private (f32, f32) content_offsets(computed.AlignValue v, f32 free, i32 n, bool horizontal):
+    computed.AlignKeyword k = v.keyword
+    if free < 0.0 && v.overflow == computed.OverflowPosition.Safe:
+        return (0.0, 0.0)
+    if k == computed.AlignKeyword.SpaceBetween:
+        if free > 0.0 && n > 1:
+            return (0.0, free / f32(n - 1))
+        return (0.0, 0.0)
+    if k == computed.AlignKeyword.SpaceAround || k == computed.AlignKeyword.SpaceEvenly:
+        if free > 0.0 && n > 0:
+            if k == computed.AlignKeyword.SpaceAround:
+                f32 per = free / f32(n)
+                return (per / 2.0, per)
+            f32 per2 = free / f32(n + 1)
+            return (per2, per2)
+        if free > 0.0:
+            return (free / 2.0, 0.0)
+        return (0.0, 0.0)
+    if k == computed.AlignKeyword.Center:
+        return (free / 2.0, 0.0)
+    if k == computed.AlignKeyword.End || k == computed.AlignKeyword.FlexEnd || k == computed.AlignKeyword.SelfEnd:
+        return (free, 0.0)
+    if k == computed.AlignKeyword.Right && horizontal:
+        return (free, 0.0)
+    if k == computed.AlignKeyword.Baseline && v.last_baseline:
+        return (free, 0.0)
+    return (0.0, 0.0)
+
+// Positions the tracks of `axis` in a content box `size` long (-1: their own size).
+private void position_tracks(^Ctx c, ^GState g, i32 axis, f32 size):
+    ^ref []GTrack tr = tracks_of(g, axis)
+    i32 n = 0
+    for k in tr^:
+        if !k.collapsed:
+            n += 1
+    f32 used = span_base(g, axis, 0, i32(#len(tr^)))
+    f32 lead = 0.0
+    f32 between = 0.0
+    if size >= 0.0:
+        computed.ComputedStyle s = st(c, g.style)
+        computed.AlignValue v = s.flex.justify_content if axis == 0 else s.flex.align_content
+        (f32 l0, f32 b0) = content_offsets(v, size - used, n, axis == 0)
+        lead = l0
+        between = b0
+    f32 x = lead
+    bool first = true
+    for t in 0..<#len(tr^):
+        if tr^[t].collapsed:
+            tr^[t].pos = x
+            tr^[t].base = 0.0
+            continue
+        if !first:
+            x += g.gap[axis] + between
+        first = false
+        tr^[t].pos = x
+        x += tr^[t].base
+
+// ---------------------------------------------------------------------
+// Rows: item heights and baselines
+
+// Lays each item out (as a trial) at the width of its column area, for its
+// block-axis contributions and baselines, and computes baseline shims.
+private void measure_items(^Ctx c, ^GState g):
+    i32 n = i32(#len(g.items))
+    for i in 0..<n:
+        GItem it = g.items[i]
+        f32 area_w = area_size(g, 0, it.s[0], it.e[0])
+        item_width(c, g, i32(i), area_w)
+        Measured m = measure(c, it.box, area_w, -1.0, g.frag, g.items[i].w, -1.0, 0)
+        g.items[i].h = m.height
+        g.items[i].first_bl = m.first_baseline
+        g.items[i].last_bl = m.last_baseline
+        (i32 al, _) = self_align(c, g, i32(i), 1)
+        g.items[i].bl = 0
+        g.items[i].shim = 0.0
+        if !auto_margins(c, g, i32(i), 1):
+            if al == GA_BASELINE:
+                g.items[i].bl = 1
+            else if al == GA_LAST_BASELINE:
+                g.items[i].bl = 2
+    // Baseline sharing groups: items aligned on the first (last) baseline
+    // of the same start (end) row.
+    for i in 0..<n:
+        GItem it = g.items[i]
+        if it.bl == 0:
+            continue
+        f32 best = 0.0
+        for j in 0..<n:
+            GItem o = g.items[j]
+            if o.bl != it.bl:
+                continue
+            if (it.bl == 1 && o.s[1] != it.s[1]) || (it.bl == 2 && o.e[1] != it.e[1]):
+                continue
+            best = maxf(best, baseline_extent(o))
+        g.items[i].shim = best - baseline_extent(it)
+
+// For first-baseline items: the distance from the margin-box top to the
+// baseline; for last-baseline ones: from the baseline to the margin-box
+// bottom (a missing baseline is synthesized from the border box's bottom).
+private f32 baseline_extent(GItem it):
+    if it.bl == 1:
+        f32 b = it.first_bl if it.first_bl != NO_BASELINE else it.h
+        return it.mt + b
+    f32 b2 = it.last_bl if it.last_bl != NO_BASELINE else it.h
+    return it.h - b2 + it.mb
+
+// ---------------------------------------------------------------------
+// Layout
+
+private void init_state(^Ctx c, ^GState g, i32 box, i32 frag, f32 cw, f32 cbh, f32 min_h, f32 max_h):
+    g.box = box
+    g.frag = frag
+    g.style = c.out.boxes[box].style
+    g.cw = cw
+    g.ch = cbh
+    g.min_h = min_h
+    g.max_h = max_h
+    build_explicit(c, g)
+    gather_grid_items(c, g)
+    place_items(c, g)
+
+// Lays out the items of grid container `box` (content width `cw`, definite
+// content height `cbh` or -1, content min/max heights for an indefinite
+// height) in its fragment `frag`, whose content box is at (ox, oy).
+// Answers the content height and the container's baselines (§10.8)
+// relative to `frag`'s border-box top. Absolutely positioned children go to
+// `defer_positioned` (their grid area is found when they are laid out).
+FlowResult layout_grid(^Ctx c, i32 box, i32 frag, f32 cw, f32 cbh, f32 ox, f32 oy, f32 min_h = 0.0, f32 max_h = 33554428.0):
+    GState g
+    init_state(c, &g, box, frag, cw, cbh, min_h, max_h)
+    // Columns.
+    build_tracks(c, &g, 0, cw)
+    GJob jc = GJob(0, GMODE_LAYOUT, cw, 0.0, GINF)
+    size_tracks(c, &g, &jc)
+    position_tracks(c, &g, 0, cw)
+    // Rows, from the items' heights at their column widths.
+    measure_items(c, &g)
+    build_tracks(c, &g, 1, cbh)
+    GJob jr = GJob(1, GMODE_LAYOUT, cbh, min_h, max_h)
+    size_tracks(c, &g, &jr)
+    f32 content_h = cbh
+    if cbh < 0.0:
+        f32 used = span_base(&g, 1, 0, i32(#len(g.rows)))
+        content_h = maxf(minf(used, max_h), min_h)
+        bool pct = false
+        for k in g.rows:
+            if k.pct:
+                pct = true
+        computed.ComputedStyle s = st(c, g.style)
+        bool pct_gap = !s.flex.row_gap.normal && computed.has_percent(s.flex.row_gap.lp)
+        if absf_g(content_h - used) > 0.001 || pct || pct_gap:
+            // Blink sizes the rows again against the now definite height.
+            g.gap[1] = grid_gap(c, s.flex.row_gap, content_h)
+            build_tracks(c, &g, 1, content_h)
+            GJob jr2 = GJob(1, GMODE_LAYOUT, content_h, min_h, max_h)
+            size_tracks(c, &g, &jr2)
+    position_tracks(c, &g, 1, content_h)
+    // The items in their areas, in order-modified document order.
+    i32 n = i32(#len(g.items))
+    for i in 0..<n:
+        lay_out_item(c, &g, i32(i), ox, oy)
+    FlowResult res
+    res.at_top = n == 0
+    res.y = content_h
+    (f32 fb, f32 lb) = grid_baselines(&g)
+    res.first_baseline = (oy + fb) if fb != NO_BASELINE else NO_BASELINE
+    res.last_baseline = (oy + lb) if lb != NO_BASELINE else NO_BASELINE
+    save_grid(c, &g, ox, oy)
+    // Absolutely positioned children: their static position is the content
+    // box's (aligned in it), or their grid area's when this is their
+    // containing block (positioned.dado).
+    i32 ch = c.out.boxes[box].first_child
+    for ch >= 0:
+        Box cb = c.out.boxes[ch]
+        if (cb.flags & BOX_OUT_OF_FLOW) != 0:
+            defer_positioned(c, ch, frag, StaticKind.Grid, base.Rect(ox, oy, maxf(cw, 0.0), content_h), box)
+        ch = cb.next_sibling
+    return res
+
+private f32 absf_g(f32 v):
+    return -v if v < 0.0 else v
+
+// Lays out item `i` in its grid area and places it (§10.3–10.6).
+private void lay_out_item(^Ctx c, ^GState g, i32 i, f32 ox, f32 oy):
+    GItem it = g.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    f32 ax = line_pos(g, 0, it.s[0])
+    f32 ay = line_pos(g, 1, it.s[1])
+    f32 aw = area_size(g, 0, it.s[0], it.e[0])
+    f32 ah = area_size(g, 1, it.s[1], it.e[1])
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    f32 bpv = item_bp(c, g, i, 1, aw)
+    (i32 jal, bool jsafe) = self_align(c, g, i, 0)
+    (i32 aal, bool asafe) = self_align(c, g, i, 1)
+    // Block size: stretched, or its own.
+    f32 fch = -1.0
+    f32 spec_h = resolve_height(c, s.box.height, ah, bpv, bb)
+    if spec_h < 0.0 && aal == GA_STRETCH && !auto_margins(c, g, i, 1):
+        f32 v = ah - it.mt - it.mb - bpv
+        f32 mxh = resolve_height(c, s.box.max_height, ah, bpv, bb)
+        if mxh >= 0.0 && v > mxh:
+            v = mxh
+        f32 mnh = item_min(c, g, i, 1, ah, bpv)
+        if v < mnh:
+            v = mnh
+        fch = maxf(v, 0.0)
+    BlockResult r = layout_block(c, it.box, aw, ah, g.frag, it.w, 0, fch)
+    // Inline axis: auto margins, then justify-self.
+    f32 ml = it.ml
+    f32 mr = it.mr
+    f32 free_w = aw - (r.width + ml + mr)
+    f32 dx = 0.0
+    if s.box.margin_left.auto || s.box.margin_right.auto:
+        if free_w > 0.0:
+            if s.box.margin_left.auto && s.box.margin_right.auto:
+                ml += free_w / 2.0
+                mr += free_w / 2.0
+            else if s.box.margin_left.auto:
+                ml += free_w
+            else:
+                mr += free_w
+    else if !(free_w < 0.0 && jsafe):
+        if jal == GA_END:
+            dx = free_w
+        else if jal == GA_CENTER:
+            dx = free_w / 2.0
+    // Block axis: auto margins, then align-self (baselines by their shim).
+    f32 mt = it.mt
+    f32 mb = it.mb
+    f32 free_h = ah - (r.height + mt + mb)
+    f32 dy = 0.0
+    if s.box.margin_top.auto || s.box.margin_bottom.auto:
+        if free_h > 0.0:
+            if s.box.margin_top.auto && s.box.margin_bottom.auto:
+                mt += free_h / 2.0
+                mb += free_h / 2.0
+            else if s.box.margin_top.auto:
+                mt += free_h
+            else:
+                mb += free_h
+    else if it.bl == 1:
+        dy = it.shim
+    else if it.bl == 2:
+        dy = free_h - it.shim
+    else if !(free_h < 0.0 && asafe):
+        if aal == GA_END:
+            dy = free_h
+        else if aal == GA_CENTER:
+            dy = free_h / 2.0
+    f32 x = ax + ml + dx
+    f32 y = ay + mt + dy
+    place(c, r, ox + x, oy + y)
+    c.out.fragments[r.frag].margin = base.Edges(mt, mr, mb, ml)
+    g.items[i].x = x
+    g.items[i].y = y
+    g.items[i].bw = r.width
+    g.items[i].bh = r.height
+    g.items[i].fin_first = r.first_baseline
+    g.items[i].fin_last = r.last_baseline
+
+// §10.8: the first and last baselines relative to the content box top: from
+// the first (last) row holding items, its baseline-aligned items' shared
+// baseline, else its first (last) item in row-major order, synthesized from
+// the border box's bottom when it has none.
+private (f32, f32) grid_baselines(^GState g):
+    i32 n = i32(#len(g.items))
+    if n == 0:
+        return (NO_BASELINE, NO_BASELINE)
+    i32 r0 = GRID_MAX_LINE * 4
+    i32 r1 = -1
+    for it in g.items:
+        r0 = mini(r0, it.s[1])
+        r1 = maxi(r1, it.e[1])
+    f32 first = NO_BASELINE
+    i32 pick = -1
+    for i in 0..<n:
+        GItem it = g.items[i]
+        if it.s[1] != r0:
+            continue
+        if it.bl == 1:
+            first = it.y + (it.fin_first if it.fin_first != NO_BASELINE else it.bh)
+            break
+        if pick < 0 || it.s[0] < g.items[pick].s[0]:
+            pick = i32(i)
+    if first == NO_BASELINE && pick >= 0:
+        GItem p = g.items[pick]
+        first = p.y + (p.fin_first if p.fin_first != NO_BASELINE else p.bh)
+    f32 last = NO_BASELINE
+    i32 pl = -1
+    for i in 0..<n:
+        GItem it = g.items[i]
+        if it.e[1] != r1:
+            continue
+        if it.bl == 2:
+            last = it.y + (it.fin_last if it.fin_last != NO_BASELINE else it.bh)
+            break
+        if pl < 0 || it.s[0] >= g.items[pl].s[0]:
+            pl = i32(i)
+    if last == NO_BASELINE && pl >= 0:
+        GItem q = g.items[pl]
+        last = q.y + (q.fin_last if q.fin_last != NO_BASELINE else q.bh)
+    return (first, last)
+
+// Keeps the lines and names of this layout of `g` for its absolutely
+// positioned children (Ctx.grid_saves).
+private void save_grid(^Ctx c, ^GState g, f32 ox, f32 oy):
+    GridSave sv
+    sv.box = g.box
+    sv.style = g.style
+    for a in 0..<2:
+        sv.off[a] = g.off[a]
+        sv.explicit[a] = g.explicit[a]
+        ^ref []GTrack tr = tracks_of(g, i32(a))
+        sv.count[a] = i32(#len(tr^))
+    sv.pos_begin = i32(#len(c.grid_pos))
+    for l in 0..=sv.count[0]:
+        c.grid_pos = #append(c.grid_pos, ox + line_pos(g, 0, i32(l)))
+    for l in 0..=sv.count[1]:
+        c.grid_pos = #append(c.grid_pos, oy + line_pos(g, 1, i32(l)))
+    sv.names_begin = i32(#len(c.grid_names))
+    sv.names_count = i32(#len(g.names))
+    for nm in g.names:
+        c.grid_names = #append(c.grid_names, nm)
+    for k in 0..<#len(c.grid_saves):
+        if c.grid_saves[k].box == g.box:
+            c.grid_saves[k] = sv
+            return
+    c.grid_saves = #append(c.grid_saves, sv)
+
+// Grid 1 §9.1: the containing block of absolutely positioned child `child`
+// of grid container `grid` (its padding box `pad`, in the container's
+// border-box coordinates): the grid area of its placement, an `auto` line
+// (or one outside the grid) being the padding edge. Answers `pad` when the
+// container kept no lines.
+base.Rect grid_area_cb(^Ctx c, i32 grid, i32 child, base.Rect pad):
+    i32 k = -1
+    for j in 0..<#len(c.grid_saves):
+        if c.grid_saves[j].box == grid:
+            k = i32(j)
+    if k < 0:
+        return pad
+    GridSave sv = c.grid_saves[k]
+    []GridName names = c.grid_names[sv.names_begin..<sv.names_begin + sv.names_count]
+    computed.ComputedStyle s = st(c, c.out.boxes[child].style)
+    [2]f32 lo = [pad.x, pad.y]
+    [2]f32 hi = [pad.x + pad.w, pad.y + pad.h]
+    for a in 0..<2:
+        computed.GridLine la = s.grid.column_start if a == 0 else s.grid.row_start
+        computed.GridLine lb = s.grid.column_end if a == 0 else s.grid.row_end
+        i32 n = sv.explicit[a]
+        i32 s0 = -1000000
+        i32 e0 = -1000000
+        if definite_line(la):
+            s0 = resolve_line(c, names, sv.style, i32(a), n, la, true)
+        if definite_line(lb):
+            e0 = resolve_line(c, names, sv.style, i32(a), n, lb, false)
+        if s0 > -1000000 && e0 == -1000000 && lb.kind == computed.GridLineKind.Span:
+            e0 = span_from(c, names, sv.style, i32(a), n, lb, s0, true)
+        if e0 > -1000000 && s0 == -1000000 && la.kind == computed.GridLineKind.Span:
+            s0 = span_from(c, names, sv.style, i32(a), n, la, e0, false)
+        if s0 > -1000000 && e0 > -1000000 && e0 < s0:
+            i32 t = s0
+            s0 = e0
+            e0 = t
+        i32 base_at = sv.pos_begin if a == 0 else sv.pos_begin + sv.count[0] + 1
+        if s0 > -1000000:
+            i32 li = s0 + sv.off[a]
+            if li >= 0 && li <= sv.count[a]:
+                lo[a] = c.grid_pos[base_at + li]
+        if e0 > -1000000:
+            i32 li = e0 + sv.off[a]
+            if li >= 0 && li <= sv.count[a]:
+                hi[a] = c.grid_pos[base_at + li]
+    return base.Rect(lo[0], lo[1], maxf(hi[0] - lo[0], 0.0), maxf(hi[1] - lo[1], 0.0))
+
+// ---------------------------------------------------------------------
+// Intrinsic sizes
+
+// The min-content (`min`) or max-content inline size of grid container
+// `box`'s content box: its columns sized under that constraint (§11.1),
+// with their gutters.
+f32 grid_intrinsic(^Ctx c, i32 box, bool min):
+    GState g
+    init_state(c, &g, box, -1, -1.0, -1.0, 0.0, computed.LARGE_PX)
+    build_tracks(c, &g, 0, -1.0)
+    GJob j = GJob(0, GMODE_MIN if min else GMODE_MAX, -1.0, 0.0, GINF)
+    size_tracks(c, &g, &j)
+    return span_base(&g, 0, 0, i32(#len(g.cols)))

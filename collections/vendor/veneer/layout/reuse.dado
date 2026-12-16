@@ -1,0 +1,2029 @@
+package layout
+
+// Layout reuse: updating a layout after a restyle without laying the whole
+// document out again.
+//
+// The caller (veneer.update_layout) hands `update_layout` the previous
+// layout and a change level per styletree node (the style side's diff;
+// node indices must be stable: same tree shape):
+//
+//   CHANGE_NONE      nothing for layout or paint
+//   CHANGE_PAINT     only properties paint reads (colours, background,
+//                    border/outline colours and styles that keep their
+//                    widths, outline, box-shadow, text-decoration, visibility,
+//                    cursor). Not: opacity crossing 1, z-index, position,
+//                    overflow (layout turns those into fragment flags) —
+//                    `update_layout` checks those and falls back if they differ.
+//   CHANGE_LAYOUT    anything else on the node, or its text (a text node)
+//   CHANGE_BOX_TREE  boxes appear or go (display, children, ::before content):
+//                    the node's box (or its container) relays out its children
+//
+// What it does:
+//
+// - Nothing above NONE: the layout is copied (into the current allocator:
+//   a live page lays out in generation arenas).
+// - PAINT at most: no layout. Every fragment's, text's and marker's style
+//   index is re-derived from the box tree (element boxes take their node's
+//   style; anonymous boxes get a fresh anonymous style — in place when the
+//   store is the one the layout was made with, untouched since), and the ink
+//   bounds recomputed.
+// - LAYOUT: boxes are generated again and must match the previous box tree.
+//   Every `layout_block` call of a pass is recorded (`CallRecord`: its inputs
+//   and its answer — size, margins, collapsing struts, baselines), and so
+//   are the min-/max-content sizes asked of each box. Layout is a function
+//   of those inputs and the box's subtree, and everything outside a box
+//   depends on its subtree only through those answers. So, from each changed
+//   box upwards, a box X is a *relayout boundary* when re-asking every
+//   recorded question about X with the new content gives the same answers:
+//   then nothing outside X changes. X's subtree is laid out again (its
+//   recorded final inputs, at the same place) and spliced into the previous
+//   layout's flat arrays (indices after it shifted). A box whose size cannot
+//   depend on its content (fixed width and height, or a definite flex item:
+//   a form control) is a boundary by this rule at once; a block in normal
+//   flow whose height did not change is one too; a flex item is one when
+//   the container's measurements of it did not change.
+//   A tree that changed shape (display toggles, inserted or removed
+//   nodes) is matched to the previous one (`nodes_at`: child lists that are
+//   the same sequence of kind and DOM node match in order; texts that
+//   differ count as LAYOUT changes), boxes are generated again and matched
+//   box by box; a box whose children differ starts a relayout like a
+//   LAYOUT change (from itself when it is a block container), and the
+//   previous layout's fragments, records and styles are renumbered to the
+//   new boxes. A text-only change in the same tree over the same store keeps
+//   the previous box tree (no box generation).
+//   X must be a block container or atomic inline laid out once (not out of
+//   flow, not inside a list item's first-line marker reach), with no sticky
+//   or fixed box, no absolutely positioned box whose containing block is
+//   outside X. Form-control islands (absolute coordinates, heap storage)
+//   are the answer's own: an island whose control box is outside every
+//   relaid-out subtree is copied, the others built again (`own_islands`). Up to `MAX_CLIMB` boxes
+//   are tried per change; otherwise (and for BOX_TREE) a full layout runs.
+// - Debug: `ReuseStats.verify` lays out from scratch as well and compares
+//   (`same_layout`); a difference is reported in `ReuseStats.why` and the
+//   full layout is answered.
+//
+// Known costs: a LAYOUT update generates the box tree again (O(boxes)); the
+// result is a copy of the previous layout's arrays (O(fragments + glyphs)
+// memcpy), so that nothing points into an older arena.
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/diag"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/textcache"
+
+// Change levels (see the file comment).
+const u8 CHANGE_NONE = 0
+const u8 CHANGE_PAINT = 1
+const u8 CHANGE_LAYOUT = 2
+const u8 CHANGE_BOX_TREE = 3
+
+// Boxes climbed upwards from one change before laying everything out
+// again (a box already found not to be a boundary in this update is passed
+// without asking again). While explaining (explain.dado) the climb goes on.
+const i32 MAX_CLIMB = 6
+
+// One `layout_block` call of a pass: its inputs, its answer, and what it
+// made (fragment, line, item, text, marker, glyph and text-byte ranges).
+type CallRecord:
+    i32 box
+    f32 cbw
+    f32 cbh
+    f32 fcw
+    f32 fch
+    u32 opts
+    // Ctx.line_marker when it was called.
+    i32 marker_in
+    // Ctx.trial_depth: 0 = its fragments are in the layout.
+    i32 depth
+    // Index in the pass's call list when it started (its nested calls follow).
+    i32 seq_begin
+    // The next record of the same box (Layout.call_head chains), or -1.
+    i32 next
+    BlockResult r
+    FragMark begin
+    FragMark end
+    // Layout.text's length when the call began and ended. Informational:
+    // the call's texts may use bytes outside (see text_bytes_ok), so
+    // splices never cut this range out.
+    i32 bytes_begin
+    i32 bytes_end
+
+// What `update_layout` did.
+enum i32 ReuseMode: (
+    // Nothing changed.
+    Unchanged = 0,
+    // Styles re-derived, no layout.
+    PaintOnly = 1,
+    // Subtrees under relayout boundaries laid out again.
+    Incremental = 2,
+    // A layout from scratch.
+    Full = 3,
+)
+
+// Inputs and outcome of `update_layout`.
+type ReuseStats:
+    // Set to check every update against a full layout (debug; slow).
+    bool verify
+    ReuseMode mode
+    // Boundaries relaid out, and boxes tried.
+    i32 boundaries
+    i32 attempts
+    // Fragments (of the answer) whose subtree ink changed, and their ink in
+    // the previous layout (same scroll frame): the repaint area is
+    // old ∪ new ink, moved as paint moves that fragment.
+    ref []i32 damage_frags
+    ref []base.Rect damage_old
+    // Everything may have moved (full layout or unknown).
+    bool damage_all
+    // Why the full layout ran, or what `verify` found.
+    ref []char8 why
+
+// Records a layout_block call (block.dado). A trial call with the inputs
+// of one already recorded for the box is not recorded again (a pass's
+// answers are a function of the inputs: same question, same answer).
+void record_call(^Ctx c, i32 box, f32 cbw, f32 cbh, f32 fcw, f32 fch, u32 opts, i32 marker_in, BlockResult r, FragMark m0, i32 bytes0, i32 seq0):
+    for i32(#len(c.call_head)) <= box:
+        c.call_head = #append(c.call_head, -1)
+    if c.trial_depth > 0:
+        i32 j = c.call_head[box]
+        for j >= 0:
+            CallRecord o = c.calls[j]
+            if o.cbw == cbw && o.cbh == cbh && o.fcw == fcw && o.fch == fch && o.opts == opts && o.marker_in == marker_in:
+                return
+            j = o.next
+    CallRecord k
+    k.box = box
+    k.cbw = cbw
+    k.cbh = cbh
+    k.fcw = fcw
+    k.fch = fch
+    k.opts = opts
+    k.marker_in = marker_in
+    k.depth = c.trial_depth
+    k.seq_begin = seq0
+    k.r = r
+    k.begin = m0
+    k.end = frag_mark(c)
+    k.bytes_begin = bytes0
+    k.bytes_end = i32(#len(c.out.text))
+    k.next = c.call_head[box]
+    c.call_head[box] = i32(#len(c.calls))
+    c.calls = #append(c.calls, k)
+
+// Where `ss`'s styles are stored now (nil when empty): with the length, how
+// an update recognises the store a layout was made with, untouched since
+// (a new store is another allocation).
+^const computed.ComputedStyle store_mark(^const computed.StyleStore ss):
+    if #len(ss^.styles) == 0:
+        return nil
+    return &ss^.styles[0]
+
+// Whether `ss` is the store `l` was made with, nothing added since.
+bool same_store(^const Layout l, ^const computed.StyleStore ss):
+    return i32(#len(ss^.styles)) == l^.anon_end && store_mark(ss) == l^.anon_store
+
+// Rebuilds the per-box chains of `l.calls` (after the list was rebuilt).
+void link_calls(^Layout l):
+    l^.call_head = #make([]i32, #len(l^.boxes))
+    for i in 0..<#len(l^.call_head):
+        l^.call_head[i] = -1
+    for i in 0..<#len(l^.calls):
+        i32 b = l^.calls[i].box
+        if b >= 0 && b < i32(#len(l^.call_head)):
+            l^.calls[i].next = l^.call_head[b]
+            l^.call_head[b] = i32(i)
+        else:
+            l^.calls[i].next = -1
+
+// At the end of a pass: what the next update needs, kept in the layout.
+void keep_records(^Ctx c):
+    c.out.calls = c.calls
+    link_calls(&c.out)
+    i32 nb = i32(#len(c.out.boxes))
+    c.out.intrinsic_min = #make([]f32, nb)
+    c.out.intrinsic_max = #make([]f32, nb)
+    for i in 0..<nb:
+        c.out.intrinsic_min[i] = c.min_cache[i] if i < #len(c.min_cache) else -1.0
+        c.out.intrinsic_max[i] = c.max_cache[i] if i < #len(c.max_cache) else -1.0
+    c.out.node_count = i32(#len(c.tree^.nodes))
+    c.out.nodes_at = #copy(c.tree^.nodes)
+    c.out.tree_text = #copy(c.tree^.text)
+    c.out.reusable = true
+
+// No static position (Layout.static_at).
+const base.Point NO_STATIC = base.Point(-1.0e30, -1.0e30)
+
+// Layout.static_at from the pass's pending boxes (after `absolutize`).
+void record_statics(^Ctx c):
+    c.out.static_at = #make([]base.Point, #len(c.out.boxes))
+    for i in 0..<#len(c.out.static_at):
+        c.out.static_at[i] = NO_STATIC
+    for p in c.pending:
+        if p.box >= 0 && p.box < i32(#len(c.out.static_at)) && p.static_parent >= 0 && p.static_parent < i32(#len(c.out.fragments)):
+            base.Rect fr = c.out.fragments[p.static_parent].rect
+            c.out.static_at[p.box] = base.Point(fr.x + p.rect.x, fr.y + p.rect.y)
+
+// An out-of-flow box of a boundary, whose containing block is outside it,
+// to lay out again after the boundary's splice (`replace_abs`): its static
+// position before and now.
+type MovedAbs:
+    i32 box
+    base.Point was
+    base.Point now
+    // Laid out again by its final call (else: unchanged inside, only moved).
+    bool relayout
+
+// The static position of pending box `p` of the scratch (absolute; `xo`:
+// x's border-box origin).
+private base.Point pending_static(^Ctx c, Pending p, base.Point xo):
+    (f32 rx, f32 ry) = rel_origin(c, p.static_parent, 0)
+    if p.static_parent == 0:
+        rx = 0.0
+        ry = 0.0
+    return base.Point(xo.x + rx + p.rect.x, xo.y + ry + p.rect.y)
+
+// Whether pending box `p` of the scratch (x's subtree laid out again; its
+// containing block is outside x) is laid out as before: nothing inside it
+// changed and its static position did not move (`old`: the layout in the
+// new box numbering; `xo`: x's border-box origin there).
+private bool pending_kept(^Ctx c, ^const Layout old, Pending p, base.Point xo):
+    if p.box < 0 || p.box >= i32(#len(old^.static_at)) || old^.static_at[p.box].x == NO_STATIC.x:
+        return false
+    for t in c.touched:
+        i32 a = t
+        for a >= 0:
+            if a == p.box:
+                return false
+            a = c.out.boxes[a].parent
+    if p.static_parent < 0:
+        return false
+    base.Point now = pending_static(c, p, xo)
+    base.Point was = old^.static_at[p.box]
+    return near_width(now.x, was.x) && near_width(now.y, was.y)
+
+// Whether nothing inside out-of-flow box `b` changed in this update.
+private bool untouched(^Ctx c, i32 b):
+    for t in c.touched:
+        i32 a = t
+        for a >= 0:
+            if a == b:
+                return false
+            a = c.out.boxes[a].parent
+    return true
+
+// Whether pending box `p` can be handled on its own after the splice
+// (`replace_abs`), with a known static position: moved as it is when
+// nothing inside it changed, else laid out again when one final call laid
+// it out. 0: neither; 1: moved; 2: laid out again.
+private i32 pending_movable(^Ctx c, ^const Layout old, Pending p):
+    if p.box < 0 || p.box >= i32(#len(old^.static_at)) || old^.static_at[p.box].x == NO_STATIC.x || p.static_parent < 0:
+        return 0
+    if old^.boxes[p.box].first_frag >= 0 && untouched(c, p.box):
+        return 1
+    return 2 if final_call(old, p.box) >= 0 else 0
+
+private bool same_result(BlockResult a, BlockResult b):
+    return a.width == b.width && a.height == b.height && a.margin_left == b.margin_left && a.margin_right == b.margin_right && a.margin_top == b.margin_top && a.margin_bottom == b.margin_bottom && a.top.pos == b.top.pos && a.top.neg == b.top.neg && a.bottom.pos == b.bottom.pos && a.bottom.neg == b.bottom.neg && a.through == b.through && a.first_baseline == b.first_baseline && a.last_baseline == b.last_baseline && a.rel_x == b.rel_x && a.rel_y == b.rel_y
+
+private bool same_inputs(CallRecord a, CallRecord b):
+    return a.cbw == b.cbw && a.cbh == b.cbh && a.fcw == b.fcw && a.fch == b.fch && a.opts == b.opts
+
+// A copy of `l` in the current allocator (every array its own).
+Layout copy_layout(^const Layout l):
+    Layout n = l^
+    n.boxes = #copy(l^.boxes)
+    n.fragments = #copy(l^.fragments)
+    n.lines = #copy(l^.lines)
+    n.line_items = #copy(l^.line_items)
+    n.texts = #copy(l^.texts)
+    n.markers = #copy(l^.markers)
+    n.fonts = #copy(l^.fonts)
+    n.text = #copy(l^.text)
+    n.glyphs = #copy(l^.glyphs)
+    n.ink = #copy(l^.ink)
+    n.line_ink = #copy(l^.line_ink)
+    n.text_ink = #copy(l^.text_ink)
+    n.scrollers = #copy(l^.scrollers)
+    n.frag_scroller = #copy(l^.frag_scroller)
+    n.stickies = #copy(l^.stickies)
+    n.scroll_content = #copy(l^.scroll_content)
+    n.controls = #copy(l^.controls)
+    n.control_of_fragment = #copy(l^.control_of_fragment)
+    n.calls = #copy(l^.calls)
+    n.intrinsic_min = #copy(l^.intrinsic_min)
+    n.static_at = #copy(l^.static_at)
+    n.intrinsic_max = #copy(l^.intrinsic_max)
+    n.call_head = #copy(l^.call_head)
+    n.nodes_at = #copy(l^.nodes_at)
+    n.tree_text = #copy(l^.tree_text)
+    return n
+
+// Whether styletree nodes `a` (previous tree) and `b` (new) stand for the
+// same DOM node, for matching trees: an element by identity; a text node
+// at the same place counts as the same node with a new text (`textContent
+// = …` replaces the text node: for layout that is a text change, as style's
+// `same_tree` says).
+bool same_dom(styletree.Node a, styletree.Node b):
+    return a.dom == b.dom || (a.kind == styletree.NodeKind.Text && b.kind == styletree.NodeKind.Text)
+
+// ---------------------------------------------------------------------------
+// The entry point
+
+// The layout of the styled tree `t` after the changes `changes` (one level
+// per styletree node) since `old` was made from the same tree: `old`
+// updated where possible (see the file comment), else laid out from
+// scratch. The answer never shares storage with `old`.
+Layout update_layout(^const Layout old, ^styletree.Tree t, ^computed.StyleStore ss, ^text.TextSystem ts, base.Size viewport, ^diag.List diags, []u8 changes, ^ControlSourceRef src, ^textcache.Cache cache, ^ReuseStats st):
+    #truncate(st^.damage_frags, 0)
+    #truncate(st^.damage_old, 0)
+    st^.damage_all = false
+    st^.boundaries = 0
+    st^.attempts = 0
+    u8 top = CHANGE_NONE
+    for v in changes:
+        if v > top:
+            top = v
+    bool same_shape = old^.node_count == i32(#len(t^.nodes)) && i32(#len(changes)) == old^.node_count && #len(old^.nodes_at) == #len(t^.nodes)
+    // The same number of nodes is not the same tree (one row's subtree
+    // swapped for another's): compare the shape, node for node.
+    if same_shape:
+        for i in 0..<#len(t^.nodes):
+            styletree.Node a = old^.nodes_at[i]
+            styletree.Node b = t^.nodes[i]
+            if a.kind != b.kind || a.parent != b.parent || a.first_child != b.first_child || a.next_sibling != b.next_sibling || !same_dom(a, b) || a.flags != b.flags:
+                same_shape = false
+                break
+    bool fits = old^.reusable && i32(#len(changes)) == i32(#len(t^.nodes)) && old^.icb.w == viewport.w && old^.icb.h == viewport.h
+    Layout out
+    bool done = false
+    if fits && same_shape && top == CHANGE_NONE:
+        out = copy_layout(old)
+        st^.mode = ReuseMode.Unchanged
+        done = true
+    else if fits && same_shape && top == CHANGE_PAINT:
+        out = copy_layout(old)
+        if restyle_in_place(&out, t, ss, changes, st):
+            st^.mode = ReuseMode.PaintOnly
+            done = true
+    // Old fragment → new (identity unless relayout splices).
+    ref []Shift1 shifts
+    if !done && fits:
+        done = relayout(old, t, ss, ts, viewport, changes, src, cache, st, &out, &shifts)
+    if !done:
+        out = layout_document(t, ss, ts, viewport, diags, src, cache)
+        st^.mode = ReuseMode.Full
+        st^.damage_all = true
+        if #len(st^.why) == 0:
+            if !fits:
+                st^.why = #format("full: no reusable layout")
+            else:
+                st^.why = #format("full: update refused")
+        return out
+    if #len(old^.controls) > 0 || #len(t^.controls) > 0:
+        own_islands(&out, old, t, ss, ts, viewport, src, cache, shifts[:])
+    out.anon_store = store_mark(ss)
+    if st^.mode == ReuseMode.Unchanged || st^.mode == ReuseMode.PaintOnly:
+        out.nodes_at = #copy(t^.nodes)
+        out.tree_text = #copy(t^.text)
+    if st^.verify:
+        diag.List scratch
+        Layout full = layout_document(t, ss, ts, viewport, &scratch, src, cache)
+        ref []char8 why
+        if !same_layout(&out, &full, false, &why):
+            st^.why = #format("verify: ", st^.mode, " differs from a full layout: ", why)
+            st^.mode = ReuseMode.Full
+            st^.damage_all = true
+            return full
+    return out
+
+// ---------------------------------------------------------------------------
+// Form-control islands after an update
+
+// Gives `out` (an update of `old`, which still owns its islands: the caller
+// releases them) islands of its own: each control box whose fragment is one
+// of `old`'s moved by `shifts` (not inside a relaid-out subtree) carries a
+// copy of its island when nothing it shows can differ (build_controls);
+// the others, and every one when the style store was replaced (a full
+// restyle: style indices differ), are built again. Island scroll content
+// goes with them.
+private void own_islands(^Layout out, ^const Layout old, ^styletree.Tree t, ^computed.StyleStore ss, ^text.TextSystem ts, base.Size viewport, ^ControlSourceRef src, ^textcache.Cache cache, []Shift1 shifts):
+    i32 nf = i32(#len(out^.fragments))
+    ref []i32 carry = #make([]i32, nf)
+    for i in 0..<nf:
+        carry[i] = -1
+    if store_mark(ss) == old^.anon_store:
+        for k in 0..<#len(old^.controls):
+            i32 v = old^.controls[k].fragment
+            for s in shifts:
+                if v < 0:
+                    break
+                if v >= s.b0 && v < s.b1:
+                    v = -1
+                else if v >= s.b1:
+                    v = v + s.n - (s.b1 - s.b0)
+            if v >= 0 && v < nf:
+                carry[v] = i32(k)
+    // On the heap: the checker cannot tell `c.out` from `c.diags`.
+    ref diag.List dl = #new(diag.List)
+    defer #delete(dl)
+    Ctx c
+    c.tree = t
+    c.ss = ss
+    c.ts = ts
+    c.cache = cache
+    c.diags = dl
+    c.viewport = viewport
+    c.line_marker = -1
+    c.out = out^
+    // The arrays copied from `old` share its islands: dropped, not freed.
+    c.out.controls = nil
+    c.out.popup = -1
+    c.out.scroll_content = nil
+    build_controls(&c, src, old, carry[:])
+    #delete(c.run.glyphs)
+    out^ = c.out
+
+// ---------------------------------------------------------------------------
+// PAINT: styles re-derived in place
+
+// The style an anonymous box with parent box style `parent_style` gets (boxgen `anon_style`).
+private computed.ComputedStyle anon_value(^computed.StyleStore ss, i32 parent_style):
+    computed.ComputedStyle p = ss^.styles[parent_style]
+    computed.ComputedStyle s = computed.start_style(&p)
+    s.box.display = computed.DISPLAY_BLOCK
+    computed.apply_computed_rules(&s)
+    return s
+
+// Whether the style-derived flags layout put on fragment `f` still hold
+// under style `s` (position, z-index, opacity < 1, overflow).
+private bool flags_hold(^const Layout l, i32 f, ^const computed.ComputedStyle s):
+    BoxFragment bf = l^.fragments[f]
+    if s^.box.position != bf.position || s^.box.z_index.auto != bf.z_index.auto || (!s^.box.z_index.auto && s^.box.z_index.value != bf.z_index.value):
+        return false
+    if (s^.paint.opacity < 1.0 || (s^.fx.anim & computed.ANIM_OPACITY) != 0) != ((bf.flags & FRAG_OPACITY) != 0):
+        return false
+    Box b = l^.boxes[bf.box]
+    if (computed.has_transform(s) && transformable(b.kind) && (b.flags & BOX_MARKER) == 0) != ((bf.flags & FRAG_TRANSFORM) != 0):
+        return false
+    if b.node >= 0 && b.node != l^.overflow_node && (b.flags & BOX_ANON) == 0:
+        if (s^.box.overflow_x != computed.Overflow.Visible) != ((b.flags & BOX_CLIP_X) != 0):
+            return false
+        if (s^.box.overflow_y != computed.Overflow.Visible) != ((b.flags & BOX_CLIP_Y) != 0):
+            return false
+    return true
+
+// Gives every fragment, text and marker of a layout the style of its box
+// in `l.boxes` (new styles): `prev` holds each *previous* box's style and
+// `bm` maps a previous box to its box in `l` (-1: gone). Something whose
+// style was not its box's (a text without a box takes its container
+// fragment's box's) is refused: false. A fragment of a gone box gets box
+// -1, a text -2 (a splice must replace them).
+private bool restyle_items(^Layout l, ^ref []i32 prev, ^ref []i32 bm, ^ref []BoxFragment frags, ^ref []TextFragment texts, ^ref []MarkerFragment marks):
+    i32 np = i32(#len(prev^))
+    // The previous box of each fragment, before fragments are renumbered.
+    ref []i32 fbox = #make([]i32, #len(frags^))
+    for i in 0..<#len(frags^):
+        fbox[i] = frags^[i].box
+    for i in 0..<#len(frags^):
+        i32 ob = fbox[i]
+        if ob < 0 || ob >= np:
+            return false
+        i32 b = bm^[ob]
+        frags^[i].box = b
+        if b < 0:
+            continue
+        if frags^[i].style != prev^[ob]:
+            return false
+        frags^[i].style = l^.boxes[b].style
+    for i in 0..<#len(texts^):
+        TextFragment x = texts^[i]
+        i32 ob = x.box
+        if ob < 0:
+            // A generated run (ellipsis, hyphen): its container's style.
+            i32 cf = x.container
+            if cf < 0 || cf >= i32(#len(fbox)):
+                return false
+            ob = fbox[cf]
+        if ob < 0 || ob >= np:
+            return false
+        i32 b = bm^[ob]
+        if x.box >= 0:
+            x.box = b if b >= 0 else -2
+        if b < 0:
+            if x.box == -1:
+                x.box = -2
+            texts^[i] = x
+            continue
+        if x.style != prev^[ob]:
+            return false
+        x.style = l^.boxes[b].style
+        texts^[i] = x
+    for i in 0..<#len(marks^):
+        MarkerFragment m = marks^[i]
+        if m.box < 0 || m.box >= np:
+            return false
+        i32 b = bm^[m.box]
+        if b >= 0:
+            if m.style != prev^[m.box]:
+                return false
+            m.style = l^.boxes[b].style
+        m.box = b
+        marks^[i] = m
+    return true
+
+// Re-derives every style index of `l` from `t` (see the file comment);
+// false when it cannot (a style index not made from a box, flags that no
+// longer hold): lay out instead. Damage: fragments of changed nodes.
+bool restyle_in_place(^Layout l, ^styletree.Tree t, ^computed.StyleStore ss, []u8 changes, ^ReuseStats st):
+    i32 nb = i32(#len(l^.boxes))
+    i32 ns_old = l^.anon_end
+    bool in_place = same_store(l, ss) && l^.anon_base <= l^.anon_end
+    // The boxes' previous styles (fragments, texts and markers are checked
+    // against them: a style index may be shared by several boxes).
+    ref []i32 prev = #make([]i32, nb)
+    for i in 0..<nb:
+        prev[i] = l^.boxes[i].style
+    i32 base_new = i32(#len(ss^.styles))
+    for i in 0..<nb:
+        Box b = l^.boxes[i]
+        i32 ns = -1
+        if b.node >= 0:
+            if b.node >= i32(#len(t^.nodes)):
+                return false
+            ns = t^.nodes[b.node].style
+        else:
+            if b.parent < 0:
+                return false
+            // The parent's style is already the new one (parents come first).
+            computed.ComputedStyle v = anon_value(ss, l^.boxes[b.parent].style)
+            if in_place && b.style >= l^.anon_base && b.style < ns_old:
+                ss^.styles[b.style] = v
+                ns = b.style
+            else:
+                ns = computed.add_style(ss, &v)
+        l^.boxes[i].style = ns
+    if !in_place:
+        l^.anon_base = base_new
+        l^.anon_end = i32(#len(ss^.styles))
+    ref []i32 ident = #make([]i32, nb)
+    for i in 0..<nb:
+        ident[i] = i32(i)
+    if !restyle_items(l, &prev, &ident, &l^.fragments, &l^.texts, &l^.markers):
+        return false
+    for i in 0..<#len(l^.fragments):
+        i32 n = l^.fragments[i].node
+        if n >= 0 && n < i32(#len(changes)) && changes[n] != CHANGE_NONE:
+            computed.ComputedStyle s = ss^.styles[l^.fragments[i].style]
+            if !flags_hold(l, i32(i), &s):
+                return false
+    // Damage: the fragments of changed nodes and the fragments holding
+    // their texts, with their old ink.
+    i32 nf = i32(#len(l^.fragments))
+    ref []bool hit = #make([]bool, nf)
+    for i in 0..<nf:
+        i32 n = l^.fragments[i].node
+        if n >= 0 && n < i32(#len(changes)) && changes[n] >= CHANGE_PAINT:
+            hit[i] = true
+    for x in l^.texts:
+        i32 n = l^.boxes[x.box].node if x.box >= 0 else -1
+        if n >= 0 && n < i32(#len(changes)) && changes[n] >= CHANGE_PAINT && x.parent >= 0:
+            hit[x.parent] = true
+    for i in 0..<nf:
+        if hit[i]:
+            st^.damage_frags = #append(st^.damage_frags, i32(i))
+            st^.damage_old = #append(st^.damage_old, l^.ink[i] if i < #len(l^.ink) else l^.fragments[i].rect)
+    compute_ink(l, ss)
+    return true
+
+// ---------------------------------------------------------------------------
+// LAYOUT and BOX_TREE: relayout boundaries
+
+// The nearest box at or above `b` that layout_block lays out (a block
+// container, flex container or atomic inline), or -1.
+private i32 block_at_or_above(^const Layout l, i32 b):
+    i32 x = b
+    for x >= 0:
+        BoxKind k = l^.boxes[x].kind
+        if k == BoxKind.Block || k == BoxKind.Atomic:
+            return x
+        x = l^.boxes[x].parent
+    return -1
+
+// Whether box `a` is `b` or an ancestor of it.
+private bool box_contains(^const Layout l, i32 a, i32 b):
+    i32 x = b
+    for x >= 0:
+        if x == a:
+            return true
+        x = l^.boxes[x].parent
+    return false
+
+// Per box: whether it is `x` or inside x's subtree (boxes are made parents first).
+private ref []bool subtree_mask(^const Layout l, i32 x):
+    i32 n = i32(#len(l^.boxes))
+    ref []bool m = #make([]bool, n)
+    for i in 0..<n:
+        i32 p = l^.boxes[i].parent
+        m[i] = i32(i) == x || (p >= 0 && p < i32(i) && m[p])
+    return m
+
+// The final (depth 0) call on `box`, or -1 (none, or more than one).
+private i32 final_call(^const Layout l, i32 box):
+    if box < 0 || box >= i32(#len(l^.call_head)):
+        return -1
+    i32 found = -1
+    i32 j = l^.call_head[box]
+    for j >= 0:
+        if l^.calls[j].depth == 0:
+            if found >= 0:
+                return -1
+            found = j
+        j = l^.calls[j].next
+    return found
+
+// Whether `x`'s subtree holds a sticky or fixed box (paint moves those on
+// their own), checked on the new styles.
+private bool has_moving_descendant(^Ctx c, ^ref []bool inx, i32 x):
+    ^Layout l = &c.out
+    for i in 0..<#len(l^.boxes):
+        if i32(i) != x && inx^[i]:
+            computed.Position p = c.ss^.styles[l^.boxes[i].style].box.position
+            if p == computed.Position.Sticky || p == computed.Position.Fixed:
+                return true
+    return false
+
+// Empties the scratch output (the boxes stay). The text bytes stay: the
+// inline formatting contexts the scratch built (Ctx.ifcs) point into them,
+// as a full pass keeps the bytes of its trial layouts.
+private void clear_out(^Ctx c):
+    frag_reset(c, FragMark(0, 0, 0, 0, 0, 0, 0))
+    // c.out.text is kept: the inline formatting contexts built so far
+    // (Ctx.ifc_of, built once per box and reused by later calls, trials
+    // included) hold offsets into it.
+    for i in 0..<#len(c.out.boxes):
+        c.out.boxes[i].first_frag = -1
+
+// Re-asks every question recorded about box `x` in `old` (min-/max-content
+// sizes, every distinct layout_block call) of the scratch context `c`
+// (new boxes, new content); true when every answer is the same. Then the
+// scratch output holds x's subtree laid out by its final call (fragments
+// from index 0, x's own first), and `fin` that call's index in `old.calls`.
+private bool ask_again(^Ctx c, ^const Layout old, i32 x, ^i32 fin):
+    clear_out(c)
+    // Changed intrinsic widths matter only where a layout reads them (consumers.dado).
+    if !intrinsic_unread(c, old, x):
+        return false
+    i32 f = final_call(old, x)
+    if f < 0:
+        if explain_enabled():
+            i32 nfin = 0
+            i32 nall = 0
+            i32 jj = old^.call_head[x] if x < i32(#len(old^.call_head)) else -1
+            for jj >= 0:
+                nall += 1
+                if old^.calls[jj].depth == 0:
+                    nfin += 1
+                jj = old^.calls[jj].next
+            reason(#format("no single final layout_block record (", nfin, " final of ", nall, " records)"))
+        return false
+    fin^ = f
+    CallRecord fk = old^.calls[f]
+    i32 i = old^.call_head[x]
+    for i >= 0:
+        CallRecord k = old^.calls[i]
+        i32 nx = k.next
+        if k.marker_in != -1:
+            if explain_enabled():
+                reason(#format("a recorded call was laid out with a list marker pending"))
+            return false
+        bool skip = i == f || same_inputs(k, fk)
+        // Records are deduplicated per pass, but a box can hold the same
+        // question from an older pass: ask it once.
+        i32 j = k.next
+        for !skip && j >= 0:
+            if same_inputs(old^.calls[j], k):
+                skip = true
+            j = old^.calls[j].next
+        if !skip:
+            FragMark m = frag_mark(c)
+            c.trial_depth += 1
+            c.line_marker = -1
+            BlockResult r = layout_block(c, x, k.cbw, k.cbh, -1, k.fcw, k.opts, k.fch)
+            c.trial_depth -= 1
+            frag_reset(c, m)
+            bool trial_ok = same_result(r, k.r) || (same_but_baselines(r, k.r) && baseline_unread(c, x))
+            if !trial_ok && same_but_height(r, k.r):
+                // A trial height only a flex container's basis or line reads.
+                bool bl = r.first_baseline == k.r.first_baseline && r.last_baseline == k.r.last_baseline
+                trial_ok = trial_heights_ok(c, old, x) && (bl || baseline_unread(c, x))
+            if !trial_ok:
+                if explain_enabled() && !same_but_height(r, k.r):
+                    ref []char8 dd = result_diff(r, k.r)
+                    []const char8 ds = dd
+                    reason(#format("trial call (cbw ", k.cbw, " cbh ", k.cbh, " fcw ", k.fcw, " fch ", k.fch, " opts ", k.opts, ") answered:", ds))
+                    #delete(dd)
+                return false
+        i = nx
+    // The final call last, on an empty output.
+    clear_out(c)
+    i32 final_seq = i32(#len(c.calls))
+    c.line_marker = -1
+    BlockResult r = layout_block(c, x, fk.cbw, fk.cbh, -1, fk.fcw, fk.opts, fk.fch)
+    bool ok = same_result(r, fk.r) || (same_but_baselines(r, fk.r) && baseline_unread(c, x))
+    if !ok && explain_enabled() && !same_but_baselines(r, fk.r):
+        ref []char8 dd = result_diff(r, fk.r)
+        []const char8 ds = dd
+        reason(#format("final call (cbw ", fk.cbw, " cbh ", fk.cbh, " fcw ", fk.fcw, " fch ", fk.fch, " opts ", fk.opts, ") answered:", ds))
+        #delete(dd)
+    base.Rect xr = old^.fragments[fk.begin.fragments].rect if fk.begin.fragments >= 0 && fk.begin.fragments < i32(#len(old^.fragments)) else base.Rect(0.0, 0.0, 0.0, 0.0)
+    #truncate(c.moved, 0)
+    for p in c.pending:
+        // A box whose containing block is outside x stays where it was
+        // (its fragments are outside x's) when it cannot have changed;
+        // else it is laid out again after the splice (`replace_abs`).
+        if p.done || pending_kept(c, old, p, base.Point(xr.x, xr.y)):
+            continue
+        i32 how = pending_movable(c, old, p)
+        if how > 0:
+            c.moved = #append(c.moved, MovedAbs(p.box, old^.static_at[p.box], pending_static(c, p, base.Point(xr.x, xr.y)), how == 2))
+            continue
+        if ok && explain_enabled():
+            reason(#format("an out-of-flow box inside (box ", p.box, ") waits for a containing block outside and was not laid out by one final call"))
+        ok = false
+    if #len(c.out.stickies) > 0 || #len(c.out.controls) > 0 || #len(c.out.scroll_content) > 0:
+        if ok && explain_enabled():
+            reason(#format("sticky boxes / islands / scroll content inside (", #len(c.out.stickies), "/", #len(c.out.controls), "/", #len(c.out.scroll_content), ")"))
+        ok = false
+    if !ok:
+        // Its fragments are dropped: the calls of that run were not final.
+        for k in final_seq..<#len(c.calls):
+            c.calls[k].depth = 1
+        #truncate(c.pending, 0)
+        #truncate(c.out.stickies, 0)
+        #truncate(c.out.controls, 0)
+        #truncate(c.out.scroll_content, 0)
+        return false
+    return true
+
+// ---------------------------------------------------------------------------
+// Matching the previous tree to the new one
+
+// Old styletree node → new node (-1: gone or inside a changed child list).
+// Child lists that are the same sequence of (kind, DOM node) are matched
+// in order; a different list leaves its children unmatched.
+private void match_nodes(^const Layout old, ^styletree.Tree t, i32 on, i32 nn, ^ref []i32 nmap):
+    nmap^[on] = nn
+    i32 a = old^.nodes_at[on].first_child
+    i32 b = t^.nodes[nn].first_child
+    bool same = true
+    for a >= 0 || b >= 0:
+        if a < 0 || b < 0 || old^.nodes_at[a].kind != t^.nodes[b].kind || !same_dom(old^.nodes_at[a], t^.nodes[b]):
+            same = false
+            break
+        a = old^.nodes_at[a].next_sibling
+        b = t^.nodes[b].next_sibling
+    if !same:
+        return
+    a = old^.nodes_at[on].first_child
+    b = t^.nodes[nn].first_child
+    for a >= 0:
+        match_nodes(old, t, a, b, nmap)
+        a = old^.nodes_at[a].next_sibling
+        b = t^.nodes[b].next_sibling
+
+// Old box → new box for boxes generated alike (kind, flags, matched node)
+// with alike children; a box whose children differ is listed in `dirty`
+// (its children stay unmatched below the first difference).
+private bool match_boxes(^const Layout old, ^const Layout fresh, ^ref []i32 nmap, i32 ob, i32 nb, ^ref []i32 bmap, ^ref []i32 dirty):
+    Box x = old^.boxes[ob]
+    Box y = fresh^.boxes[nb]
+    if x.kind != y.kind || x.flags != y.flags:
+        return false
+    if x.node >= 0 || y.node >= 0:
+        if x.node < 0 || y.node < 0 || nmap^[x.node] != y.node:
+            return false
+    bmap^[ob] = nb
+    bool ok = true
+    if (x.marker >= 0) != (y.marker >= 0):
+        ok = false
+    else if x.marker >= 0 && !match_boxes(old, fresh, nmap, x.marker, y.marker, bmap, dirty):
+        ok = false
+    i32 a = x.first_child
+    i32 b = y.first_child
+    for ok && (a >= 0 || b >= 0):
+        if a < 0 || b < 0 || !match_boxes(old, fresh, nmap, a, b, bmap, dirty):
+            ok = false
+            break
+        a = old^.boxes[a].next_sibling
+        b = fresh^.boxes[b].next_sibling
+    if !ok:
+        dirty^ = #append(dirty^, nb)
+    return true
+
+// Whether `s` has a character other than collapsible white space.
+private bool has_ink_char([]const char8 s):
+    for ch in s:
+        if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r':
+            return true
+    return false
+
+// ---------------------------------------------------------------------------
+// The update
+
+// Lays the subtrees under relayout boundaries out again and splices them
+// into the previous layout (`out`); false when no boundary was found for
+// some change (then the caller lays everything out).
+private bool relayout(^const Layout old, ^styletree.Tree t, ^computed.StyleStore ss, ^text.TextSystem ts, base.Size viewport, []u8 changes, ^ControlSourceRef src, ^textcache.Cache cache, ^ReuseStats st, ^Layout out, ^ref []Shift1 shifts):
+    Ctx c
+    c.tree = t
+    c.ss = ss
+    c.ts = ts
+    c.cache = cache
+    diag.List scratch_diags
+    c.diags = &scratch_diags
+    c.viewport = viewport
+    c.out.root_box = -1
+    c.out.root_fragment = -1
+    c.out.root_node = t^.root
+    c.out.body_node = -1
+    c.out.overflow_node = -1
+    c.out.popup = -1
+    c.out.icb = base.Rect(0.0, 0.0, viewport.w, viewport.h)
+    c.line_marker = -1
+    c.out.fonts = #copy(old^.fonts)
+    i32 nn = i32(#len(t^.nodes))
+    i32 no = i32(#len(old^.nodes_at))
+    // Old node → new node.
+    ref []i32 nmap = #make([]i32, no)
+    bool identity = no == nn
+    for i in 0..<no:
+        nmap[i] = -1
+        if identity:
+            styletree.Node a = old^.nodes_at[i]
+            styletree.Node b = t^.nodes[i]
+            if a.kind != b.kind || a.parent != b.parent || a.first_child != b.first_child || a.next_sibling != b.next_sibling || !same_dom(a, b) || a.style != b.style || a.flags != b.flags:
+                identity = false
+    if identity:
+        for i in 0..<no:
+            nmap[i] = i32(i)
+    else if old^.root_node >= 0 && t^.root >= 0 && old^.nodes_at[old^.root_node].dom == t^.nodes[t^.root].dom:
+        match_nodes(old, t, old^.root_node, t^.root, &nmap)
+    else:
+        st^.why = #format("full: the root changed")
+        return false
+    // The changes, plus the texts that differ in a tree that changed shape
+    // (style lists those only for a same-shape tree).
+    ref []u8 chg = #make([]u8, nn)
+    for i in 0..<nn:
+        chg[i] = changes[i] if i < #len(changes) else CHANGE_NONE
+    if !identity:
+        []const char8 otext = old^.tree_text
+        for i in 0..<no:
+            i32 n = nmap[i]
+            styletree.NodeKind k = old^.nodes_at[i].kind
+            if n < 0 || (k != styletree.NodeKind.Text && k != styletree.NodeKind.Marker):
+                continue
+            i32 b0 = old^.nodes_at[i].text_begin
+            i32 l0 = old^.nodes_at[i].text_len
+            if b0 < 0 || b0 + l0 > i32(#len(otext)) || otext[b0..<b0 + l0] != styletree.text_of(t, n):
+                if chg[n] < CHANGE_LAYOUT:
+                    chg[n] = CHANGE_LAYOUT
+    propagate_overflow(&c)
+    if (c.out.body_node >= 0) != (old^.body_node >= 0) || (old^.body_node >= 0 && nmap[old^.body_node] != c.out.body_node) || (old^.overflow_node >= 0) != (c.out.overflow_node >= 0) || (old^.overflow_node >= 0 && nmap[old^.overflow_node] != c.out.overflow_node) || c.out.viewport_overflow_x != old^.viewport_overflow_x || c.out.viewport_overflow_y != old^.viewport_overflow_y:
+        st^.why = #format("full: viewport overflow changed")
+        return false
+    i32 n0 = i32(#len(ss^.styles))
+    // Text changes alone, in the same tree over the same store, whose
+    // texts keep a box: the box tree is the previous one.
+    bool keep_boxes = identity && same_store(old, ss)
+    bool any_paint = false
+    for i in 0..<nn:
+        if chg[i] == CHANGE_NONE:
+            continue
+        if chg[i] == CHANGE_PAINT:
+            any_paint = true
+        if t^.nodes[i].kind != styletree.NodeKind.Text || chg[i] != CHANGE_LAYOUT || !has_ink_char(styletree.text_of(t, i32(i))):
+            keep_boxes = false
+    if keep_boxes:
+        // Every changed text must have had a box.
+        ref []bool boxed = #make([]bool, nn)
+        for b in old^.boxes:
+            if b.kind == BoxKind.Text && b.node >= 0 && b.node < nn:
+                boxed[b.node] = true
+        for i in 0..<nn:
+            if chg[i] != CHANGE_NONE && !boxed[i]:
+                keep_boxes = false
+    i32 nb = 0
+    ref []i32 bmap
+    ref []i32 dirty
+    bool same_boxes = keep_boxes
+    if keep_boxes:
+        c.out.root_box = old^.root_box
+        c.out.boxes = #copy(old^.boxes)
+        c.out.anon_base = old^.anon_base
+        c.out.anon_end = old^.anon_end
+        nb = i32(#len(old^.boxes))
+    else:
+        generate_boxes(&c)
+        nb = i32(#len(c.out.boxes))
+        if c.out.root_box < 0 || old^.root_box < 0:
+            st^.why = #format("full: no root box")
+            return false
+        bmap = #make([]i32, #len(old^.boxes))
+        for i in 0..<#len(bmap):
+            bmap[i] = -1
+        if !match_boxes(old, &c.out, &nmap, old^.root_box, c.out.root_box, &bmap, &dirty):
+            st^.why = #format("full: the root box changed")
+            return false
+        same_boxes = #len(dirty) == 0 && #len(c.out.boxes) == #len(old^.boxes)
+        if same_boxes:
+            for i in 0..<#len(bmap):
+                if bmap[i] != i32(i):
+                    same_boxes = false
+        // Anonymous styles: matched anonymous boxes reuse the previous
+        // slots when the store is the one `old` was made with.
+        bool reuse_slots = same_store(old, ss)
+        bool all_matched = reuse_slots
+        ref []bool matched_new = #make([]bool, nb)
+        for i in 0..<#len(bmap):
+            if bmap[i] >= 0:
+                matched_new[bmap[i]] = true
+        if reuse_slots:
+            for i in 0..<nb:
+                Box b = c.out.boxes[i]
+                if b.node >= 0 || b.style < n0:
+                    continue
+                i32 o = -1
+                if matched_new[i]:
+                    for k in 0..<#len(bmap):
+                        if bmap[k] == i32(i):
+                            o = old^.boxes[k].style
+                            break
+                if o >= old^.anon_base && o < old^.anon_end:
+                    ss^.styles[o] = ss^.styles[b.style]
+                    c.out.boxes[i].style = o
+                else:
+                    all_matched = false
+        if reuse_slots && all_matched:
+            #truncate(ss^.styles, n0)
+            c.out.anon_base = old^.anon_base
+            c.out.anon_end = old^.anon_end
+        else if reuse_slots:
+            c.out.anon_base = old^.anon_base
+            c.out.anon_end = i32(#len(ss^.styles))
+        else:
+            c.out.anon_base = n0
+            c.out.anon_end = i32(#len(ss^.styles))
+    // Where each change starts: the box laid out around it.
+    ref []i32 starts
+    for d in dirty:
+        BoxKind k = c.out.boxes[d].kind
+        i32 s = d if k == BoxKind.Block || k == BoxKind.Atomic else block_at_or_above(&c.out, c.out.boxes[d].parent)
+        if s < 0:
+            st^.why = #format("full: the root's boxes changed")
+            return false
+        starts = #append(starts, s)
+    for i in 0..<nb:
+        Box b = c.out.boxes[i]
+        if b.node < 0 || b.node >= i32(#len(chg)) || chg[b.node] < CHANGE_LAYOUT:
+            continue
+        i32 s = -1
+        if chg[b.node] >= CHANGE_BOX_TREE && (b.kind == BoxKind.Block || b.kind == BoxKind.Atomic):
+            // Its children's boxes changed (its own: its parent's children differ).
+            s = i32(i)
+        else if b.kind == BoxKind.Block || b.kind == BoxKind.Atomic || b.kind == BoxKind.Marker || b.kind == BoxKind.Text:
+            s = block_at_or_above(&c.out, b.parent)
+        else:
+            s = block_at_or_above(&c.out, i32(i))
+        if s < 0:
+            st^.why = #format("full: the root changed")
+            return false
+        starts = #append(starts, s)
+    // The previous layout in the new box tree's terms.
+    out^ = old^
+    // Its own box array: the scratch context's (`c.out.boxes`) is reset
+    // between attempts.
+    out^.boxes = #copy(c.out.boxes)
+    out^.root_box = c.out.root_box
+    out^.anon_base = c.out.anon_base
+    out^.anon_end = c.out.anon_end
+    out^.body_node = c.out.body_node
+    out^.overflow_node = c.out.overflow_node
+    out^.root_node = c.out.root_node
+    out^.stickies = #copy(old^.stickies)
+    // Island scroll content: the islands are built again (own_islands).
+    out^.scroll_content = nil
+    bool same_styles = same_boxes
+    if same_boxes:
+        for i in 0..<nb:
+            if old^.boxes[i].style != c.out.boxes[i].style:
+                same_styles = false
+                break
+    if same_boxes && same_styles && identity:
+        out^.intrinsic_min = #copy(old^.intrinsic_min)
+        out^.intrinsic_max = #copy(old^.intrinsic_max)
+        // first_frag already right (copied boxes, or matched alike)
+        if !keep_boxes:
+            for i in 0..<nb:
+                out^.boxes[i].first_frag = old^.boxes[i].first_frag
+    else if !remap_old(old, out, &nmap, &bmap, same_boxes):
+        st^.why = #format("full: a fragment's style was not its box's")
+        return false
+    // Flags layout derived from styles must still hold where nothing is relaid out.
+    for i in 0..<#len(out^.fragments):
+        i32 n = out^.fragments[i].node
+        if n < 0 || n >= i32(#len(chg)) || chg[n] != CHANGE_PAINT || out^.fragments[i].box < 0:
+            continue
+        computed.ComputedStyle fs = ss^.styles[out^.fragments[i].style]
+        if !flags_hold(out, i32(i), &fs):
+            st^.why = #format("full: a paint-level change altered layout flags")
+            return false
+    // The changed boxes (pending_kept: an out-of-flow box with one inside changed).
+    for d in dirty:
+        c.touched = #append(c.touched, d)
+    for i in 0..<nb:
+        i32 bn = c.out.boxes[i].node
+        if bn >= 0 && bn < i32(#len(chg)) && chg[bn] >= CHANGE_LAYOUT:
+            c.touched = #append(c.touched, i32(i))
+    // One boundary per start (nested ones merged: the outer wins).
+    ref []i32 bounds
+    bool scrollers_ok = true
+    bool spliced = false
+    // Boxes asked in this update whose answers changed (not boundaries).
+    ref []bool refused = #make([]bool, #len(c.out.boxes))
+    // Whether any box is sticky or fixed (else no subtree has one).
+    bool any_moving = false
+    for bx in c.out.boxes:
+        computed.Position bp = c.ss^.styles[bx.style].box.position
+        if bp == computed.Position.Sticky || bp == computed.Position.Fixed:
+            any_moving = true
+            break
+    i32 limit = MAX_CLIMB_EXPLAIN if explain_enabled() else MAX_CLIMB
+    for s in starts:
+        i32 x = s
+        bool found = false
+        for climb in 0..<limit:
+            if x < 0:
+                break
+            bool covered = false
+            for bx in bounds:
+                if box_contains(&c.out, bx, x):
+                    covered = true
+            if covered:
+                found = true
+                break
+            if refused[x]:
+                explain_step(&c, s, x, "refused already in this update")
+                x = c.out.boxes[x].parent
+                continue
+            if (c.out.boxes[x].flags & BOX_OUT_OF_FLOW) != 0:
+                explain_step(&c, s, x, "out of flow")
+                x = c.out.boxes[x].parent
+                continue
+            if (c.out.boxes[x].flags & BOX_TABLE_PART) != 0:
+                // Rows, groups and cells are placed by the whole grid: the table is the boundary.
+                explain_step(&c, s, x, "a table part")
+                x = table_of_part(c.out.boxes[:], x)
+                continue
+            st^.attempts += 1
+            ref []bool inx = subtree_mask(&c.out, x)
+            if any_moving && has_moving_descendant(&c, &inx, x):
+                explain_step(&c, s, x, "a sticky or fixed box inside")
+            else:
+                i32 fin = -1
+                if !ask_again(&c, out, x, &fin):
+                    refused[x] = true
+                    explain_step(&c, s, x, "")
+                else if climb >= MAX_CLIMB:
+                    explain_step(&c, s, x, "would be a boundary, past MAX_CLIMB")
+                    found = false
+                    break
+                else:
+                    explain_step(&c, s, x, "boundary")
+                    ref []MovedAbs moved = #copy(c.moved)
+                    #truncate(c.moved, 0)
+                    if !splice(out, &c, x, fin, &inx, st, &scrollers_ok, shifts):
+                        if #len(st^.why) == 0:
+                            st^.why = #format("full: splice refused")
+                        return false
+                    for m in moved:
+                        if !replace_abs(out, &c, m, st, &scrollers_ok, shifts):
+                            if #len(st^.why) == 0:
+                                st^.why = #format("full: an out-of-flow box of box ", x, " could not be laid out again (box ", m.box, ")")
+                            return false
+                    bounds = #append(bounds, x)
+                    st^.boundaries += 1
+                    spliced = true
+                    found = true
+                    break
+            x = c.out.boxes[x].parent
+            _ = climb
+        if !found:
+            st^.why = #format("full: no relayout boundary within ", MAX_CLIMB, " boxes")
+            return false
+    // Nothing may be left of boxes that are gone.
+    for f in out^.fragments:
+        if f.box < 0:
+            st^.why = #format("full: a changed subtree was not relaid out")
+            return false
+    for x in out^.texts:
+        if x.box == -2:
+            st^.why = #format("full: a changed text was not relaid out")
+            return false
+    for m in out^.markers:
+        if m.box < 0:
+            st^.why = #format("full: a changed marker was not relaid out")
+            return false
+    if !spliced:
+        out^.fragments = #copy(out^.fragments)
+        out^.texts = #copy(out^.texts)
+        out^.markers = #copy(out^.markers)
+        out^.lines = #copy(out^.lines)
+        out^.line_items = #copy(out^.line_items)
+        out^.glyphs = #copy(out^.glyphs)
+        out^.text = #copy(out^.text)
+        out^.calls = #copy(out^.calls)
+        out^.call_head = #copy(out^.call_head)
+    // Every fragment of a changed node, and the fragments holding its
+    // texts, is damaged too: a paint-level change outside (or, unseen by the
+    // splices' fragment comparison, inside) a boundary repaints its boxes.
+    for i in 0..<#len(out^.fragments):
+        i32 n = out^.fragments[i].node
+        if n >= 0 && n < nn && chg[n] >= CHANGE_PAINT:
+            st^.damage_frags = #append(st^.damage_frags, i32(i))
+            st^.damage_old = #append(st^.damage_old, out^.ink[i] if i < #len(out^.ink) else out^.fragments[i].rect)
+    for x in out^.texts:
+        i32 n = out^.boxes[x.box].node if x.box >= 0 && x.box < #len(out^.boxes) else -1
+        if n >= 0 && n < nn && chg[n] >= CHANGE_PAINT && x.parent >= 0 && x.parent < #len(out^.fragments):
+            st^.damage_frags = #append(st^.damage_frags, x.parent)
+            st^.damage_old = #append(st^.damage_old, out^.ink[x.parent] if x.parent < #len(out^.ink) else out^.fragments[x.parent].rect)
+    finish_update(out, &c, any_paint || !spliced, scrollers_ok && spliced, st)
+    out^.nodes_at = #copy(t^.nodes)
+    out^.tree_text = #copy(t^.text)
+    out^.node_count = nn
+    st^.mode = ReuseMode.Incremental
+    return true
+
+// The previous layout's fragments, texts, markers, call records and
+// intrinsic sizes moved to the new box tree (`bmap`: old box → new, -1
+// gone) and node numbering (`nmap`), styles to the new boxes'. A fragment
+// of a box that is gone keeps box -1 (a text: -2) until a splice replaces
+// it. Every array written is a copy.
+private bool remap_old(^const Layout old, ^Layout l, ^ref []i32 nmap, ^ref []i32 bmap, bool same_boxes):
+    i32 nb = i32(#len(l^.boxes))
+    i32 nob = i32(#len(old^.boxes))
+    // Box map (identity when the boxes are alike).
+    ref []i32 bm = #make([]i32, nob)
+    for i in 0..<nob:
+        bm[i] = i32(i) if same_boxes else bmap^[i]
+    // first_frag of matched boxes.
+    if !same_boxes:
+        for i in 0..<nb:
+            l^.boxes[i].first_frag = -1
+    for i in 0..<nob:
+        if bm[i] >= 0:
+            l^.boxes[bm[i]].first_frag = old^.boxes[i].first_frag
+    ref []i32 prev = #make([]i32, nob)
+    for i in 0..<nob:
+        prev[i] = old^.boxes[i].style
+    l^.fragments = #copy(old^.fragments)
+    l^.texts = #copy(old^.texts)
+    l^.markers = #copy(old^.markers)
+    if !restyle_items(l, &prev, &bm, &l^.fragments, &l^.texts, &l^.markers):
+        return false
+    for i in 0..<#len(l^.fragments):
+        i32 n = l^.fragments[i].node
+        if n >= 0:
+            l^.fragments[i].node = nmap^[n] if n < i32(#len(nmap^)) else -1
+    ref []CallRecord nc
+    for r in old^.calls:
+        if r.box >= 0 && r.box < nob && bm[r.box] >= 0:
+            CallRecord k = r
+            k.box = bm[r.box]
+            nc = #append(nc, k)
+    l^.calls = nc
+    link_calls(l)
+    l^.intrinsic_min = #make([]f32, nb)
+    l^.intrinsic_max = #make([]f32, nb)
+    for i in 0..<nb:
+        l^.intrinsic_min[i] = -1.0
+        l^.intrinsic_max[i] = -1.0
+    for i in 0..<nob:
+        if bm[i] >= 0 && i < #len(old^.intrinsic_min):
+            l^.intrinsic_min[bm[i]] = old^.intrinsic_min[i]
+            l^.intrinsic_max[bm[i]] = old^.intrinsic_max[i]
+    l^.static_at = #make([]base.Point, nb)
+    for i in 0..<nb:
+        l^.static_at[i] = NO_STATIC
+    for i in 0..<nob:
+        if bm[i] >= 0 && i < #len(old^.static_at):
+            l^.static_at[bm[i]] = old^.static_at[i]
+    ref []StickyInfo sk
+    for s in l^.stickies:
+        if s.box >= 0 && s.box < nob && bm[s.box] >= 0:
+            StickyInfo y = s
+            y.box = bm[s.box]
+            sk = #append(sk, y)
+    l^.stickies = sk
+    return true
+
+// ---------------------------------------------------------------------------
+// Out-of-flow boxes laid out again
+
+// Lays out again out-of-flow box `m.box` (in a boundary just spliced; its
+// containing block, outside, unchanged) by its final call, splices it in,
+// and moves it by its static position's move on each axis whose insets are
+// both auto. False when its answer (size, margins) differs: what depends on
+// it (an auto inset's opposite edge) cannot be told here.
+private bool replace_abs(^Layout l, ^Ctx c, MovedAbs m, ^ReuseStats st, ^bool scrollers_ok, ^ref []Shift1 shifts):
+    if !m.relayout:
+        return move_abs(l, c, m, st, scrollers_ok)
+    i32 fin = final_call(l, m.box)
+    if fin < 0:
+        return false
+    CallRecord k = l^.calls[fin]
+    base.Rect old_ink = l^.ink[k.begin.fragments] if k.begin.fragments >= 0 && k.begin.fragments < i32(#len(l^.ink)) else base.Rect(0.0, 0.0, 0.0, 0.0)
+    clear_out(c)
+    i32 seq = i32(#len(c.calls))
+    c.line_marker = -1
+    BlockResult r = layout_block(c, m.box, k.cbw, k.cbh, -1, k.fcw, k.opts, k.fch)
+    bool ok = same_result(r, k.r)
+    for p in c.pending:
+        if !p.done:
+            ok = false
+    if #len(c.out.stickies) > 0 || #len(c.out.scroll_content) > 0:
+        ok = false
+    if !ok:
+        for j in seq..<#len(c.calls):
+            c.calls[j].depth = 1
+        #truncate(c.pending, 0)
+        #truncate(c.out.stickies, 0)
+        #truncate(c.out.controls, 0)
+        #truncate(c.out.scroll_content, 0)
+        clear_out(c)
+        return false
+    ref []bool inx = subtree_mask(&c.out, m.box)
+    if !splice(l, c, m.box, fin, &inx, st, scrollers_ok, shifts):
+        return false
+    computed.ComputedStyle s = c.ss^.styles[l^.boxes[m.box].style]
+    f32 dx = m.now.x - m.was.x if s.box.left.auto && s.box.right.auto else 0.0
+    f32 dy = m.now.y - m.was.y if s.box.top.auto && s.box.bottom.auto else 0.0
+    if dx == 0.0 && dy == 0.0:
+        return true
+    i32 nfin = final_call(l, m.box)
+    if nfin < 0:
+        return false
+    CallRecord kr = l^.calls[nfin]
+    for i in kr.begin.fragments..<kr.end.fragments:
+        l^.fragments[i].rect = base.translate(l^.fragments[i].rect, dx, dy)
+        l^.fragments[i].clip = base.translate(l^.fragments[i].clip, dx, dy)
+        if l^.fragments[i].first_baseline != NO_BASELINE:
+            l^.fragments[i].first_baseline += dy
+        if l^.fragments[i].last_baseline != NO_BASELINE:
+            l^.fragments[i].last_baseline += dy
+        if i < #len(l^.ink):
+            l^.ink[i] = base.translate(l^.ink[i], dx, dy)
+    for i in kr.begin.lines..<kr.end.lines:
+        l^.lines[i].rect = base.translate(l^.lines[i].rect, dx, dy)
+        l^.lines[i].baseline += dy
+        if i < #len(l^.line_ink):
+            l^.line_ink[i] = base.translate(l^.line_ink[i], dx, dy)
+    for i in kr.begin.texts..<kr.end.texts:
+        l^.texts[i].origin = base.Point(l^.texts[i].origin.x + dx, l^.texts[i].origin.y + dy)
+        if i < #len(l^.text_ink):
+            l^.text_ink[i] = base.translate(l^.text_ink[i], dx, dy)
+    for i in kr.begin.markers..<kr.end.markers:
+        l^.markers[i].rect = base.translate(l^.markers[i].rect, dx, dy)
+    // Its old place repaints too; scroll containers are measured again.
+    st^.damage_frags = #append(st^.damage_frags, kr.begin.fragments)
+    st^.damage_old = #append(st^.damage_old, old_ink)
+    scrollers_ok^ = false
+    return true
+
+// Moves out-of-flow box `m.box` (nothing inside it changed) with its
+// static position, on each axis whose insets are both auto: its fragments
+// (those made after its first one whose parent chain reaches it: parents
+// come first), and their lines, texts and markers.
+private bool move_abs(^Layout l, ^Ctx c, MovedAbs m, ^ReuseStats st, ^bool scrollers_ok):
+    i32 f0 = l^.boxes[m.box].first_frag
+    if f0 < 0 || f0 >= i32(#len(l^.fragments)):
+        return false
+    computed.ComputedStyle s = c.ss^.styles[l^.boxes[m.box].style]
+    f32 dx = m.now.x - m.was.x if s.box.left.auto && s.box.right.auto else 0.0
+    f32 dy = m.now.y - m.was.y if s.box.top.auto && s.box.bottom.auto else 0.0
+    if dx == 0.0 && dy == 0.0:
+        return true
+    base.Rect old_ink = l^.ink[f0] if f0 < i32(#len(l^.ink)) else l^.fragments[f0].rect
+    // The arrays may be shared with the previous layout: own copies.
+    l^.fragments = #copy(l^.fragments)
+    l^.lines = #copy(l^.lines)
+    l^.texts = #copy(l^.texts)
+    l^.markers = #copy(l^.markers)
+    l^.ink = #copy(l^.ink)
+    l^.line_ink = #copy(l^.line_ink)
+    l^.text_ink = #copy(l^.text_ink)
+    i32 n = i32(#len(l^.fragments))
+    ref []bool in_box = #make([]bool, n)
+    for i in f0..<n:
+        i32 p = l^.fragments[i].parent
+        in_box[i] = i == f0 || (p >= f0 && p < i && in_box[p])
+        if !in_box[i]:
+            continue
+        l^.fragments[i].rect = base.translate(l^.fragments[i].rect, dx, dy)
+        l^.fragments[i].clip = base.translate(l^.fragments[i].clip, dx, dy)
+        if l^.fragments[i].first_baseline != NO_BASELINE:
+            l^.fragments[i].first_baseline += dy
+        if l^.fragments[i].last_baseline != NO_BASELINE:
+            l^.fragments[i].last_baseline += dy
+        if i < #len(l^.ink):
+            l^.ink[i] = base.translate(l^.ink[i], dx, dy)
+    for i in 0..<#len(l^.lines):
+        i32 p = l^.lines[i].parent
+        if p >= 0 && p < n && in_box[p]:
+            l^.lines[i].rect = base.translate(l^.lines[i].rect, dx, dy)
+            l^.lines[i].baseline += dy
+            if i < #len(l^.line_ink):
+                l^.line_ink[i] = base.translate(l^.line_ink[i], dx, dy)
+    for i in 0..<#len(l^.texts):
+        i32 p = l^.texts[i].container
+        if p >= 0 && p < n && in_box[p]:
+            l^.texts[i].origin = base.Point(l^.texts[i].origin.x + dx, l^.texts[i].origin.y + dy)
+            if i < #len(l^.text_ink):
+                l^.text_ink[i] = base.translate(l^.text_ink[i], dx, dy)
+    for i in 0..<#len(l^.markers):
+        i32 p = l^.markers[i].parent
+        if p >= 0 && p < n && in_box[p]:
+            l^.markers[i].rect = base.translate(l^.markers[i].rect, dx, dy)
+    st^.damage_frags = #append(st^.damage_frags, f0)
+    st^.damage_old = #append(st^.damage_old, old_ink)
+    scrollers_ok^ = false
+    return true
+
+// ---------------------------------------------------------------------------
+// Splicing
+
+// Index shifts for one splice: old [b0, b1) becomes n entries at b0.
+private type Shift1:
+    i32 b0
+    i32 b1
+    i32 n
+
+private i32 sh(Shift1 s, i32 v, ^bool broken):
+    if v < s.b0:
+        return v
+    if v >= s.b1:
+        return v + s.n - (s.b1 - s.b0)
+    if v == s.b0 && s.n > 0:
+        return v
+    broken^ = true
+    return v
+
+private i32 inn(Shift1 s, i32 v):
+    return v + s.b0 if v >= 0 else v
+
+// Text bytes and splices. The bytes of the texts (and the clusters of their
+// glyphs) are offsets into Layout.text, and texts do not own contiguous
+// ranges of it: a text can use bytes appended in another box's call (its
+// box's inline items are collected once per pass, Ctx.ifc_of, often in a
+// trial layout or an earlier call, and reused by the final call), so
+// a call's [bytes_begin, bytes_end) is not "its" bytes and cannot be cut
+// out. A splice therefore never removes or moves bytes: it appends the
+// scratch's bytes at the end and points the new subtree's texts, glyphs
+// and records there; every other offset stays as it is (the replaced
+// subtree's bytes become unused). The buffer grows by each splice's
+// scratch; past TEXT_SLACK times the bytes the texts use (plus
+// TEXT_SLACK_MIN) it is compacted after the splice (`compact_text`: one
+// pass over the texts), so updates stay incremental.
+private const i64 TEXT_SLACK = 2
+private const i64 TEXT_SLACK_MIN = 4096
+
+// Before a splice: every text of `l` inside `l.text` and every text of the
+// scratch `s` inside `s.text`. False, with `st.why`, when one is not: the
+// update falls back to a full layout.
+private bool text_bytes_ok(^const Layout l, ^const Layout s, ^ReuseStats st):
+    i32 on = i32(#len(l^.text))
+    i32 sn = i32(#len(s^.text))
+    for i in 0..<#len(l^.texts):
+        TextFragment t = l^.texts[i]
+        i32 e = t.text_begin + t.text_len
+        if t.text_begin < 0 || t.text_len < 0 || e > on:
+            st^.why = #format("full: splice refused: text ", i, " (box ", t.box, ") has bytes ", t.text_begin, "..<", e, " outside the layout's ", on)
+            return false
+    for i in 0..<#len(s^.texts):
+        TextFragment t = s^.texts[i]
+        if t.text_begin < 0 || t.text_len < 0 || t.text_begin + t.text_len > sn:
+            st^.why = #format("full: splice refused: new text ", i, " (box ", t.box, ") has bytes outside the scratch's ", sn)
+            return false
+    return true
+
+// Compacts Layout.text when it is past the slack (see above): writes it
+// afresh with only the bytes its texts use, in text order, moving each
+// text's range and the clusters of its glyphs (which lie in its range)
+// with it. Call records' byte ranges are informational and stay. O(texts
+// + their glyphs + the bytes they use).
+void compact_text(^Layout l):
+    i64 used = 0
+    for t in l^.texts:
+        used += i64(t.text_len)
+    if i64(#len(l^.text)) <= TEXT_SLACK * used + TEXT_SLACK_MIN:
+        return
+    ref []char8 nb = #make([]char8, 0)
+    nb = #reserve(nb, used)
+    []const char8 ot = l^.text
+    i32 ng = i32(#len(l^.glyphs))
+    for i in 0..<#len(l^.texts):
+        TextFragment t = l^.texts[i]
+        i32 nbeg = i32(#len(nb))
+        nb = #append(nb, ..ot[t.text_begin..<t.text_begin + t.text_len])
+        i32 d = nbeg - t.text_begin
+        if d != 0:
+            i32 g1 = t.glyph_begin + t.glyph_count
+            for g in t.glyph_begin..<(g1 if g1 < ng else ng):
+                l^.glyphs[g].cluster += d
+        l^.texts[i].text_begin = nbeg
+    l^.text = nb
+
+// Where a call record lies relative to the replaced subtree (shift_call).
+private const u8 REL_AROUND = 0
+private const u8 REL_BEFORE = 1
+private const u8 REL_AFTER = 2
+
+// `mv`, except that a bound at the replaced range's start stays when
+// `keep_at_start` (see shift_call).
+private i32 mv_at(Shift1 s, i32 v, bool keep_at_start):
+    if keep_at_start && v <= s.b0:
+        return v
+    return mv(s, v)
+
+// A range bound after a splice: at or past the replaced range's end it
+// moves with what follows.
+private i32 mv(Shift1 s, i32 v):
+    if v >= s.b1:
+        return v + s.n - (s.b1 - s.b0)
+    return v
+
+// Whether everything in fragments [f0, f1) and texts [t0, t1) of `l`
+// stays inside border box `r` (margin boxes of block-level ones, line
+// boxes of texts), with no scroll container among them: then no scroll
+// container outside sees a different scrollable overflow.
+private bool inside(^const Layout l, i32 f0, i32 f1, i32 t0, i32 t1, base.Rect r):
+    for i in f0..<f1:
+        BoxFragment f = l^.fragments[i]
+        if (f.flags & FRAG_SCROLL) != 0:
+            return false
+        base.Rect b = f.rect
+        if (f.flags & FRAG_ON_LINE) == 0:
+            b = base.outset(b, f.margin)
+        if b.x < r.x || b.y < r.y || b.x + b.w > r.x + r.w || b.y + b.h > r.y + r.h:
+            return false
+    for i in t0..<t1:
+        TextFragment x = l^.texts[i]
+        if x.line < 0 || x.text_len <= 0:
+            continue
+        base.Rect lr = l^.lines[x.line].rect
+        if x.origin.x < r.x || x.origin.x + x.width > r.x + r.w || lr.y < r.y || lr.y + lr.h > r.y + r.h:
+            return false
+    return true
+
+// Replaces box `x`'s fragments (and lines, items, texts, markers, glyphs,
+// text bytes, ink, call records) in `l` by what the scratch context `c`
+// holds (x's subtree laid out again by its final call `fin` of `l.calls`,
+// from index 0), at the same place. Builds new arrays (never writes the
+// ones `l` shares with the previous layout). False when something outside
+// pointed inside. `scrollers_ok` is cleared when scroll containers must be
+// measured again.
+private bool splice(^Layout l, ^Ctx c, i32 x, i32 fin, ^ref []bool inx, ^ReuseStats st, ^bool scrollers_ok, ^ref []Shift1 shifts):
+    CallRecord k = l^.calls[fin]
+    ^Layout s = &c.out
+    Shift1 sf = Shift1(k.begin.fragments, k.end.fragments, i32(#len(s^.fragments)))
+    Shift1 sl = Shift1(k.begin.lines, k.end.lines, i32(#len(s^.lines)))
+    Shift1 si = Shift1(k.begin.line_items, k.end.line_items, i32(#len(s^.line_items)))
+    Shift1 stx = Shift1(k.begin.texts, k.end.texts, i32(#len(s^.texts)))
+    Shift1 sm = Shift1(k.begin.markers, k.end.markers, i32(#len(s^.markers)))
+    Shift1 sg = Shift1(k.begin.glyphs, k.end.glyphs, i32(#len(s^.glyphs)))
+    // Where the scratch's bytes go: appended (see text_bytes_ok).
+    i32 base_bytes = i32(#len(l^.text))
+    if sf.b1 <= sf.b0 || sf.n == 0 || sf.b0 >= i32(#len(l^.fragments)) || l^.fragments[sf.b0].box != x:
+        st^.why = #format("full: splice refused: box ", x, "'s final record (fragments ", sf.b0, "..<", sf.b1, ", ", sf.n, " new) does not start at its fragment")
+        return false
+    bool broken = false
+    // The old subtree's place and ink (for the damage).
+    BoxFragment ox = l^.fragments[sf.b0]
+    base.Rect old_ink = l^.ink[sf.b0] if sf.b0 < i32(#len(l^.ink)) else ox.rect
+    if (ox.flags & FRAG_SCROLL) != 0 || !inside(l, sf.b0 + 1, sf.b1, stx.b0, stx.b1, ox.rect):
+        scrollers_ok^ = false
+    // Absolutize the new subtree at the old place: x's border box where it was.
+    s^.fragments[0].rect.x = ox.rect.x
+    s^.fragments[0].rect.y = ox.rect.y
+    s^.bounds = base.Rect(0.0, 0.0, 0.0, 0.0)
+    absolutize(c)
+    if (s^.fragments[0].flags & FRAG_SCROLL) != 0 || !inside(s, 1, sf.n, 0, stx.n, s^.fragments[0].rect):
+        scrollers_ok^ = false
+    compute_ink(s, c.ss)
+    s^.fragments[0].parent = ox.parent
+    s^.fragments[0].container = ox.container
+    s^.fragments[0].next_sibling = ox.next_sibling
+    // Boxes of x's subtree that the scratch did not lay out but the
+    // previous layout did, outside x's fragments: out-of-flow boxes whose
+    // containing block is outside x (pending_kept): they keep their
+    // fragments, records and intrinsic sizes, and their first fragment is
+    // linked again as the last child of its static parent's new fragment
+    // (where flushing the containing block put it).
+    ref []bool kept = #make([]bool, #len(l^.boxes))
+    // Per kept box: its static parent in the scratch (-1: none).
+    ref []i32 kept_sp = #make([]i32, #len(l^.boxes))
+    for i in 0..<#len(l^.boxes):
+        i32 of = l^.boxes[i].first_frag
+        kept[i] = inx^[i] && i < #len(s^.boxes) && s^.boxes[i].first_frag < 0 && of >= 0 && (of < sf.b0 || of >= sf.b1)
+        kept_sp[i] = -1
+    for p in c.pending:
+        if !p.done && p.box >= 0 && p.box < i32(#len(kept)) && kept[p.box]:
+            kept_sp[p.box] = p.static_parent
+    // Fragments.
+    ref []BoxFragment nf = #make([]BoxFragment, 0)
+    nf = #reserve(nf, #len(l^.fragments) + sf.n)
+    for i in 0..<sf.b0:
+        nf = #append(nf, shift_frag(unlinked(l, i32(i), &kept), sf, sl, &broken))
+    for i in 0..<sf.n:
+        BoxFragment f = s^.fragments[i]
+        if i == 0:
+            // Its edges as its parent left them (a flex container writes its
+            // items' resolved margins): the parent's layout did not change.
+            f.margin = l^.fragments[sf.b0].margin
+        if i > 0:
+            f.parent = inn(sf, f.parent)
+            f.container = inn(sf, f.container)
+            f.next_sibling = inn(sf, f.next_sibling)
+        else:
+            f.parent = sh(sf, f.parent, &broken)
+            f.container = sh(sf, f.container, &broken)
+            f.next_sibling = sh(sf, f.next_sibling, &broken)
+        f.first_child = inn(sf, f.first_child)
+        f.last_child = inn(sf, f.last_child)
+        if f.line_count > 0:
+            f.line_begin = f.line_begin + sl.b0
+        nf = #append(nf, f)
+    for i in sf.b1..<#len(l^.fragments):
+        nf = #append(nf, shift_frag(unlinked(l, i32(i), &kept), sf, sl, &broken))
+    // The kept boxes' first fragments, in order, under their static parents.
+    for i in 0..<#len(nf):
+        i32 bx = nf[i].box
+        if (i < sf.b0 || i >= sf.b0 + sf.n) && bx >= 0 && bx < i32(#len(kept)) && kept[bx] && l^.boxes[bx].first_frag == (i32(i) if i < sf.b0 else i32(i) - sf.n + (sf.b1 - sf.b0)):
+            i32 sp = kept_sp[bx]
+            if sp < 0 || sp >= sf.n:
+                broken = true
+                break
+            i32 pn = sf.b0 + sp
+            nf[i].parent = pn
+            nf[i].next_sibling = -1
+            i32 last = nf[pn].last_child
+            if last >= 0:
+                nf[last].next_sibling = i32(i)
+            else:
+                nf[pn].first_child = i32(i)
+            nf[pn].last_child = i32(i)
+    if broken:
+        st^.why = #format("full: splice refused: something outside box ", x, " pointed inside it (fragments)")
+        return false
+    // Baselines nobody reads may still have moved (consumers.dado): the
+    // ancestors whose baseline was x's take its new one (absolute values).
+    if (nf[sf.b0].first_baseline != ox.first_baseline || nf[sf.b0].last_baseline != ox.last_baseline) && (l^.boxes[x].flags & BOX_OUT_OF_FLOW) == 0:
+        recompute_baselines(l, &nf, sf.b0)
+    // Ink, per fragment, line and text (the new subtree's computed on its own).
+    ref []base.Rect nik = #make([]base.Rect, 0)
+    nik = #reserve(nik, #len(nf))
+    nik = #append(nik, ..l^.ink[0..<sf.b0])
+    nik = #append(nik, ..s^.ink[0..<sf.n])
+    nik = #append(nik, ..l^.ink[sf.b1..<#len(l^.ink)])
+    ref []base.Rect nli = #make([]base.Rect, 0)
+    nli = #append(nli, ..l^.line_ink[0..<sl.b0])
+    nli = #append(nli, ..s^.line_ink[0..<sl.n])
+    nli = #append(nli, ..l^.line_ink[sl.b1..<#len(l^.line_ink)])
+    ref []base.Rect nti = #make([]base.Rect, 0)
+    nti = #append(nti, ..l^.text_ink[0..<stx.b0])
+    nti = #append(nti, ..s^.text_ink[0..<stx.n])
+    nti = #append(nti, ..l^.text_ink[stx.b1..<#len(l^.text_ink)])
+    // Scroll containers: none inside (else measured again at the end).
+    ref []i32 nfs = #make([]i32, 0)
+    if scrollers_ok^ && #len(l^.frag_scroller) == #len(l^.fragments):
+        nfs = #append(nfs, ..l^.frag_scroller[0..<sf.b0])
+        for i in 0..<sf.n:
+            nfs = #append(nfs, -1)
+        nfs = #append(nfs, ..l^.frag_scroller[sf.b1..<#len(l^.frag_scroller)])
+        ref []ScrollBox nsb = #copy(l^.scrollers)
+        for i in 0..<#len(nsb):
+            nsb[i].frag = sh(sf, nsb[i].frag, &broken)
+        l^.scrollers = nsb
+    // Lines.
+    ref []LineFragment nl = #make([]LineFragment, 0)
+    nl = #reserve(nl, #len(l^.lines) + sl.n)
+    for i in 0..<sl.b0:
+        nl = #append(nl, shift_line(l^.lines[i], sf, si, &broken))
+    for i in 0..<sl.n:
+        LineFragment ln = s^.lines[i]
+        ln.parent = inn(sf, ln.parent)
+        ln.item_begin += si.b0
+        nl = #append(nl, ln)
+    for i in sl.b1..<#len(l^.lines):
+        nl = #append(nl, shift_line(l^.lines[i], sf, si, &broken))
+    if broken:
+        st^.why = #format("full: splice refused: something outside box ", x, " pointed inside it (lines)")
+        return false
+    // Line items.
+    ref []LineItem ni = #make([]LineItem, 0)
+    ni = #reserve(ni, #len(l^.line_items) + si.n)
+    for i in 0..<si.b0:
+        ni = #append(ni, shift_item(l^.line_items[i], sf, stx, &broken))
+    for i in 0..<si.n:
+        LineItem it = s^.line_items[i]
+        it.index = inn(sf, it.index) if it.kind == LineItemKind.Box else inn(stx, it.index)
+        ni = #append(ni, it)
+    for i in si.b1..<#len(l^.line_items):
+        ni = #append(ni, shift_item(l^.line_items[i], sf, stx, &broken))
+    if broken:
+        st^.why = #format("full: splice refused: something outside box ", x, " pointed inside it (line items)")
+        return false
+    // Texts. Every text's bytes must lie in its layout's buffer; the new
+    // subtree's bytes are appended (text_bytes_ok), the others stay put.
+    if !text_bytes_ok(l, s, st):
+        return false
+    ref []TextFragment nt = #make([]TextFragment, 0)
+    nt = #reserve(nt, #len(l^.texts) + stx.n)
+    for i in 0..<stx.b0:
+        nt = #append(nt, shift_text(l^.texts[i], sf, sl, sg, &broken))
+    for i in 0..<stx.n:
+        TextFragment tf = s^.texts[i]
+        tf.parent = inn(sf, tf.parent)
+        tf.container = inn(sf, tf.container)
+        tf.line = inn(sl, tf.line)
+        tf.text_begin += base_bytes
+        tf.glyph_begin += sg.b0
+        nt = #append(nt, tf)
+    for i in stx.b1..<#len(l^.texts):
+        nt = #append(nt, shift_text(l^.texts[i], sf, sl, sg, &broken))
+    if broken:
+        st^.why = #format("full: splice refused: something outside box ", x, " pointed inside it (texts)")
+        return false
+    // Fine damage: when the subtree kept its numbers of fragments, lines
+    // and markers, only the fragments that differ (rect, style, flags, …)
+    // and the parents of texts that differ (place, glyphs, bytes) are
+    // damaged; else the whole boundary is.
+    bool fine = sf.n == sf.b1 - sf.b0 && sl.n == sl.b1 - sl.b0 && stx.n == stx.b1 - stx.b0 && sm.n == 0 && sm.b1 == sm.b0
+    ref []i32 fine_f
+    ref []base.Rect fine_old
+    if fine:
+        for i in 0..<sf.n:
+            i32 k = sf.b0 + i
+            if nf[k] != l^.fragments[k]:
+                // A fragment on a line damages its block (finish_update
+                // grows the ink of a block's ancestors; a line's ink is
+                // its block's).
+                i32 d = off_line(&nf, k)
+                if d < 0 || d >= i32(#len(l^.ink)):
+                    fine = false
+                    break
+                fine_f = #append(fine_f, d)
+                fine_old = #append(fine_old, l^.ink[d])
+        []const char8 obytes = l^.text
+        []const char8 nbytes = s^.text
+        for j in 0..<stx.n:
+            TextFragment a = l^.texts[stx.b0 + j]
+            TextFragment b = nt[stx.b0 + j]
+            TextFragment bn = b
+            bn.text_begin = a.text_begin
+            bn.glyph_begin = a.glyph_begin
+            bool same = a == bn
+            i32 nbeg = b.text_begin - base_bytes
+            if same && a.text_len > 0:
+                same = obytes[a.text_begin..<a.text_begin + a.text_len] == nbytes[nbeg..<nbeg + b.text_len]
+            if !same:
+                i32 d = off_line(&nf, b.parent) if b.parent >= 0 else -1
+                if d < 0 || d >= i32(#len(l^.ink)):
+                    fine = false
+                    break
+                fine_f = #append(fine_f, d)
+                fine_old = #append(fine_old, l^.ink[d])
+    // Markers.
+    ref []MarkerFragment nm = #make([]MarkerFragment, 0)
+    for i in 0..<sm.b0:
+        nm = #append(nm, shift_marker(l^.markers[i], sf, stx, &broken))
+    for i in 0..<sm.n:
+        MarkerFragment m = s^.markers[i]
+        m.parent = inn(sf, m.parent)
+        m.text = inn(stx, m.text)
+        nm = #append(nm, m)
+    for i in sm.b1..<#len(l^.markers):
+        nm = #append(nm, shift_marker(l^.markers[i], sf, stx, &broken))
+    if broken:
+        st^.why = #format("full: splice refused: something outside box ", x, " pointed inside it (markers)")
+        return false
+    // Glyphs (clusters are byte offsets into the text).
+    ref []text.Glyph ng = #make([]text.Glyph, 0)
+    ng = #reserve(ng, #len(l^.glyphs) + sg.n)
+    ng = #append(ng, ..l^.glyphs[0..<sg.b0])
+    for i in 0..<sg.n:
+        text.Glyph g = s^.glyphs[i]
+        g.cluster += base_bytes
+        ng = #append(ng, g)
+    ng = #append(ng, ..l^.glyphs[sg.b1..<#len(l^.glyphs)])
+    // Text bytes: the old ones as they were, the scratch's after them.
+    ref []char8 nb = #make([]char8, 0)
+    []const char8 ot = l^.text
+    []const char8 nt_bytes = s^.text
+    nb = #reserve(nb, #len(ot) + #len(nt_bytes))
+    nb = #append(nb, ..ot)
+    nb = #append(nb, ..nt_bytes)
+    // The invariant every later splice relies on: each text inside the bytes.
+    for i in 0..<#len(nt):
+        if nt[i].text_begin < 0 || nt[i].text_begin + nt[i].text_len > i32(#len(nb)):
+            st^.why = #format("full: splice refused: text ", i, " (box ", nt[i].box, ") would have bytes ", nt[i].text_begin, "..<", nt[i].text_begin + nt[i].text_len, " outside the ", #len(nb), " after it")
+            return false
+    // Boxes: first fragments (the box array is this update's own).
+    for i in 0..<#len(l^.boxes):
+        if inx^[i] && !kept[i]:
+            l^.boxes[i].first_frag = inn(sf, s^.boxes[i].first_frag)
+        else if l^.boxes[i].first_frag >= 0:
+            l^.boxes[i].first_frag = sh(sf, l^.boxes[i].first_frag, &broken)
+    if broken:
+        st^.why = #format("full: splice refused: something outside box ", x, " pointed inside it (boxes (first fragments))")
+        return false
+    // Call records: every record of a box in x's subtree replaced by the
+    // scratch's (it asked again everything that was asked of x); ranges
+    // after it shifted.
+    ref []CallRecord nc = #make([]CallRecord, 0)
+    nc = #reserve(nc, #len(l^.calls))
+    for i in 0..<#len(l^.calls):
+        CallRecord r = l^.calls[i]
+        if r.box >= 0 && inx^[r.box] && !kept[r.box]:
+            continue
+        // Where it is relative to x: around it (an ancestor), wholly
+        // before it, or after it (shift_call: an empty replaced range
+        // makes a bound equal to its start ambiguous otherwise).
+        u8 rel = REL_AFTER
+        if r.box >= 0 && r.box < i32(#len(l^.boxes)) && box_contains(l, r.box, x):
+            rel = REL_AROUND
+        else if r.end.fragments <= sf.b0:
+            rel = REL_BEFORE
+        nc = #append(nc, shift_call(r, rel, sf, sl, si, stx, sm, sg))
+    for i in 0..<#len(c.calls):
+        CallRecord r = c.calls[i]
+        if r.box < 0 || !inx^[r.box] || kept[r.box]:
+            continue
+        if r.depth == 0:
+            r.begin = FragMark(r.begin.fragments + sf.b0, r.begin.lines + sl.b0, r.begin.line_items + si.b0, r.begin.texts + stx.b0, r.begin.markers + sm.b0, r.begin.glyphs + sg.b0, 0)
+            r.end = FragMark(r.end.fragments + sf.b0, r.end.lines + sl.b0, r.end.line_items + si.b0, r.end.texts + stx.b0, r.end.markers + sm.b0, r.end.glyphs + sg.b0, 0)
+            r.bytes_begin += base_bytes
+            r.bytes_end += base_bytes
+        r.seq_begin = -1
+        nc = #append(nc, r)
+    // Static positions of the subtree's out-of-flow boxes (own copy): those
+    // laid out again here (the others were checked unmoved: `pending_kept`).
+    ref []base.Point nsa = #copy(l^.static_at)
+    for p in c.pending:
+        if p.box >= 0 && p.box < i32(#len(nsa)) && p.static_parent >= 0 && p.static_parent < i32(#len(s^.fragments)):
+            base.Rect fr = s^.fragments[p.static_parent].rect
+            nsa[p.box] = base.Point(fr.x + p.rect.x, fr.y + p.rect.y)
+    l^.static_at = nsa
+    // Intrinsic sizes: the scratch's answers for the subtree (own copy).
+    ref []f32 imin = #copy(l^.intrinsic_min)
+    ref []f32 imax = #copy(l^.intrinsic_max)
+    for i in 0..<#len(l^.boxes):
+        if inx^[i] && !kept[i] && i < #len(imin):
+            imin[i] = c.min_cache[i] if i < #len(c.min_cache) else -1.0
+            imax[i] = c.max_cache[i] if i < #len(c.max_cache) else -1.0
+    // Stickies and scroll content outside x keep their fragments, shifted
+    // (the arrays are this update's own copies).
+    for i in 0..<#len(l^.stickies):
+        l^.stickies[i].first_frag = sh(sf, l^.stickies[i].first_frag, &broken) if l^.stickies[i].first_frag >= 0 else -1
+        l^.stickies[i].scroll_frag = sh(sf, l^.stickies[i].scroll_frag, &broken) if l^.stickies[i].scroll_frag >= 0 else -1
+    for i in 0..<#len(l^.scroll_content):
+        l^.scroll_content[i].frag = sh(sf, l^.scroll_content[i].frag, &broken) if l^.scroll_content[i].frag >= 0 else -1
+    if broken:
+        st^.why = #format("full: splice refused: a sticky box or scroll content pointed inside box ", x)
+        return false
+    l^.root_fragment = sh(sf, l^.root_fragment, &broken) if l^.root_fragment >= 0 else -1
+    l^.fragments = nf
+    l^.lines = nl
+    l^.line_items = ni
+    l^.texts = nt
+    l^.markers = nm
+    l^.glyphs = ng
+    l^.text = nb
+    compact_text(l)
+    l^.calls = nc
+    link_calls(l)
+    l^.intrinsic_min = imin
+    l^.intrinsic_max = imax
+    l^.ink = nik
+    l^.line_ink = nli
+    l^.text_ink = nti
+    if scrollers_ok^:
+        l^.frag_scroller = nfs
+    l^.fonts = #copy(s^.fonts)
+    l^.bounds = ink_union_plain(l^.bounds, s^.bounds)
+    // Damage, in the answer's indices; the damage fragments recorded by an
+    // earlier splice are shifted too.
+    // (an earlier boundary inside this one is covered by its damage).
+    ref []i32 dfs
+    ref []base.Rect dos
+    for i in 0..<#len(st^.damage_frags):
+        i32 v = st^.damage_frags[i]
+        // (With fine damage the numbering inside is the same: an earlier
+        // splice's damage inside stays, its changes are not seen here.)
+        if v >= sf.b0 && v < sf.b1 && !fine:
+            continue
+        dfs = #append(dfs, mv(sf, v))
+        dos = #append(dos, st^.damage_old[i])
+    st^.damage_frags = dfs
+    st^.damage_old = dos
+    if fine:
+        st^.damage_frags = #append(st^.damage_frags, ..fine_f[:])
+        st^.damage_old = #append(st^.damage_old, ..fine_old[:])
+    else:
+        st^.damage_frags = #append(st^.damage_frags, sf.b0)
+        st^.damage_old = #append(st^.damage_old, old_ink)
+    // The scratch's fonts stay (a superset); its output is emptied for the
+    // next attempt, and its records are queries from now on (not final).
+    clear_out(c)
+    for i in 0..<#len(c.calls):
+        c.calls[i].depth = 1
+    shifts^ = #append(shifts^, sf)
+    return !broken
+
+// The nearest fragment at or above `f` (in `frags`) that is not on a line.
+private i32 off_line(^ref []BoxFragment frags, i32 f):
+    i32 x = f
+    for x >= 0 && x < i32(#len(frags^)) && (frags^[x].flags & FRAG_ON_LINE) != 0:
+        x = frags^[x].parent
+    if x >= i32(#len(frags^)):
+        return -1
+    return x
+
+// After a splice at fragment `f` whose baselines changed (and nobody reads
+// them: consumers.dado `baseline_unread` checked that every ancestor's can
+// be derived here): each ancestor's baselines again, from its children's
+// fragments (absolute), as layout sets them — a block container: its first
+// in-flow child with a first baseline, its last with a last one (block.dado
+// `layout_block_children`); a single-line flex container without baseline
+// alignment: its first and last items', or their bottom edges when they
+// have none (flex.dado `container_baselines`).
+private void recompute_baselines(^Layout l, ^ref []BoxFragment nf, i32 f):
+    i32 p = nf^[f].parent
+    for p >= 0:
+        i32 pbx = nf^[p].box
+        if pbx < 0 || pbx >= i32(#len(l^.boxes)):
+            return
+        bool flex = (l^.boxes[pbx].flags & BOX_FLEX) != 0
+        f32 first = NO_BASELINE
+        f32 last = NO_BASELINE
+        i32 k = nf^[p].first_child
+        for k >= 0:
+            BoxFragment kf = nf^[k]
+            bool skip = kf.box < 0 || kf.box >= i32(#len(l^.boxes)) || (l^.boxes[kf.box].flags & (BOX_OUT_OF_FLOW | BOX_RENDERED_LEGEND)) != 0 || (kf.flags & FRAG_ON_LINE) != 0
+            if !skip:
+                f32 kfirst = kf.first_baseline
+                f32 klast = kf.last_baseline
+                if flex:
+                    if kfirst == NO_BASELINE:
+                        kfirst = kf.rect.y + kf.rect.h
+                    if klast == NO_BASELINE:
+                        klast = kf.rect.y + kf.rect.h
+                    if first == NO_BASELINE:
+                        first = kfirst
+                    last = klast
+                else:
+                    if kfirst != NO_BASELINE && first == NO_BASELINE:
+                        first = kfirst
+                    if klast != NO_BASELINE:
+                        last = klast
+            k = kf.next_sibling
+        nf^[p].first_baseline = first
+        nf^[p].last_baseline = last
+        p = nf^[p].parent
+
+// Fragment `i` of `l`, with its parent and next sibling links cleared when
+// it is a kept box's first fragment (splice links it again).
+private BoxFragment unlinked(^Layout l, i32 i, ^ref []bool kept):
+    BoxFragment f = l^.fragments[i]
+    if f.box >= 0 && f.box < i32(#len(kept^)) && kept^[f.box] && l^.boxes[f.box].first_frag == i:
+        f.parent = -1
+        f.next_sibling = -1
+    return f
+
+private BoxFragment shift_frag(BoxFragment f0, Shift1 sf, Shift1 sl, ^bool broken):
+    BoxFragment f = f0
+    if f.parent >= 0:
+        f.parent = sh(sf, f.parent, broken)
+    if f.container >= 0:
+        f.container = sh(sf, f.container, broken)
+    if f.first_child >= 0:
+        f.first_child = sh(sf, f.first_child, broken)
+    if f.last_child >= 0:
+        f.last_child = sh(sf, f.last_child, broken)
+    if f.next_sibling >= 0:
+        f.next_sibling = sh(sf, f.next_sibling, broken)
+    f.line_begin = mv(sl, f.line_begin)
+    return f
+
+private LineFragment shift_line(LineFragment l0, Shift1 sf, Shift1 si, ^bool broken):
+    LineFragment ln = l0
+    if ln.parent >= 0:
+        ln.parent = sh(sf, ln.parent, broken)
+    ln.item_begin = mv(si, ln.item_begin)
+    return ln
+
+private LineItem shift_item(LineItem i0, Shift1 sf, Shift1 stx, ^bool broken):
+    LineItem it = i0
+    if it.kind == LineItemKind.Box:
+        it.index = sh(sf, it.index, broken)
+    else:
+        it.index = sh(stx, it.index, broken)
+    return it
+
+private TextFragment shift_text(TextFragment t0, Shift1 sf, Shift1 sl, Shift1 sg, ^bool broken):
+    TextFragment t = t0
+    if t.parent >= 0:
+        t.parent = sh(sf, t.parent, broken)
+    if t.container >= 0:
+        t.container = sh(sf, t.container, broken)
+    if t.line >= 0:
+        t.line = sh(sl, t.line, broken)
+    t.glyph_begin = mv(sg, t.glyph_begin)
+    return t
+
+private MarkerFragment shift_marker(MarkerFragment m0, Shift1 sf, Shift1 stx, ^bool broken):
+    MarkerFragment m = m0
+    if m.parent >= 0:
+        m.parent = sh(sf, m.parent, broken)
+    if m.text >= 0:
+        m.text = sh(stx, m.text, broken)
+    return m
+
+// A record of a box outside the splice: its ranges after the splice
+// (ranges of trial calls are stale and never used).
+//
+// `rel` says where the record is relative to the replaced subtree x
+// (REL_*). A replaced range can be empty (x made no lines, texts or
+// glyphs): then a bound equal to its start b0 == b1 is ambiguous for `mv`,
+// which moves it. Only the bounds after x move: a record around x (an
+// ancestor) keeps its begin and moves its end, a record before x keeps
+// both. (`mv` alone moved the end of the record just before an empty
+// range, so that record swallowed what a later splice inserted there.)
+private CallRecord shift_call(CallRecord r0, u8 rel, Shift1 sf, Shift1 sl, Shift1 si, Shift1 stx, Shift1 sm, Shift1 sg):
+    CallRecord r = r0
+    bool keep_begin = rel != REL_AFTER
+    bool keep_end = rel == REL_BEFORE
+    r.begin = FragMark(mv_at(sf, r.begin.fragments, keep_begin), mv_at(sl, r.begin.lines, keep_begin), mv_at(si, r.begin.line_items, keep_begin), mv_at(stx, r.begin.texts, keep_begin), mv_at(sm, r.begin.markers, keep_begin), mv_at(sg, r.begin.glyphs, keep_begin), 0)
+    r.end = FragMark(mv_at(sf, r.end.fragments, keep_end), mv_at(sl, r.end.lines, keep_end), mv_at(si, r.end.line_items, keep_end), mv_at(stx, r.end.texts, keep_end), mv_at(sm, r.end.markers, keep_end), mv_at(sg, r.end.glyphs, keep_end), 0)
+    r.seq_begin = -1
+    return r
+
+// After the splices: ink (every subtree that holds a relaid-out one grows
+// by its new ink: never smaller than what it holds, which is all culling
+// needs; everything again when paint-level changes moved outlines or
+// shadows, or a relaid-out box sits on a line), scroll containers (again
+// only when a relaid-out subtree held one or reaches outside its box), the
+// form-control index.
+private void finish_update(^Layout l, ^Ctx c, bool all_ink, bool scrollers_kept, ^ReuseStats st):
+    bool full_ink = all_ink
+    for f in st^.damage_frags:
+        if f < 0 || f >= i32(#len(l^.fragments)) || (l^.fragments[f].flags & FRAG_ON_LINE) != 0:
+            full_ink = true
+    if !scrollers_kept:
+        Ctx m
+        m.tree = c.tree
+        m.ss = c.ss
+        m.out = l^
+        m.out.scrollers = nil
+        m.out.frag_scroller = nil
+        m.out.stickies = #copy(l^.stickies)
+        measure_scrollers(&m)
+        l^.scrollers = m.out.scrollers
+        l^.frag_scroller = m.out.frag_scroller
+        l^.viewport_scroller = m.out.viewport_scroller
+        l^.stickies = m.out.stickies
+    l^.control_of_fragment = #make([]i32, #len(l^.fragments))
+    for i in 0..<#len(l^.control_of_fragment):
+        l^.control_of_fragment[i] = -1
+    if full_ink:
+        compute_ink(l, c.ss)
+        return
+    for f in st^.damage_frags:
+        base.Rect r = l^.ink[f]
+        i32 p = l^.fragments[f].parent
+        for p >= 0:
+            l^.ink[p] = ink_union(l^.ink[p], r)
+            p = l^.fragments[p].parent
+
+private base.Rect ink_union_plain(base.Rect a, base.Rect b):
+    if base.is_empty(b):
+        return a
+    if base.is_empty(a):
+        return b
+    f32 x0 = minf(a.x, b.x)
+    f32 y0 = minf(a.y, b.y)
+    f32 x1 = maxf(a.x + a.w, b.x + b.w)
+    f32 y1 = maxf(a.y + a.h, b.y + b.h)
+    return base.Rect(x0, y0, x1 - x0, y1 - y0)

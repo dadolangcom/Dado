@@ -1,0 +1,291 @@
+@test
+// The ambient matrix for offset.dado, offset_d.dado and
+// minkowski.dado: every entry point that returns a result, called from each ambient a
+// caller may be in, must give the result it gives on C's heap, and nothing it holds may
+// be touched when the scratch is used again:
+//
+//   heap          `using libc.allocator()`, the result destroyed after (LSan: no leak)
+//   own-arena     a core:mem/arena over C's heap, with a 256-byte first block
+//   scratch       inside the caller's own `runtime.enter_temp()` frame
+//   tmp-arena     a core:mem/arena drawn from the scratch (`runtime.temp()`), with a
+//                 256-byte first block, entered from a scratch frame
+//
+// In every scenario the scratch is overwritten after the call and before the result is
+// read. The inputs are self-crossing star polylines, whose offsets and Minkowski
+// sums are full of holes, so the results outgrow the reservation estimates and every
+// redo path runs in every ambient (`test_redo_reached` checks that).
+package clipper2
+
+import "core:runtime"
+import "core:math"
+import "core:mem/arena"
+import "core:mem/libc"
+
+// ── inputs, on C's heap ─────────────────────────────────────────────────────
+
+// A star polyline {n/k} on a circle of radius 1000 (open: it does not return to its
+// start), a small square pattern, and their f64 forms (divided by 8).
+private ref []Point64 g_star
+private ref []i64 g_star_ends
+private ref []f64 g_star_deltas
+private ref []PointD g_star_d
+private ref []Point64 g_pat
+
+private void make_inputs():
+    using libc.allocator():
+        g_star = #make([]Point64, 0)
+        i64 n = 41
+        i64 k = 17
+        for i in 0..<n:
+            f64 a = 2.0 * PI * f64((i * k) % n) / f64(n)
+            g_star = #append(g_star, (i64(1000.0 * math.cosine(a)), i64(1000.0 * math.sine(a))))
+        g_star_ends = #make([]i64, 1)
+        g_star_ends[0] = #len(g_star)
+        g_star_deltas = #make([]f64, 0)
+        for i in 0..<n:
+            g_star_deltas = #append(g_star_deltas, 3.0 + f64(i % 5))
+        g_star_d = #make([]PointD, 0)
+        for q in g_star:
+            g_star_d = #append(g_star_d, (f64(q.x) / 8.0, f64(q.y) / 8.0))
+        g_pat = #make([]Point64, 0)
+        g_pat = #append(g_pat, (0 - 4, 0 - 4))
+        g_pat = #append(g_pat, (4, 0 - 4))
+        g_pat = #append(g_pat, (4, 4))
+        g_pat = #append(g_pat, (0 - 4, 4))
+
+private void free_inputs():
+    #delete(g_star)
+    #delete(g_star_ends)
+    #delete(g_star_deltas)
+    #delete(g_star_d)
+    #delete(g_pat)
+
+private Paths64 star():
+    []Point64 a = g_star
+    []i64 b = g_star_ends
+    return (a, b)
+
+private PathsD star_d():
+    []PointD a = g_star_d
+    []i64 b = g_star_ends
+    return (a, b)
+
+// ── text of a result, on C's heap ───────────────────────────────────────────
+
+private void put_text(^ref []char8 out, []const char8 s):
+    for c in s:
+        out^ = #append(out^, c)
+
+private void put_set(^ref []char8 out, $S s):
+    ref []char8 head = #format(s.count(), " paths:") using libc.allocator()
+    put_text(out, head)
+    #delete(head)
+    for i in 0..<s.count():
+        for q in s.paths().path(i):
+            ref []char8 one = #format(" ", q.x, ",", q.y) using libc.allocator()
+            put_text(out, one)
+            #delete(one)
+        put_text(out, " |")
+
+private void put_nodes(^ref []char8 out, []PolyNode nodes):
+    for n in nodes:
+        ref []char8 one = #format(" ", n.parent, "/", n.is_hole) using libc.allocator()
+        put_text(out, one)
+        #delete(one)
+
+private void put_fail(^ref []char8 out, i32 code):
+    ref []char8 one = #format("FAILED ", code) using libc.allocator()
+    put_text(out, one)
+    #delete(one)
+
+// Uses the scratch as any later scratch user would: small runs (they land where
+// rolled-back bytes were) and a large one, all overwritten.
+private void scribble():
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        for n in 0..<3000:
+            ref []i64 junk = #make([]i64, 8)
+            for k in 0..<#len(junk):
+                junk[k] = 0 - 7
+        ref []i64 big = #make([]i64, 50000)
+        for k in 0..<#len(big):
+            big[k] = 0 - 7
+
+// A `DeltaFn`: 4 at even vertices, 6 at odd ones.
+private f64 alternating(rawptr data, []Point64 path, []PointD norms, i64 curr, i64 prev):
+    return 4.0 if curr % 2 == 0 else 6.0
+
+// ── the entry points ────────────────────────────────────────────────────────
+
+private const i32 N_OPS = 7
+
+private []const char8 op_name(i32 op):
+    switch op:
+        case 0:
+            return "offset"
+        case 1:
+            return "offset_tree"
+        case 2:
+            return "offset_with (a table)"
+        case 3:
+            return "offset_with (a callback)"
+        case 4:
+            return "offset_d"
+        case 5:
+            return "minkowski_sum"
+        else:
+            return "minkowski_diff"
+
+// Calls entry point `op` in the ambient allocator, overwrites the scratch, then writes
+// the result as text to `out` (C's heap) and destroys it.
+private void run_op(i32 op, ^ref []char8 out):
+    Paths64 s = star()
+    []f64 deltas = g_star_deltas
+    Path64 pat = g_pat
+    []Point64 line = g_star
+    switch op:
+        case 0:
+            try PathSet64 r = s.offset(3.0, JoinType.Round, EndType.Butt) else code:
+                put_fail(out, code)
+                return
+            scribble()
+            put_set(out, r)
+            r.destroy()
+        case 1:
+            try PolyTree64 r = s.offset_tree(3.0, JoinType.Miter, EndType.Square) else code:
+                put_fail(out, code)
+                return
+            scribble()
+            put_set(out, r.polys)
+            put_nodes(out, r.nodes)
+            r.destroy()
+        case 2:
+            try PathSet64 r = s.offset_with(Delta(VertexDeltas(deltas)), JoinType.Square, EndType.Round) else code:
+                put_fail(out, code)
+                return
+            scribble()
+            put_set(out, r)
+            r.destroy()
+        case 3:
+            try PathSet64 r = s.offset_with(Delta(DeltaFn((alternating, nil))), JoinType.Bevel, EndType.Joined) else code:
+                put_fail(out, code)
+                return
+            scribble()
+            put_set(out, r)
+            r.destroy()
+        case 4:
+            try PathSetD r = star_d().offset(0.4, JoinType.Round, EndType.Butt) else code:
+                put_fail(out, code)
+                return
+            scribble()
+            put_set(out, r)
+            r.destroy()
+        case 5:
+            try PathSet64 r = pat.minkowski_sum(line, false) else code:
+                put_fail(out, code)
+                return
+            scribble()
+            put_set(out, r)
+            r.destroy()
+        else:
+            try PathSet64 r = pat.minkowski_diff(line) else code:
+                put_fail(out, code)
+                return
+            scribble()
+            put_set(out, r)
+            r.destroy()
+
+// ── the matrix ──────────────────────────────────────────────────────────────
+
+private bool same(i32 op, []const char8 scenario, ref []char8 want, ref []char8 got):
+    []const char8 w = want
+    []const char8 g = got
+    return #expect(w == g, op_name(op), " from ", scenario, " differs from the heap:\n  got  ", g, "\n  want ", w)
+
+private bool matrix(i32 op):
+    bool ok = true
+    ref []char8 want = #make([]char8, 0, #heap)
+    defer #delete(want)
+    using libc.allocator():
+        run_op(op, &want)
+    []const char8 ws = want
+    ok = #expect(#len(ws) > 20 && ws[0] != 'F', op_name(op), ": the heap run failed or is empty: ", ws) && ok
+
+    ref []char8 t2 = #make([]char8, 0, #heap)
+    arena.Arena a = arena.sized(libc.allocator(), 256)
+    using arena.allocator(&a):
+        run_op(op, &t2)
+    arena.destroy(&a)
+    ok = same(op, "its own arena", want, t2) && ok
+    #delete(t2)
+
+    ref []char8 t3 = #make([]char8, 0, #heap)
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        run_op(op, &t3)
+    ok = same(op, "the scratch", want, t3) && ok
+    #delete(t3)
+
+    ref []char8 t4 = #make([]char8, 0, #heap)
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        arena.Arena b = arena.sized(runtime.temp(), 256)
+        using arena.allocator(&b):
+            run_op(op, &t4)
+    ok = same(op, "an arena drawn from the scratch", want, t4) && ok
+    #delete(t4)
+    return ok
+
+// The inputs must make every redo path run: each result must outgrow what its entry
+// point reserved (in points or in paths).
+private bool outgrew([]const char8 what, i64 got_pts, i64 got_paths, (i64 pts, i64 paths) est):
+    return #expect(got_pts > est.pts || got_paths > est.paths, what, "'s result (", got_pts, " points, ", got_paths, " paths) fits its estimate ", est, ": the spill is not exercised")
+
+private bool test_redo_reached():
+    bool ok = true
+    Paths64 s = star()
+    using libc.allocator():
+        try PathSet64 a = s.offset(3.0, JoinType.Round, EndType.Butt) else code:
+            return #expect(false, "offset ", code)
+        ok = outgrew("offset", #len(a.pts), #len(a.ends), est_offset(s.ends, Delta(3.0), JoinType.Round, EndType.Butt, 0.0)) && ok
+        a.destroy()
+        try PolyTree64 t = s.offset_tree(3.0, JoinType.Miter, EndType.Square) else code:
+            return #expect(false, "offset_tree ", code)
+        ok = outgrew("offset_tree", #len(t.polys.pts), #len(t.polys.ends), est_offset(s.ends, Delta(3.0), JoinType.Miter, EndType.Square, 0.0)) && ok
+        t.destroy()
+        []f64 deltas = g_star_deltas
+        try PathSet64 b = s.offset_with(Delta(VertexDeltas(deltas)), JoinType.Square, EndType.Round) else code:
+            return #expect(false, "offset_with ", code)
+        ok = outgrew("offset_with (a table)", #len(b.pts), #len(b.ends), est_offset(s.ends, Delta(VertexDeltas(deltas)), JoinType.Square, EndType.Round, 0.0)) && ok
+        b.destroy()
+        try PathSet64 c = s.offset_with(Delta(DeltaFn((alternating, nil))), JoinType.Bevel, EndType.Joined) else code:
+            return #expect(false, "offset_with ", code)
+        ok = outgrew("offset_with (a callback)", #len(c.pts), #len(c.ends), est_offset(s.ends, Delta(DeltaFn((alternating, nil))), JoinType.Bevel, EndType.Joined, 0.0)) && ok
+        c.destroy()
+        try PathSetD d = star_d().offset(0.4, JoinType.Round, EndType.Butt) else code:
+            return #expect(false, "offset_d ", code)
+        ok = outgrew("offset_d", #len(d.pts), #len(d.ends), est_offset(s.ends, Delta(40.0), JoinType.Round, EndType.Butt, 0.0)) && ok
+        d.destroy()
+        Path64 pat = g_pat
+        []Point64 line = g_star
+        try PathSet64 e = pat.minkowski_sum(line, false) else code:
+            return #expect(false, "minkowski_sum ", code)
+        ok = outgrew("minkowski_sum", #len(e.pts), #len(e.ends), est_minkowski(#len(pat), #len(line))) && ok
+        e.destroy()
+        try PathSet64 f = pat.minkowski_diff(line) else code:
+            return #expect(false, "minkowski_diff ", code)
+        ok = outgrew("minkowski_diff", #len(f.pts), #len(f.ends), est_minkowski(#len(pat), #len(line))) && ok
+        f.destroy()
+    return ok
+
+i32 test():
+    bool ready = runtime.init_scratch()
+    if !ready:
+        return 2
+    defer runtime.destroy_scratch()
+    make_inputs()
+    defer free_inputs()
+    bool ok = test_redo_reached()
+    for op in 0..<N_OPS:
+        ok = matrix(i32(op)) && ok
+    return 0 if ok else 1

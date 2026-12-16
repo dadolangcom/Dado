@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.2 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
 <!-- self-hosted (tools/dadoc) -->
 # Diagnostic codes
 
@@ -68,7 +68,7 @@ Every code `dadoc` reports. Each is stable within a major version; its page says
 | [ERR0507](ERR0507.md) | error | a shape whose recursion no pointer bounds has no C name |
 | [ERR0508](ERR0508.md) | error | an enum value that arrived by counting collides with a written one |
 | [ERR0509](ERR0509.md) | error | an enum backed by something that is not an integer |
-| [LNT0510](LNT0510.md) | lint | a code point too wide for the character type it is written against, which keeps its low bits |
+| [ERR0510](ERR0510.md) | error | a code point too wide for the character type it is written against |
 | [ERR0511](ERR0511.md) | error | `shapeof` written where there is nothing to compute it from |
 | [ERR0512](ERR0512.md) | error | `auto` written where no value supplies a type |
 | [ERR0513](ERR0513.md) | error | a union member with no name, or with a name another member already took |
@@ -99,6 +99,11 @@ Every code `dadoc` reports. Each is stable within a major version; its page says
 | [ERR0538](ERR0538.md) | error | a generic `type` named without its arguments or with the wrong number of them, or declared embedding its binder or holding a channel no instantiation could own alone |
 | [ERR0539](ERR0539.md) | error | a number no value of its type represents |
 | [ERR0540](ERR0540.md) | error | a string literal holding a NUL where a `cstring` is wanted |
+| [ERR0541](ERR0541.md) | error | an escape in a string literal placed at a wide width that leaves no code point |
+| [ERR0542](ERR0542.md) | error | a call written where `#len`, `#size` or `#alignof` takes an inert place |
+| [LNT0543](LNT0543.md) | lint | a position through a pointer that is computed, not constant |
+| [ERR0544](ERR0544.md) | error | a conversion that drops `const` |
+| [WRN0544](WRN0544.md) | warning | `#unconst`, the written drop of a pointer's `const` |
 | [ERR0601](ERR0601.md) | error | an argument list fills a different number of slots than the parameter list has |
 | [ERR0602](ERR0602.md) | error | a named argument names no parameter |
 | [ERR0603](ERR0603.md) | error | two arguments fill the same slot |
@@ -111,20 +116,21 @@ Every code `dadoc` reports. Each is stable within a major version; its page says
 | [ERR0610](ERR0610.md) | error | `expect` written with no message, which is a claim that does not read as one |
 | [ERR0611](ERR0611.md) | error | a call to a failable function that nothing handles |
 | [ERR0612](ERR0612.md) | error | a map literal writing one constant key twice — a typo every time, and the one map error catchable before the program runs |
+| [LNT0606](LNT0606.md) | lint | a place assigned to itself |
 | [LNT0613](LNT0613.md) | lint | a parameter so big that passing it by value copies hundreds of bytes on every call |
 | [ERR0614](ERR0614.md) | error | `#send`, `#peek`, `#drain` or `#release` over something that is not a channel, or written with named, spliced or missing arguments |
 | [ERR0615](ERR0615.md) | error | a write to a by-value `self`, a slot of it, or its address — a write the caller would never see |
 | [ERR0616](ERR0616.md) | error | a call through a trait value to a method whose signature mentions `Self` beyond its receiver, or that is generic |
 | [ERR0617](ERR0617.md) | error | a slice assignment whose window and source lengths, both known at compile time, differ |
 | [ERR0618](ERR0618.md) | error | a copy between runs of different element types |
-| [ERR0619](ERR0619.md) | error | a copy into or out of something that is not a run of elements: a string, a map, a pointer or a single value |
+| [ERR0619](ERR0619.md) | error | a copy into or out of something that is not a run of elements: a map, a `cstring`, a pointer or a single value |
 | [ERR0701](ERR0701.md) | error | return value does not match the function's return type |
 | [ERR0702](ERR0702.md) | error | a condition that is not a bool |
 | [ERR0703](ERR0703.md) | error | `break` or `continue` outside a loop |
 | [ERR0704](ERR0704.md) | error | a path through a function does not return its value |
 | [ERR0705](ERR0705.md) | error | a `switch` with no `else` arm over a value that cannot promise exhaustiveness, or over a closed failure whose arms leave a member out |
 | [ERR0706](ERR0706.md) | error | a `case` arm whose value an earlier arm already matched |
-| [ERR0707](ERR0707.md) | error | a `defer` whose statement would leave the scope it is unwinding — by `return`, `break`, `continue`, `fallthrough`, `fail`, a `try` that passes a failure on, or a second `defer`, at any depth inside it |
+| [ERR0707](ERR0707.md) | error | a `defer` whose statement, or a line of whose `defer:` suite, would leave the scope it is unwinding — by `return`, `break`, `continue`, `fallthrough`, `fail`, a `try` that passes a failure on, or a second `defer`, at any depth inside it |
 | [ERR0708](ERR0708.md) | error | a `switch` over a `#` compiler definition, which compares at run time a value the compiler already knew |
 | [ERR0709](ERR0709.md) | error | a `&` loop binding with no storage to address — a range, a string, an index, a map key, or a subject that is not a place |
 | [LNT0710](LNT0710.md) | lint | a map whose key and value are one type, walked with one binding — the binding is the key, and the same loop used to bind the value |
@@ -262,6 +268,7 @@ Every code `dadoc` reports. Each is stable within a major version; its page says
 | [ERR1304](ERR1304.md) | error | an `init` that returns a value, a `ready` that answers something other than an `int` or nothing, or a `reloaded` that takes parameters or answers a value |
 | [ERR1305](ERR1305.md) | error | a method no DadoScript array, map or string has — another language's spelling, or one DadoScript does not admit — or a method called on a scalar |
 | [ERR1310](ERR1310.md) | error | a class rule broken — `extends` naming a Dado type or closing a cycle, an override of another shape, `super` outside a subclass or `super(…)` outside `init`, a class-typed slot with no value, or an embedded class or type that has no named slots |
+| [LNT1310](LNT1310.md) | lint | a string indexed by position in a script, where its text may hold a character past U+FFFF |
 | [ERR1320](ERR1320.md) | error | a JavaScript module bound under no identifier or imported unqualified, a module importing a package manager's name, or a `foreign "x.js":` declaration a script cannot call |
 | [ERR1330](ERR1330.md) | error | `await` outside an `async` method or over a value that is not `async`, an `async` call left alone on a line, an `async` slot with no value, or an `async` `init` or generic method |
 | [ERR1340](ERR1340.md) | error | an `export` in DadoScript that publishes a type with no declaration spelling, a class that is not exported, an inner class or generic method, a name twice, or a method reading `self` of a class that is not exported |

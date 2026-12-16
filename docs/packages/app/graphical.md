@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:graphical
 
 app:graphical — the graphical runtime: a real sokol backend, a window, a
@@ -206,8 +206,8 @@ what it does.
 * `const i32 E_WINDOW_SIZE = 2` — Three, and each is one thing this facade can actually see. A failure that…
 * `const i32 E_DRAW_UP = 3`
 * `const i32 E_ROOT_CANVAS = 4`
-* `!void init(i32 width, i32 height, string8 title)` — Open a window `width` x `height` titled `title`: remember the window and…
-* `void new(i32 width, i32 height, string8 title)` — Install the sokol backend on the app singleton. Call before `app.run()`.
+* `!void init(i32 width, i32 height, []const char8 title)` — Open a window `width` x `height` titled `title`: remember the window and…
+* `void new(i32 width, i32 height, []const char8 title)` — Install the sokol backend on the app singleton. Call before `app.run()`.
 * `draw.Canvas canvas()` — The runtime's root canvas. Valid from the first line of `ready` until…
 * `void hook(app.ReadyFn ready = nothing, app.ProcessFn process = nothing_process, app.DrawFn draw = nothing, app.ShutdownFn shutdown = nothing)` — Assign any subset of the four lifecycle hooks in one call. An omitted…
 * `void on_ready(app.ReadyFn f)` — The four hooks, one at a time. Unchanged in meaning; see `app:app`.

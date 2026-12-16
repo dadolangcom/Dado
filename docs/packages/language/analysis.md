@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.2 -->
+<!-- dadoc 1.0.0-rc.11 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:analysis
 
@@ -7,7 +7,7 @@ point, and each function handed to `threads.spawn`), unless released.
 
 ## Declarations
 
-284 declarations, 27 public.
+295 declarations, 28 public.
 
 * `void consumers(^check.World w)`
 * `type Fails`
@@ -26,6 +26,7 @@ point, and each function handed to `threads.spawn`), unless released.
 * `type Sum` — `fi` moves the block at `j^` + fields `sfx[lo..<hi]` (`verb`); with `i`
 * `type GSum` — Body `fi`: G_MOVE package handle `key` (`verb`; `ty` its type), G_ANS a…
 * `void own(^check.World w)` — Every body's findings, after the summaries settle.
+* `const u32 ALL_FIELDS = 0xFFFFFFFE`
 * `void raises(^check.World w)`
 * `void prune(^check.World w)`
 * `bool falls(^ir.Fn f)` — Whether control reaches the end of `f`'s body.

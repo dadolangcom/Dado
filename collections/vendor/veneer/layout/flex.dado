@@ -1,0 +1,1092 @@
+package layout
+
+// Flex layout: CSS Flexbox 1 §9 (the flex layout algorithm), §4.1 (the
+// static position of absolutely positioned children), §4.4 (collapsed
+// items), §4.5 (automatic minimum size), §8 (alignment, with Box Alignment 3
+// values), §8.5 (flex container baselines) and §9.9 (intrinsic sizes).
+//
+// Axes: the algorithm runs along the main and cross axes and maps to
+// physical coordinates (horizontal-tb, ltr) at the end. "Low" is the
+// physical top/left side of an axis, "high" the bottom/right one. The
+// main-start side is low unless flex-direction is reversed; the cross-start
+// side is low unless flex-wrap is wrap-reverse. Box Alignment's `start` /
+// `end` / `self-*` / `left` / `right` are physical here (writing mode
+// horizontal-tb ltr), `flex-start` / `flex-end` follow the flex axes.
+//
+// Sizes held per item are content-box sizes; "outer" adds border, padding
+// and margins (auto margins count as 0 until they are resolved).
+
+import "vendor:veneer/base"
+import "vendor:veneer/css/computed"
+
+// A trial layout's answer, cached per box in `Ctx.measured`.
+type Measured:
+    bool valid
+    f32 cbw
+    f32 cbh
+    f32 fcw
+    f32 fch
+    u32 opts
+    // Border-box size.
+    f32 width
+    f32 height
+    // Baselines relative to the border-box top, or NO_BASELINE.
+    f32 first_baseline
+    f32 last_baseline
+
+// Lays `box` out as a trial (undone at once with frag_mark / frag_reset)
+// and answers its border-box size and baselines. The answer for the same
+// inputs comes from the cache: a layout depends on nothing else.
+Measured measure(^Ctx c, i32 box, f32 cbw, f32 cbh, i32 parent, f32 fcw, f32 fch, u32 opts):
+    for i32(#len(c.measured)) <= box:
+        Measured z
+        c.measured = #append(c.measured, z)
+    Measured m = c.measured[box]
+    if m.valid && m.cbw == cbw && m.cbh == cbh && m.fcw == fcw && m.fch == fch && m.opts == opts:
+        return m
+    FragMark mark = frag_mark(c)
+    c.trial_depth += 1
+    BlockResult r = layout_block(c, box, cbw, cbh, parent, fcw, opts, fch)
+    c.trial_depth -= 1
+    frag_reset(c, mark)
+    Measured n = Measured(true, cbw, cbh, fcw, fch, opts, r.width, r.height, r.first_baseline, r.last_baseline)
+    c.measured[box] = n
+    return n
+
+// Resolved cross-axis alignment of a flex item (physical; see the file comment).
+private const i32 AL_STRETCH = 0
+private const i32 AL_LOW = 1
+private const i32 AL_HIGH = 2
+private const i32 AL_CENTER = 3
+private const i32 AL_FLEX_START = 4
+private const i32 AL_FLEX_END = 5
+private const i32 AL_BASELINE_FIRST = 6
+private const i32 AL_BASELINE_LAST = 7
+
+// One flex item during layout.
+private type FItem:
+    i32 box
+    i32 style
+    // visibility: collapse (§4.4).
+    bool collapsed
+    // The cross size of its line in the first round (its strut, §4.4).
+    f32 strut
+    // Margins on the physical low/high side of each axis, and which are auto.
+    f32 m_main_lo
+    f32 m_main_hi
+    f32 m_cross_lo
+    f32 m_cross_hi
+    bool auto_main_lo
+    bool auto_main_hi
+    bool auto_cross_lo
+    bool auto_cross_hi
+    // Border + padding along each axis.
+    f32 bp_main
+    f32 bp_cross
+    // Flex base size, hypothetical main size, min/max main and cross sizes (content box).
+    f32 base
+    f32 hypo
+    f32 min_main
+    f32 max_main
+    f32 min_cross
+    f32 max_cross
+    f32 grow
+    f32 shrink
+    // §9.7 state.
+    f32 target
+    f32 viol
+    bool frozen
+    // Used main size, and the hypothetical then used cross size (content box).
+    f32 main
+    f32 cross
+    // The cross size property is auto (it can be stretched).
+    bool cross_auto
+    bool stretched
+    // AL_* and whether the alignment is `safe`.
+    i32 align
+    bool safe
+    // Baselines of its hypothetical layout, relative to its border-box top.
+    f32 first_bl
+    f32 last_bl
+    // Final border-box position relative to the container's content box, size and baselines.
+    f32 x
+    f32 y
+    f32 bw
+    f32 bh
+    f32 fin_first
+    f32 fin_last
+
+// One flex line: items `begin ..< begin + count` of `Fx.items`.
+private type FLine:
+    i32 begin
+    i32 count
+    // Cross size and physical low-side position in the content box.
+    f32 cross
+    f32 pos
+    // First-baseline group: largest distance from the margin-box low edge to
+    // the baseline and from the baseline to the high edge.
+    f32 asc
+    f32 desc
+    bool has_first
+    // Last-baseline group: the same two distances.
+    f32 last_above
+    f32 last_below
+    bool has_last
+
+// The state of laying out one flex container.
+private type Fx:
+    i32 box
+    i32 frag
+    bool row
+    bool main_rev
+    bool cross_rev
+    bool multi
+    // Content width, definite content height or -1, and the container's
+    // min/max content height (for an indefinite height).
+    f32 cw
+    f32 cbh
+    f32 min_h
+    f32 max_h
+    f32 gap_main
+    f32 gap_cross
+    // Definite inner main size or -1; definite inner cross size or -1.
+    f32 main_def
+    f32 cross_def
+    // Used inner main and cross sizes.
+    f32 inner_main
+    f32 inner_cross
+    // The second round of §4.4: collapsed items are out.
+    bool strut_round
+    // Items in order-modified document order (§5.4).
+    ref []FItem items
+    ref []FLine lines
+
+private f32 absf(f32 v):
+    return -v if v < 0.0 else v
+
+// Clamps `v` by `max` floored by `min` (min wins, CSS 2.1 §10.4).
+private f32 clampf(f32 v, f32 mn, f32 mx):
+    return maxf(minf(v, mx), mn)
+
+private bool active(^Fx fx, i32 i):
+    return !(fx.strut_round && fx.items[i].collapsed)
+
+private f32 outer_main_extra(FItem it):
+    return it.bp_main + it.m_main_lo + it.m_main_hi
+
+private f32 outer_cross_of(FItem it):
+    return it.cross + it.bp_cross + it.m_cross_lo + it.m_cross_hi
+
+// The gap between items (column-gap for a row container, row-gap for a
+// column one) or between lines; `normal` is 0 in flex layout (Box
+// Alignment 3 §8.1), and a percentage of an indefinite size is 0.
+private f32 gap_of(^Ctx c, computed.LpNormal g, f32 basis):
+    if g.normal:
+        return 0.0
+    return maxf(lp(c, g.lp, basis), 0.0)
+
+// ---------------------------------------------------------------------
+// Alignment values
+
+// The AL_* of an item's align-self (`auto`: the container's align-items),
+// and whether it is `safe`. Baseline alignment needs the item's inline axis
+// to be the main axis (§8.3); in a column container Box Alignment 3 §9.3's
+// fallback applies: `safe self-start` / `safe self-end`.
+private (i32 al, bool safe) item_align(^Ctx c, i32 container_style, i32 item_style, bool row):
+    computed.ComputedStyle s = st(c, item_style)
+    computed.AlignValue v = s.flex.align_self
+    if v.keyword == computed.AlignKeyword.Auto:
+        computed.ComputedStyle ps = st(c, container_style)
+        v = ps.flex.align_items
+    bool safe = v.overflow == computed.OverflowPosition.Safe
+    computed.AlignKeyword k = v.keyword
+    if k == computed.AlignKeyword.Normal || k == computed.AlignKeyword.Stretch || k == computed.AlignKeyword.Auto:
+        return (AL_STRETCH, safe)
+    if k == computed.AlignKeyword.Center:
+        return (AL_CENTER, safe)
+    if k == computed.AlignKeyword.Start || k == computed.AlignKeyword.SelfStart || k == computed.AlignKeyword.Left:
+        return (AL_LOW, safe)
+    if k == computed.AlignKeyword.End || k == computed.AlignKeyword.SelfEnd || k == computed.AlignKeyword.Right:
+        return (AL_HIGH, safe)
+    if k == computed.AlignKeyword.FlexEnd:
+        return (AL_FLEX_END, safe)
+    if k == computed.AlignKeyword.Baseline:
+        if !row:
+            return (AL_HIGH if v.last_baseline else AL_LOW, true)
+        return (AL_BASELINE_LAST if v.last_baseline else AL_BASELINE_FIRST, safe)
+    return (AL_FLEX_START, safe)
+
+// The offset from the start side of the first subject, and the extra space
+// between subjects, of a justify-content / align-content value with `free`
+// space over `n` subjects, along an axis whose start side is the physical
+// high one when `rev`. `lr` says whether left/right are meaningful (the
+// axis is horizontal); otherwise they behave as `start` (Box Alignment 3 §5.1).
+// Distribution values fall back as Box Alignment 3 §5.3 says
+// (space-between → flex-start, space-around / space-evenly → safe center),
+// `normal` and `stretch` behave as flex-start (stretch is handled by the
+// caller), and `safe` aligns an overflowing subject as `start` (§4.4).
+private (f32 lead, f32 between) distribute(computed.AlignValue v, f32 free, i32 n, bool rev, bool lr):
+    computed.AlignKeyword k = v.keyword
+    f32 low = free if rev else 0.0
+    f32 high = 0.0 if rev else free
+    if free < 0.0 && v.overflow == computed.OverflowPosition.Safe:
+        return (low, 0.0)
+    if k == computed.AlignKeyword.SpaceBetween:
+        if free > 0.0 && n > 1:
+            return (0.0, free / f32(n - 1))
+        return (0.0, 0.0)
+    if k == computed.AlignKeyword.SpaceAround || k == computed.AlignKeyword.SpaceEvenly:
+        if free > 0.0 && n > 0:
+            if k == computed.AlignKeyword.SpaceAround:
+                f32 per = free / f32(n)
+                return (per / 2.0, per)
+            f32 per2 = free / f32(n + 1)
+            return (per2, per2)
+        if free < 0.0:
+            return (low, 0.0)
+        return (free / 2.0, 0.0)
+    if k == computed.AlignKeyword.Center:
+        return (free / 2.0, 0.0)
+    if k == computed.AlignKeyword.FlexEnd:
+        return (free, 0.0)
+    if k == computed.AlignKeyword.Start || k == computed.AlignKeyword.SelfStart:
+        return (low, 0.0)
+    if k == computed.AlignKeyword.End || k == computed.AlignKeyword.SelfEnd:
+        return (high, 0.0)
+    if k == computed.AlignKeyword.Left:
+        return (low, 0.0)
+    if k == computed.AlignKeyword.Right:
+        return (high if lr else low, 0.0)
+    if k == computed.AlignKeyword.Baseline:
+        // Baseline content-alignment falls back to start / end (Box Alignment 3 §9.3).
+        return (high if v.last_baseline else low, 0.0)
+    return (0.0, 0.0)
+
+// The cross offset of a margin box of outer cross size `outer` in a space
+// of `size` for AL_* `al` (baseline values must be resolved by the caller).
+private f32 cross_offset(i32 al, bool safe, f32 size, f32 outer, bool cross_rev):
+    f32 free = size - outer
+    if free < 0.0 && safe:
+        return 0.0
+    if al == AL_HIGH:
+        return free
+    if al == AL_CENTER:
+        return free / 2.0
+    if al == AL_FLEX_END:
+        return 0.0 if cross_rev else free
+    if al == AL_LOW:
+        return 0.0
+    // flex-start, and stretch for an item that is not stretched (§8.3).
+    return free if cross_rev else 0.0
+
+// ---------------------------------------------------------------------
+// Items
+
+// Sets the axes and gaps of `fx` from the container's style.
+private void init_axes(^Ctx c, ^Fx fx, i32 box):
+    computed.ComputedStyle s = st(c, c.out.boxes[box].style)
+    computed.FlexDirection d = s.flex.direction
+    fx.box = box
+    fx.row = d == computed.FlexDirection.Row || d == computed.FlexDirection.RowReverse
+    fx.main_rev = d == computed.FlexDirection.RowReverse || d == computed.FlexDirection.ColumnReverse
+    fx.multi = s.flex.wrap != computed.FlexWrap.Nowrap
+    fx.cross_rev = s.flex.wrap == computed.FlexWrap.WrapReverse
+    f32 cg = gap_of(c, s.flex.column_gap, fx.cw)
+    f32 rg = gap_of(c, s.flex.row_gap, fx.cbh)
+    fx.gap_main = cg if fx.row else rg
+    fx.gap_cross = rg if fx.row else cg
+    if fx.row:
+        fx.main_def = fx.cw
+        fx.cross_def = fx.cbh
+    else:
+        fx.main_def = fx.cbh
+        fx.cross_def = fx.cw
+
+// The in-flow children of `box` as flex items, sorted by `order` (stable:
+// order-modified document order, §5.4).
+private void gather_items(^Ctx c, ^Fx fx):
+    i32 ch = c.out.boxes[fx.box].first_child
+    for ch >= 0:
+        Box b = c.out.boxes[ch]
+        if (b.flags & BOX_OUT_OF_FLOW) == 0:
+            FItem it
+            it.box = ch
+            it.style = b.style
+            fx.items = #append(fx.items, it)
+        ch = b.next_sibling
+    i32 n = i32(#len(fx.items))
+    for i in 1..<n:
+        FItem cur = fx.items[i]
+        i32 key = st(c, cur.style).flex.order
+        i32 j = i32(i) - 1
+        for j >= 0 && st(c, fx.items[j].style).flex.order > key:
+            fx.items[j + 1] = fx.items[j]
+            j -= 1
+        fx.items[j + 1] = cur
+
+// Fills an item's margins, border+padding, flex factors, max main size,
+// min/max cross sizes and alignment.
+private void init_item(^Ctx c, ^Fx fx, i32 i):
+    FItem it = fx.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    base.Edges bd = border_of(c, it.style)
+    base.Edges pd = padding_of(c, it.style, fx.cw)
+    f32 bph = bd.left + bd.right + pd.left + pd.right
+    f32 bpv = bd.top + bd.bottom + pd.top + pd.bottom
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    // Percentages of margins resolve against the container's inline size (Box 3 §5.1).
+    f32 ml = margin(c, s.box.margin_left, fx.cw)
+    f32 mr = margin(c, s.box.margin_right, fx.cw)
+    f32 mt = margin(c, s.box.margin_top, fx.cw)
+    f32 mb = margin(c, s.box.margin_bottom, fx.cw)
+    it.collapsed = s.text.visibility == computed.Visibility.Collapse
+    it.grow = s.flex.grow
+    it.shrink = s.flex.shrink
+    if fx.row:
+        it.bp_main = bph
+        it.bp_cross = bpv
+        it.m_main_lo = ml
+        it.m_main_hi = mr
+        it.m_cross_lo = mt
+        it.m_cross_hi = mb
+        it.auto_main_lo = s.box.margin_left.auto
+        it.auto_main_hi = s.box.margin_right.auto
+        it.auto_cross_lo = s.box.margin_top.auto
+        it.auto_cross_hi = s.box.margin_bottom.auto
+        f32 avail = maxf(fx.main_def - ml - mr - bph, 0.0) if fx.main_def >= 0.0 else computed.LARGE_PX
+        f32 mx = resolve_width(c, it.box, s.box.max_width, fx.main_def, bph, bb, avail)
+        it.max_main = mx if mx >= 0.0 else computed.LARGE_PX
+        it.min_cross = maxf(resolve_height(c, s.box.min_height, fx.cbh, bpv, bb), 0.0)
+        f32 mxc = resolve_height(c, s.box.max_height, fx.cbh, bpv, bb)
+        it.max_cross = mxc if mxc >= 0.0 else computed.LARGE_PX
+        it.cross_auto = resolve_height(c, s.box.height, fx.cbh, bpv, bb) < 0.0
+    else:
+        it.bp_main = bpv
+        it.bp_cross = bph
+        it.m_main_lo = mt
+        it.m_main_hi = mb
+        it.m_cross_lo = ml
+        it.m_cross_hi = mr
+        it.auto_main_lo = s.box.margin_top.auto
+        it.auto_main_hi = s.box.margin_bottom.auto
+        it.auto_cross_lo = s.box.margin_left.auto
+        it.auto_cross_hi = s.box.margin_right.auto
+        f32 mx = resolve_height(c, s.box.max_height, fx.main_def, bpv, bb)
+        it.max_main = mx if mx >= 0.0 else computed.LARGE_PX
+        f32 availc = maxf(fx.cw - ml - mr - bph, 0.0) if fx.cw >= 0.0 else computed.LARGE_PX
+        it.min_cross = maxf(resolve_width(c, it.box, s.box.min_width, fx.cw, bph, bb, availc), 0.0)
+        f32 mxc = resolve_width(c, it.box, s.box.max_width, fx.cw, bph, bb, availc)
+        it.max_cross = mxc if mxc >= 0.0 else computed.LARGE_PX
+        it.cross_auto = s.box.width.kind == computed.SizeKind.Auto
+    (i32 al, bool safe) = item_align(c, c.out.boxes[fx.box].style, it.style, fx.row)
+    it.align = al
+    it.safe = safe
+    it.first_bl = NO_BASELINE
+    it.last_bl = NO_BASELINE
+    fx.items[i] = it
+    if !fx.row && fx.cw >= 0.0:
+        fx.items[i].cross = column_measure_width(c, fx, i)
+
+// A column container's item: the width it is laid out at to find its
+// content height (§9.2 step 3 / §9.4 step 7: its cross size, auto treated
+// as fit-content, or the stretched size when that is definite, §9.8).
+private f32 column_measure_width(^Ctx c, ^Fx fx, i32 i):
+    FItem it = fx.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    f32 avail = maxf(fx.cw - it.m_cross_lo - it.m_cross_hi - it.bp_cross, 0.0)
+    f32 w = resolve_width(c, it.box, s.box.width, fx.cw, it.bp_cross, bb, avail)
+    if w < 0.0:
+        bool stretch = it.align == AL_STRETCH && !it.auto_cross_lo && !it.auto_cross_hi
+        if stretch && !fx.multi:
+            w = avail
+        else:
+            w = fit_content(c, it.box, avail)
+    return maxf(clampf(w, it.min_cross, it.max_cross), 0.0)
+
+// A column item's content height at its measuring width (its min-content
+// and max-content block size, §9.2 step 3 C–E). With `auto_height` the
+// item's own `height` is ignored, as a content size suggestion requires
+// (§4.5: the min-content size, not the preferred size); an item whose height
+// is auto is measured without the flag, so the cached trial is shared.
+private f32 column_content(^Ctx c, ^Fx fx, i32 i, bool auto_height = false):
+    FItem it = fx.items[i]
+    u32 opts = 0
+    if auto_height && st(c, it.style).box.height.kind != computed.SizeKind.Auto:
+        opts = LB_AUTO_HEIGHT
+    Measured m = measure(c, it.box, fx.cw, fx.cbh, fx.frag, it.cross, -1.0, opts)
+    return maxf(m.height - it.bp_main, 0.0)
+
+// §9.2 step 3: the flex base size (content box). `constraint` is 0 for
+// layout, 1 / 2 when the container is sized under a min-content /
+// max-content constraint (§9.9).
+private f32 flex_base(^Ctx c, ^Fx fx, i32 i, i32 constraint):
+    FItem it = fx.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    computed.Size sz = s.flex.basis.size
+    if !s.flex.basis.content:
+        if sz.kind == computed.SizeKind.Auto:
+            // flex-basis: auto uses the main size property (§7.2.3).
+            sz = s.box.width if fx.row else s.box.height
+        f32 v = -1.0
+        if fx.row:
+            f32 avail = maxf(fx.main_def - it.m_main_lo - it.m_main_hi - it.bp_main, 0.0) if fx.main_def >= 0.0 else computed.LARGE_PX
+            if !(constraint != 0 && sz.kind == computed.SizeKind.FitContent):
+                v = resolve_width(c, it.box, sz, fx.main_def, it.bp_main, bb, avail)
+        else:
+            v = resolve_height(c, sz, fx.main_def, it.bp_main, bb)
+        if v >= 0.0:
+            return v
+    // content (or auto with an auto / indefinite main size): the max-content
+    // size, or the size under the container's constraint (§9.2 step 3 C, E).
+    if fx.row:
+        return min_content(c, it.box) if constraint == 1 else max_content(c, it.box)
+    return column_content(c, fx, i)
+
+// §4.5: the used min main size; `auto` is the content-based minimum size
+// (0 for a scroll container).
+private f32 min_main_of(^Ctx c, ^Fx fx, i32 i):
+    FItem it = fx.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    computed.Size mn = s.box.min_width if fx.row else s.box.min_height
+    computed.Size pref = s.box.width if fx.row else s.box.height
+    f32 avail = maxf(fx.main_def - it.m_main_lo - it.m_main_hi - it.bp_main, 0.0) if fx.main_def >= 0.0 else computed.LARGE_PX
+    if mn.kind != computed.SizeKind.Auto:
+        f32 v = resolve_width(c, it.box, mn, fx.main_def, it.bp_main, bb, avail) if fx.row else resolve_height(c, mn, fx.main_def, it.bp_main, bb)
+        return maxf(v, 0.0)
+    if (c.out.boxes[it.box].flags & BOX_SCROLL) != 0:
+        return 0.0
+    // Content size suggestion: the min-content size, clamped by the max main size.
+    f32 content = min_content(c, it.box) if fx.row else column_content(c, fx, i, true)
+    content = minf(content, it.max_main)
+    // Specified size suggestion: a definite preferred main size.
+    if pref.kind == computed.SizeKind.Lp:
+        f32 spec = resolve_width(c, it.box, pref, fx.main_def, it.bp_main, bb, avail) if fx.row else resolve_height(c, pref, fx.main_def, it.bp_main, bb)
+        if spec >= 0.0:
+            content = minf(content, minf(spec, it.max_main))
+    return content
+
+// Base, min and hypothetical main sizes of every item (§9.2 step 3).
+private void size_items(^Ctx c, ^Fx fx, i32 constraint):
+    for i in 0..<#len(fx.items):
+        init_item(c, fx, i32(i))
+        f32 b = flex_base(c, fx, i32(i), constraint)
+        f32 mn = min_main_of(c, fx, i32(i))
+        fx.items[i].base = b
+        fx.items[i].min_main = mn
+        fx.items[i].hypo = maxf(clampf(b, mn, fx.items[i].max_main), 0.0)
+
+// ---------------------------------------------------------------------
+// Lines and flexible lengths
+
+// §9.3 step 4 for a column container with an indefinite height: its
+// content-based main size (all items on one line), clamped by min/max-height.
+private f32 auto_inner_main(^Fx fx):
+    f32 sum = 0.0
+    i32 n = 0
+    for i in 0..<#len(fx.items):
+        if active(fx, i32(i)):
+            FItem it = fx.items[i]
+            if n > 0:
+                sum += fx.gap_main
+            sum += it.hypo + outer_main_extra(it)
+            n += 1
+    return clampf(sum, fx.min_h, fx.max_h)
+
+// §9.3 step 5: collect the items into flex lines.
+private void collect_lines(^Fx fx):
+    #truncate(fx.lines, 0)
+    i32 n = i32(#len(fx.items))
+    i32 i = 0
+    for i < n:
+        FLine L
+        L.begin = i
+        f32 used = 0.0
+        i32 placed = 0
+        for i < n:
+            if !active(fx, i):
+                i += 1
+                continue
+            FItem it = fx.items[i]
+            f32 add = it.hypo + outer_main_extra(it)
+            if placed > 0:
+                add += fx.gap_main
+            if fx.multi && placed > 0 && used + add > fx.inner_main + 0.01:
+                break
+            used += add
+            placed += 1
+            i += 1
+        L.count = i - L.begin
+        fx.lines = #append(fx.lines, L)
+
+// §9.7: resolve the flexible lengths of the items of line `li`.
+private void resolve_flexible(^Fx fx, i32 li):
+    FLine L = fx.lines[li]
+    i32 e = L.begin + L.count
+    i32 n = 0
+    f32 sum_hypo = 0.0
+    for i in L.begin..<e:
+        if active(fx, i32(i)):
+            n += 1
+            sum_hypo += fx.items[i].hypo + outer_main_extra(fx.items[i])
+    if n == 0:
+        return
+    f32 avail = fx.inner_main - fx.gap_main * f32(n - 1)
+    // Step 1: grow or shrink.
+    bool grow = sum_hypo < avail
+    // Step 2: size inflexible items.
+    for i in L.begin..<e:
+        if !active(fx, i32(i)):
+            continue
+        FItem it = fx.items[i]
+        f32 factor = it.grow if grow else it.shrink
+        it.frozen = false
+        it.target = it.base
+        if factor == 0.0 || (grow && it.base > it.hypo) || (!grow && it.base < it.hypo):
+            it.frozen = true
+            it.target = it.hypo
+        fx.items[i] = it
+    // Step 3: initial free space.
+    f32 initial_free = avail
+    for i in L.begin..<e:
+        if active(fx, i32(i)):
+            FItem it = fx.items[i]
+            initial_free -= outer_main_extra(it) + (it.target if it.frozen else it.base)
+    // Step 4: loop.
+    i32 guard = 0
+    for guard < n + 2:
+        guard += 1
+        bool any = false
+        f32 free = avail
+        f32 sum_factor = 0.0
+        f32 sum_scaled = 0.0
+        for i in L.begin..<e:
+            if !active(fx, i32(i)):
+                continue
+            FItem it = fx.items[i]
+            if it.frozen:
+                free -= outer_main_extra(it) + it.target
+            else:
+                any = true
+                free -= outer_main_extra(it) + it.base
+                sum_factor += it.grow if grow else it.shrink
+                sum_scaled += it.shrink * it.base
+        if !any:
+            break
+        if sum_factor < 1.0:
+            f32 m = initial_free * sum_factor
+            if absf(m) < absf(free):
+                free = m
+        for i in L.begin..<e:
+            if !active(fx, i32(i)) || fx.items[i].frozen:
+                continue
+            FItem it = fx.items[i]
+            it.target = it.base
+            if free != 0.0:
+                if grow:
+                    if sum_factor > 0.0:
+                        it.target = it.base + free * (it.grow / sum_factor)
+                else if sum_scaled > 0.0:
+                    it.target = it.base - absf(free) * (it.shrink * it.base / sum_scaled)
+            fx.items[i] = it
+        // Fix min/max violations.
+        f32 total = 0.0
+        for i in L.begin..<e:
+            if !active(fx, i32(i)) || fx.items[i].frozen:
+                continue
+            FItem it = fx.items[i]
+            f32 cl = maxf(clampf(it.target, it.min_main, it.max_main), 0.0)
+            it.viol = cl - it.target
+            it.target = cl
+            total += it.viol
+            fx.items[i] = it
+        for i in L.begin..<e:
+            if !active(fx, i32(i)) || fx.items[i].frozen:
+                continue
+            f32 v = fx.items[i].viol
+            if absf(total) < 0.001 || (total > 0.0 && v > 0.0) || (total < 0.0 && v < 0.0):
+                fx.items[i].frozen = true
+    for i in L.begin..<e:
+        if active(fx, i32(i)):
+            fx.items[i].main = fx.items[i].target
+
+// §9.4 step 7: the hypothetical cross size of each item of a row container,
+// from laying it out at its used main size.
+private void hypothetical_cross(^Ctx c, ^Fx fx):
+    for i in 0..<#len(fx.items):
+        if !active(fx, i32(i)):
+            continue
+        FItem it = fx.items[i]
+        if fx.row:
+            Measured m = measure(c, it.box, fx.cw, fx.cbh, fx.frag, it.main, -1.0, 0)
+            it.cross = maxf(m.height - it.bp_cross, 0.0)
+            it.first_bl = m.first_baseline
+            it.last_bl = m.last_baseline
+        it.stretched = false
+        fx.items[i] = it
+
+// Whether an item takes part in baseline alignment (§8.3, §9.4 step 8).
+private bool in_baseline_group(^Fx fx, FItem it, bool last):
+    if !fx.row || it.auto_cross_lo || it.auto_cross_hi:
+        return false
+    return it.align == (AL_BASELINE_LAST if last else AL_BASELINE_FIRST)
+
+// The distance from an item's margin-box top to its first (or last)
+// baseline; with none, one is synthesized from the border box's bottom
+// edge (Box Alignment 3 §9.1).
+private f32 baseline_from_top(FItem it, bool last):
+    f32 b = it.last_bl if last else it.first_bl
+    if b == NO_BASELINE:
+        b = it.bp_cross + it.cross
+    return it.m_cross_lo + b
+
+// §9.4 step 8: the cross size of each line (and its baseline groups).
+private void line_cross_sizes(^Fx fx):
+    for li in 0..<#len(fx.lines):
+        FLine L = fx.lines[li]
+        f32 best = 0.0
+        L.asc = 0.0
+        L.desc = 0.0
+        L.last_above = 0.0
+        L.last_below = 0.0
+        L.has_first = false
+        L.has_last = false
+        f32 strut = 0.0
+        for i in L.begin..<L.begin + L.count:
+            FItem it = fx.items[i]
+            if !active(fx, i32(i)):
+                strut = maxf(strut, it.strut)
+                continue
+            f32 outer = outer_cross_of(it)
+            if in_baseline_group(fx, it, false):
+                f32 a = baseline_from_top(it, false)
+                L.asc = maxf(L.asc, a)
+                L.desc = maxf(L.desc, outer - a)
+                L.has_first = true
+            else if in_baseline_group(fx, it, true):
+                f32 a2 = baseline_from_top(it, true)
+                L.last_above = maxf(L.last_above, a2)
+                L.last_below = maxf(L.last_below, outer - a2)
+                L.has_last = true
+            else:
+                best = maxf(best, outer)
+        best = maxf(best, L.asc + L.desc)
+        best = maxf(best, L.last_above + L.last_below)
+        if !fx.multi && fx.cross_def >= 0.0:
+            best = fx.cross_def
+        else if !fx.multi && fx.row:
+            // §9.4 step 15: a single line's cross size is clamped by the container's min/max cross size.
+            best = clampf(best, fx.min_h, fx.max_h)
+        // §4.4: a line is at least as large as the struts of its collapsed items.
+        L.cross = maxf(best, strut)
+        fx.lines[li] = L
+
+// §9.2–§9.4 up to the line cross sizes: one round of the algorithm.
+private void run_lines(^Ctx c, ^Fx fx):
+    if fx.main_def >= 0.0:
+        fx.inner_main = fx.main_def
+    else:
+        fx.inner_main = auto_inner_main(fx)
+    collect_lines(fx)
+    for li in 0..<#len(fx.lines):
+        resolve_flexible(fx, i32(li))
+    hypothetical_cross(c, fx)
+    line_cross_sizes(fx)
+
+// ---------------------------------------------------------------------
+// Layout
+
+// STUB replaced: Flexbox 1 §9. Lays out the items of flex container `box`
+// (content width `cw`, definite content height `cbh` or -1, the container's
+// min/max content heights `min_h` / `max_h` for an indefinite height) in
+// its fragment `frag`, whose content box is at (ox, oy). Answers the
+// content height (the inner main size of a column container, the inner
+// cross size of a row one) and the container's baselines (§8.5) relative
+// to `frag`'s border-box top. Absolutely positioned children go to
+// `defer_positioned`, with their static position from `flex_static_position` (§4.1).
+FlowResult layout_flex(^Ctx c, i32 box, i32 frag, f32 cw, f32 cbh, f32 ox, f32 oy, f32 min_h = 0.0, f32 max_h = 33554428.0):
+    Fx fx
+    fx.frag = frag
+    fx.cw = cw
+    fx.cbh = cbh
+    fx.min_h = min_h
+    fx.max_h = max_h
+    init_axes(c, &fx, box)
+    gather_items(c, &fx)
+    size_items(c, &fx, 0)
+    // §4.4: with collapsed items, a first round finds their struts.
+    bool any_collapsed = false
+    for i in 0..<#len(fx.items):
+        if fx.items[i].collapsed:
+            any_collapsed = true
+    if any_collapsed:
+        run_lines(c, &fx)
+        for li in 0..<#len(fx.lines):
+            FLine L = fx.lines[li]
+            for i in L.begin..<L.begin + L.count:
+                fx.items[i].strut = L.cross
+        fx.strut_round = true
+    run_lines(c, &fx)
+    // §9.4 step 15 (used early): the container's inner cross size.
+    i32 nl = i32(#len(fx.lines))
+    if fx.cross_def >= 0.0:
+        fx.inner_cross = fx.cross_def
+    else:
+        f32 sum = 0.0
+        for li in 0..<nl:
+            sum += fx.lines[li].cross
+        if nl > 1:
+            sum += fx.gap_cross * f32(nl - 1)
+        fx.inner_cross = clampf(sum, fx.min_h, fx.max_h)
+    place_lines(c, &fx)
+    stretch_items(&fx)
+    align_main(c, &fx)
+    align_cross(&fx)
+    // Final layout, in order-modified document order (the painting order, §5.4).
+    i32 nitems = 0
+    for i in 0..<#len(fx.items):
+        if !active(&fx, i32(i)):
+            continue
+        nitems += 1
+        FItem it = fx.items[i]
+        f32 fcw = it.main if fx.row else it.cross
+        f32 fch = -1.0
+        if !fx.row:
+            fch = it.main
+        else if it.stretched:
+            fch = it.cross
+        BlockResult r = layout_block(c, it.box, cw, cbh, frag, fcw, 0, fch)
+        place(c, r, ox + it.x, oy + it.y)
+        if fx.row:
+            c.out.fragments[r.frag].margin = base.Edges(it.m_cross_lo, it.m_main_hi, it.m_cross_hi, it.m_main_lo)
+        else:
+            c.out.fragments[r.frag].margin = base.Edges(it.m_main_lo, it.m_cross_hi, it.m_main_hi, it.m_cross_lo)
+        fx.items[i].bw = r.width
+        fx.items[i].bh = r.height
+        fx.items[i].fin_first = r.first_baseline
+        fx.items[i].fin_last = r.last_baseline
+    FlowResult res
+    res.at_top = nitems == 0
+    res.y = fx.inner_cross if fx.row else fx.inner_main
+    (f32 fb, f32 lb) = container_baselines(&fx)
+    res.first_baseline = (oy + fb) if fb != NO_BASELINE else NO_BASELINE
+    res.last_baseline = (oy + lb) if lb != NO_BASELINE else NO_BASELINE
+    // §4.1: absolutely positioned children at their static position.
+    f32 content_h = fx.inner_cross if fx.row else fx.inner_main
+    i32 ch = c.out.boxes[box].first_child
+    for ch >= 0:
+        Box cb = c.out.boxes[ch]
+        if (cb.flags & BOX_OUT_OF_FLOW) != 0:
+            // The static position needs its used size: positioned.dado calls
+            // flex_static_position once the containing block is known.
+            defer_positioned(c, ch, frag, StaticKind.Flex, base.Rect(ox, oy, cw, content_h), box)
+        ch = cb.next_sibling
+    return res
+
+// §9.4 steps 9 and 15, §8.4: align-content stretches and places the lines
+// (a single-line container's line fills it: align-content has no effect on
+// it, Flexbox 1 §8.4).
+private void place_lines(^Ctx c, ^Fx fx):
+    i32 nl = i32(#len(fx.lines))
+    if nl == 0:
+        return
+    if !fx.multi:
+        fx.lines[0].pos = 0.0
+        fx.lines[0].cross = fx.inner_cross
+        return
+    computed.ComputedStyle s = st(c, c.out.boxes[fx.box].style)
+    computed.AlignValue ac = s.flex.align_content
+    f32 total = fx.gap_cross * f32(nl - 1)
+    for li in 0..<nl:
+        total += fx.lines[li].cross
+    f32 free = fx.inner_cross - total
+    bool stretch = ac.keyword == computed.AlignKeyword.Normal || ac.keyword == computed.AlignKeyword.Stretch
+    if stretch && free > 0.0:
+        for li in 0..<nl:
+            fx.lines[li].cross += free / f32(nl)
+        free = 0.0
+    (f32 lead, f32 between) = distribute(ac, free, nl, fx.cross_rev, !fx.row)
+    f32 at = lead
+    for li in 0..<nl:
+        f32 size = fx.lines[li].cross
+        fx.lines[li].pos = fx.inner_cross - at - size if fx.cross_rev else at
+        at += size + fx.gap_cross + between
+
+// §9.4 step 11: `align-self: stretch` items with an auto cross size and no
+// auto cross margins get the line's cross size (clamped by min/max).
+private void stretch_items(^Fx fx):
+    for li in 0..<#len(fx.lines):
+        FLine L = fx.lines[li]
+        for i in L.begin..<L.begin + L.count:
+            if !active(fx, i32(i)):
+                continue
+            FItem it = fx.items[i]
+            if it.align == AL_STRETCH && it.cross_auto && !it.auto_cross_lo && !it.auto_cross_hi:
+                f32 v = L.cross - it.m_cross_lo - it.m_cross_hi - it.bp_cross
+                it.cross = maxf(clampf(v, it.min_cross, it.max_cross), 0.0)
+                it.stretched = true
+                fx.items[i] = it
+
+// §9.5: main-axis auto margins, then justify-content, per line; sets each
+// item's main-axis border-box position.
+private void align_main(^Ctx c, ^Fx fx):
+    computed.ComputedStyle s = st(c, c.out.boxes[fx.box].style)
+    for li in 0..<#len(fx.lines):
+        FLine L = fx.lines[li]
+        i32 e = L.begin + L.count
+        i32 n = 0
+        i32 autos = 0
+        f32 used = 0.0
+        for i in L.begin..<e:
+            if !active(fx, i32(i)):
+                continue
+            FItem it = fx.items[i]
+            n += 1
+            used += it.main + outer_main_extra(it)
+            if it.auto_main_lo:
+                autos += 1
+            if it.auto_main_hi:
+                autos += 1
+        if n == 0:
+            continue
+        f32 free = fx.inner_main - used - fx.gap_main * f32(n - 1)
+        if free > 0.0 && autos > 0:
+            f32 share = free / f32(autos)
+            for i in L.begin..<e:
+                if !active(fx, i32(i)):
+                    continue
+                if fx.items[i].auto_main_lo:
+                    fx.items[i].m_main_lo = share
+                if fx.items[i].auto_main_hi:
+                    fx.items[i].m_main_hi = share
+            free = 0.0
+        (f32 lead, f32 between) = distribute(s.flex.justify_content, free, n, fx.main_rev, fx.row)
+        f32 at = lead
+        for i in L.begin..<e:
+            if !active(fx, i32(i)):
+                continue
+            FItem it = fx.items[i]
+            f32 outer = it.main + outer_main_extra(it)
+            f32 low = fx.inner_main - at - outer if fx.main_rev else at
+            f32 p = low + it.m_main_lo
+            if fx.row:
+                fx.items[i].x = p
+            else:
+                fx.items[i].y = p
+            at += outer + fx.gap_main + between
+
+// §9.6: cross-axis auto margins and align-self, per item; sets each item's
+// cross-axis border-box position.
+private void align_cross(^Fx fx):
+    for li in 0..<#len(fx.lines):
+        FLine L = fx.lines[li]
+        for i in L.begin..<L.begin + L.count:
+            if !active(fx, i32(i)):
+                continue
+            FItem it = fx.items[i]
+            f32 outer = outer_cross_of(it)
+            f32 off = 0.0
+            if it.auto_cross_lo || it.auto_cross_hi:
+                f32 free = L.cross - outer
+                if free > 0.0:
+                    if it.auto_cross_lo && it.auto_cross_hi:
+                        it.m_cross_lo = free / 2.0
+                        it.m_cross_hi = free / 2.0
+                    else if it.auto_cross_lo:
+                        it.m_cross_lo = free
+                    else:
+                        it.m_cross_hi = free
+            else if in_baseline_group(fx, it, false):
+                off = L.asc - baseline_from_top(it, false)
+            else if in_baseline_group(fx, it, true):
+                off = L.cross - L.last_below - baseline_from_top(it, true)
+            else:
+                off = cross_offset(it.align, it.safe, L.cross, outer, fx.cross_rev)
+            f32 p = L.pos + off + it.m_cross_lo
+            if fx.row:
+                it.y = p
+            else:
+                it.x = p
+            fx.items[i] = it
+
+// §8.5: the container's first and last baselines (relative to its content
+// box top), or NO_BASELINE when it has no items.
+private (f32 first, f32 last) container_baselines(^Fx fx):
+    i32 nl = i32(#len(fx.lines))
+    f32 first = NO_BASELINE
+    f32 last = NO_BASELINE
+    if nl == 0:
+        return (first, last)
+    if fx.row:
+        FLine L0 = fx.lines[0]
+        if L0.has_first:
+            first = L0.pos + L0.asc
+        FLine Ln = fx.lines[nl - 1]
+        if Ln.has_last:
+            last = Ln.pos + Ln.cross - Ln.last_below
+    if first == NO_BASELINE:
+        // The startmost item of the first line.
+        for li in 0..<nl:
+            FLine L = fx.lines[li]
+            i32 k = first_active(fx, L)
+            if k >= 0:
+                FItem it = fx.items[k]
+                first = it.y + (it.fin_first if it.fin_first != NO_BASELINE else it.bh)
+                break
+    if last == NO_BASELINE:
+        // The endmost item of the last line.
+        i32 lj = nl - 1
+        for lj >= 0:
+            FLine Lb = fx.lines[lj]
+            i32 kb = last_active(fx, Lb)
+            if kb >= 0:
+                FItem ib = fx.items[kb]
+                last = ib.y + (ib.fin_last if ib.fin_last != NO_BASELINE else ib.bh)
+                break
+            lj -= 1
+    return (first, last)
+
+private i32 first_active(^Fx fx, FLine L):
+    for i in L.begin..<L.begin + L.count:
+        if active(fx, i32(i)):
+            return i32(i)
+    return -1
+
+private i32 last_active(^Fx fx, FLine L):
+    i32 i = L.begin + L.count - 1
+    for i >= L.begin:
+        if active(fx, i):
+            return i
+        i -= 1
+    return -1
+
+// Flexbox 1 §4.1: the static position of absolutely positioned child
+// `child` of flex container `box`, whose margin box is `outer_w` × `outer_h`:
+// where its margin box's top-left corner goes, relative to the container's
+// content box (`cw` × `ch`), were it the sole flex item, with both boxes at
+// those fixed sizes. justify-content places it in the main axis (distribution
+// values use their fallback), align-self in the cross axis (stretch and
+// normal behave as flex-start, baseline as its fallback).
+(f32 x, f32 y) flex_static_position(^Ctx c, i32 box, i32 child, f32 outer_w, f32 outer_h, f32 cw, f32 ch):
+    computed.ComputedStyle s = st(c, c.out.boxes[box].style)
+    computed.FlexDirection d = s.flex.direction
+    bool row = d == computed.FlexDirection.Row || d == computed.FlexDirection.RowReverse
+    bool main_rev = d == computed.FlexDirection.RowReverse || d == computed.FlexDirection.ColumnReverse
+    bool cross_rev = s.flex.wrap == computed.FlexWrap.WrapReverse
+    f32 main_size = cw if row else ch
+    f32 main_outer = outer_w if row else outer_h
+    f32 cross_size = ch if row else cw
+    f32 cross_outer = outer_h if row else outer_w
+    (f32 lead, _) = distribute(s.flex.justify_content, main_size - main_outer, 1, main_rev, row)
+    f32 mp = main_size - lead - main_outer if main_rev else lead
+    (i32 al, bool safe) = item_align(c, c.out.boxes[box].style, c.out.boxes[child].style, false)
+    if al == AL_BASELINE_FIRST || al == AL_BASELINE_LAST:
+        al = AL_FLEX_START
+    f32 cp = cross_offset(al, safe, cross_size, cross_outer, cross_rev)
+    if row:
+        return (mp, cp)
+    return (cp, mp)
+
+// ---------------------------------------------------------------------
+// Intrinsic sizes (§9.9)
+
+// STUB replaced: the min-content (`min`) or max-content inline size of flex
+// container `box`'s content box (Flexbox 1 §9.9). A row container's is its
+// intrinsic main size (§9.9.1, with the item contributions of §9.9.3); a
+// column container's is its intrinsic cross size (§9.9.2): the largest
+// contribution of its items.
+f32 flex_intrinsic(^Ctx c, i32 box, bool min):
+    Fx fx
+    fx.frag = -1
+    fx.cw = -1.0
+    fx.cbh = -1.0
+    fx.min_h = 0.0
+    fx.max_h = computed.LARGE_PX
+    init_axes(c, &fx, box)
+    gather_items(c, &fx)
+    // Collapsed items take no main space (§4.4); they are left out.
+    i32 n = i32(#len(fx.items))
+    if !fx.row || (fx.multi && min):
+        f32 best = 0.0
+        for i in 0..<n:
+            computed.ComputedStyle s = st(c, fx.items[i].style)
+            if s.text.visibility == computed.Visibility.Collapse:
+                continue
+            if fx.row:
+                size_items_one(c, &fx, i32(i), 1)
+                best = maxf(best, item_contribution(c, &fx, i32(i), true))
+            else:
+                best = maxf(best, contribution(c, fx.items[i].box, min))
+        return best
+    // §9.9.1: the desired flex fraction of each item, all on one line.
+    f32 chosen = -computed.LARGE_PX
+    f32 sum_grow = 0.0
+    f32 sum_shrink = 0.0
+    i32 used = 0
+    for i in 0..<n:
+        size_items_one(c, &fx, i32(i), 1 if min else 2)
+        FItem it = fx.items[i]
+        if it.collapsed:
+            continue
+        used += 1
+        f32 contrib = item_contribution(c, &fx, i32(i), min)
+        f32 diff = contrib - (it.base + outer_main_extra(it))
+        f32 frac = 0.0
+        if diff > 0.0:
+            frac = diff / it.grow if it.grow >= 1.0 else diff * it.grow
+        else if diff < 0.0:
+            f32 scaled = it.shrink * it.base
+            frac = diff / scaled if scaled > 0.0 else -computed.LARGE_PX
+        chosen = maxf(chosen, frac)
+        sum_grow += it.grow
+        sum_shrink += it.shrink
+    if used == 0:
+        return 0.0
+    if chosen > 0.0 && sum_grow < 1.0 && sum_grow > 0.0:
+        chosen = chosen / sum_grow
+    else if chosen < 0.0 && sum_shrink < 1.0:
+        chosen = chosen * sum_shrink
+    f32 total = fx.gap_main * f32(used - 1)
+    for i in 0..<n:
+        FItem it = fx.items[i]
+        if it.collapsed:
+            continue
+        f32 size = it.base
+        if chosen > 0.0:
+            size += it.grow * chosen
+        else if chosen < 0.0 && chosen > -computed.LARGE_PX:
+            size += it.shrink * it.base * chosen
+        size = maxf(clampf(size, it.min_main, it.max_main), 0.0)
+        total += size + outer_main_extra(it)
+    return total
+
+// Sizes one item of `fx` (as size_items does for all).
+private void size_items_one(^Ctx c, ^Fx fx, i32 i, i32 constraint):
+    init_item(c, fx, i)
+    f32 b = flex_base(c, fx, i, constraint)
+    f32 mn = min_main_of(c, fx, i)
+    fx.items[i].base = b
+    fx.items[i].min_main = mn
+    fx.items[i].hypo = maxf(clampf(b, mn, fx.items[i].max_main), 0.0)
+
+// §9.9.3: an item's outer main-size min-content (`min`) or max-content
+// contribution: the larger of its min-/max-content size and its preferred
+// size if definite, clamped by the flex base size as a maximum when it
+// cannot grow and as a minimum when it cannot shrink, then by its min/max
+// main size.
+private f32 item_contribution(^Ctx c, ^Fx fx, i32 i, bool min):
+    FItem it = fx.items[i]
+    computed.ComputedStyle s = st(c, it.style)
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    f32 v = min_content(c, it.box) if min else max_content(c, it.box)
+    f32 pref = resolve_width(c, it.box, s.box.width, -1.0, it.bp_main, bb, v)
+    if pref >= 0.0:
+        v = maxf(v, pref)
+    if it.grow == 0.0:
+        v = minf(v, it.base)
+    if it.shrink == 0.0:
+        v = maxf(v, it.base)
+    v = maxf(clampf(v, it.min_main, it.max_main), 0.0)
+    return v + outer_main_extra(it)

@@ -1,0 +1,322 @@
+// Segments (sokol_gp recordings closed into render passes), the painting
+// primitives, the clip stack's scissor and layers.
+package sokol_backend
+
+import "core:math"
+import "vendor:sokol/sokol_gfx"
+import "vendor:sokol/sokol_gp"
+import "vendor:veneer/base"
+
+// A colour as bytes, premultiplied by its alpha (everything here is drawn
+// with premultiplied blending).
+type Rgba8:
+    u8 r
+    u8 g
+    u8 b
+    u8 a
+
+// `c` premultiplied, as bytes.
+Rgba8 premul(base.Color c):
+    f32 a = c.a
+    if a < 0.0:
+        a = 0.0
+    if a > 1.0:
+        a = 1.0
+    return Rgba8(base.to_byte(c.r * a), base.to_byte(c.g * a), base.to_byte(c.b * a), base.to_byte(a))
+
+// sokol_gp's colour, set so that its float → byte truncation lands on `c`.
+private void set_color(Rgba8 c):
+    sokol_gp.sgp_set_color((f32(c.r) + 0.5) / 255.0, (f32(c.g) + 0.5) / 255.0, (f32(c.b) + 0.5) / 255.0, (f32(c.a) + 0.5) / 255.0)
+
+// CSS px (the innermost transform level's local space) → target px.
+base.Rect to_device(^SokolBackend b, base.Rect r):
+    f32 s = device_scale(b)
+    return base.Rect((r.x - b.view_x) * s, (r.y - b.view_y) * s, r.w * s, r.h * s)
+
+// ── segments ────────────────────────────────────────────────────────────────
+
+// Target codes at and above this are kept transform layers (transform.dado).
+const i32 CACHE_TARGET = 1048576
+
+// A pointer to target `t` (-1: the frame, a kept layer from CACHE_TARGET,
+// else a layer target).
+private ^Target target_ptr(^SokolBackend b, i32 t):
+    if t < 0:
+        return &b.frame
+    if t >= CACHE_TARGET:
+        return &b.tcache[t - CACHE_TARGET].target
+    return &b.layer_targets[t]
+
+// End the commit window: sg_commit, after which every image may be updated
+// once more and sokol_gp's vertex buffer starts again from its beginning.
+void commit(^SokolBackend b):
+    sokol_gfx.sg_commit()
+    b.commits += 1
+    b.window_vertices = 0
+
+// Start recording a segment for target `t`.
+void seg_begin(^SokolBackend b, i32 t):
+    ^Target tp = target_ptr(b, t)
+    sokol_gp.sgp_begin(tp^.w if tp^.w > 0 else b.width, tp^.h if tp^.h > 0 else b.height)
+    sokol_gp.sgp_set_blend_mode(sokol_gp.sgp_blend_mode.SGP_BLENDMODE_BLEND_PREMULTIPLIED)
+    b.seg_open = true
+    b.seg_target = t
+    b.seg_vertices = 0
+    b.seg_commands = 0
+    apply_scissor(b)
+
+// Close the open segment into a render pass on its target: the first pass on
+// a target in a frame clears it (the frame to its background, a layer to
+// transparent), later ones load it. Dirty atlases are uploaded first.
+void seg_close(^SokolBackend b):
+    if !b.seg_open:
+        return
+    if b.window_vertices + i64(b.seg_vertices) > i64(b.opt.max_vertices):
+        commit(b)
+    upload_atlases(b)
+    ^Target t = target_ptr(b, b.seg_target)
+    sokol_gfx.sg_pass p
+    if t^.cleared:
+        p.action.colors[0].load_action = sokol_gfx.sg_load_action.SG_LOADACTION_LOAD
+    else:
+        p.action.colors[0].load_action = sokol_gfx.sg_load_action.SG_LOADACTION_CLEAR
+        if b.seg_target < 0:
+            p.action.colors[0].clear_value = b.clear
+        else:
+            p.action.colors[0].clear_value = sokol_gfx.sg_color(0.0, 0.0, 0.0, 0.0)
+    p.attachments.colors[0] = t^.att
+    sokol_gfx.sg_begin_pass(&p)
+    sokol_gp.sgp_flush()
+    sokol_gp.sgp_end()
+    sokol_gfx.sg_end_pass()
+    t^.cleared = true
+    b.window_vertices += i64(b.seg_vertices)
+    b.seg_open = false
+
+// Make room for one draw of `verts` vertices in the open segment, closing it
+// and opening another on the same target when sokol_gp's budgets would
+// overflow. False when nothing can be drawn (no frame is open).
+bool ensure_room(^SokolBackend b, i32 verts):
+    if !b.in_frame || !b.seg_open:
+        return false
+    if b.seg_vertices + verts > b.opt.max_vertices || b.seg_commands + 2 > b.opt.max_commands:
+        i32 t = b.seg_target
+        seg_close(b)
+        seg_begin(b, t)
+    b.seg_vertices += verts
+    b.seg_commands += 1
+    return true
+
+// Set sokol_gp's scissor to the clip stack's top (or none).
+void apply_scissor(^SokolBackend b):
+    if !b.seg_open:
+        return
+    if !clip_active(&b.clips):
+        sokol_gp.sgp_reset_scissor()
+    else:
+        (i32 x, i32 y, i32 w, i32 h) = scissor_of(clip_current(&b.clips), f32(b.width), f32(b.height))
+        sokol_gp.sgp_scissor(x, y, w, h)
+    b.seg_commands += 1
+
+// Whether device rectangle `d` misses the current clip entirely.
+private bool clipped_out(^SokolBackend b, base.Rect d):
+    return base.is_empty(base.intersect(d, clip_current(&b.clips)))
+
+void clip_push(^SokolBackend b, base.Rect r):
+    clip_stack_push(&b.clips, to_device(b, r))
+    apply_scissor(b)
+
+void clip_pop(^SokolBackend b):
+    clip_stack_pop(&b.clips)
+    apply_scissor(b)
+
+// ── primitives ──────────────────────────────────────────────────────────────
+
+void paint_rect(^SokolBackend b, base.Rect r, base.Color c):
+    if !b.in_frame || c.a <= 0.0:
+        return
+    base.Rect d = to_device(b, r)
+    if base.is_empty(d) || clipped_out(b, d):
+        return
+    if !ensure_room(b, 6):
+        return
+    set_color(premul(c))
+    sokol_gp.sgp_draw_filled_rect(d.x, d.y, d.w, d.h)
+
+// A rect already in device px.
+void paint_device_rect(^SokolBackend b, base.Rect d, base.Color c):
+    if !b.in_frame || c.a <= 0.0:
+        return
+    if base.is_empty(d) || clipped_out(b, d):
+        return
+    if !ensure_room(b, 6):
+        return
+    set_color(premul(c))
+    sokol_gp.sgp_draw_filled_rect(d.x, d.y, d.w, d.h)
+
+// Draw the convex polygon in `poly` (device px) as a triangle fan.
+private void draw_poly(^SokolBackend b, Rgba8 col):
+    i64 n = #len(b.poly)
+    if n < 3:
+        return
+    f32 x0 = b.poly[0].x
+    f32 y0 = b.poly[0].y
+    f32 x1 = x0
+    f32 y1 = y0
+    for p in b.poly:
+        x0 = p.x if p.x < x0 else x0
+        y0 = p.y if p.y < y0 else y0
+        x1 = p.x if p.x > x1 else x1
+        y1 = p.y if p.y > y1 else y1
+    if clipped_out(b, base.Rect(x0, y0, x1 - x0, y1 - y0)):
+        return
+    if !ensure_room(b, i32(n - 2) * 3):
+        return
+    set_color(col)
+    base.Point v0 = b.poly[0]
+    for i in 1..<(n - 1):
+        base.Point v1 = b.poly[i]
+        base.Point v2 = b.poly[i + 1]
+        sokol_gp.sgp_draw_filled_triangle(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y)
+
+void paint_quad(^SokolBackend b, base.Point p0, base.Point p1, base.Point p2, base.Point p3, base.Color c):
+    if !b.in_frame || c.a <= 0.0:
+        return
+    f32 s = device_scale(b)
+    f32 vx = b.view_x
+    f32 vy = b.view_y
+    using #heap:
+        #truncate(b.poly, 0)
+        b.poly = #append(b.poly, base.Point((p0.x - vx) * s, (p0.y - vy) * s))
+        b.poly = #append(b.poly, base.Point((p1.x - vx) * s, (p1.y - vy) * s))
+        b.poly = #append(b.poly, base.Point((p2.x - vx) * s, (p2.y - vy) * s))
+        b.poly = #append(b.poly, base.Point((p3.x - vx) * s, (p3.y - vy) * s))
+    draw_poly(b, premul(c))
+
+// Draw `src` of the texture behind `view` into `dst` (device px), tinted
+// with premultiplied `tint`; then back to sokol_gp's white texture.
+void draw_textured(^SokolBackend b, sokol_gfx.sg_view tv, base.Rect src, base.Rect dst, Rgba8 tint):
+    if clipped_out(b, dst) || !ensure_room(b, 6):
+        return
+    sokol_gp.sgp_set_view(0, tv)
+    set_color(tint)
+    sokol_gp.sgp_draw_textured_rect(0, sokol_gp.sgp_rect(dst.x, dst.y, dst.w, dst.h), sokol_gp.sgp_rect(src.x, src.y, src.w, src.h))
+    sokol_gp.sgp_reset_view(0)
+
+// The largest ellipse drawn from a coverage mask, device px per side.
+private const f32 SMOOTH_MAX = 128.0
+
+private i32 quarter(f32 v):
+    return i32(math.down(f64(v) * 4.0 + 0.5))
+
+void paint_ellipse(^SokolBackend b, base.Rect bounds, base.Color c):
+    if !b.in_frame || c.a <= 0.0:
+        return
+    base.Rect d = to_device(b, bounds)
+    if d.w <= 0.0 || d.h <= 0.0:
+        return
+    Rgba8 col = premul(c)
+    if b.opt.smooth_ellipses && d.w <= SMOOTH_MAX && d.h <= SMOOTH_MAX && b.ellipse_count < 4096:
+        f32 ix = f32(math.down(f64(d.x)))
+        f32 iy = f32(math.down(f64(d.y)))
+        i32 fx = quarter(d.x - ix)
+        i32 fy = quarter(d.y - iy)
+        if fx >= 4:
+            ix += 1.0
+            fx = 0
+        if fy >= 4:
+            iy += 1.0
+            fy = 0
+        i32 si = ellipse_slot(b, quarter(d.w), quarter(d.h), fx, fy)
+        GlyphSlot sl = b.slots[si]
+        if sl.atlas >= 0:
+            draw_textured(b, b.atlases[sl.atlas].texview, base.Rect(f32(sl.x), f32(sl.y), f32(sl.w), f32(sl.h)), base.Rect(ix, iy, f32(sl.w), f32(sl.h)), col)
+        return
+    // A polygon: about one segment per 2 px of perimeter.
+    f32 rx = d.w / 2.0
+    f32 ry = d.h / 2.0
+    f32 cx = d.x + rx
+    f32 cy = d.y + ry
+    f32 per = 3.2 * (rx + ry)
+    i32 n = i32(per / 2.0)
+    if n < 16:
+        n = 16
+    if n > 256:
+        n = 256
+    using #heap:
+        #truncate(b.poly, 0)
+        for i in 0..<n:
+            f64 t = f64(i) * math.TAU / f64(n)
+            b.poly = #append(b.poly, base.Point(cx + rx * f32(math.cosine(t)), cy + ry * f32(math.sine(t))))
+    draw_poly(b, col)
+
+// ── layers ──────────────────────────────────────────────────────────────────
+
+// The target drawing goes to now: the innermost open layer's, or -1 (the frame).
+i32 current_target(^SokolBackend b):
+    i64 n = #len(b.layers)
+    for i in 0..<n:
+        i32 rt = b.layers[n - 1 - i].rt
+        if rt >= 0:
+            if b.layers[n - 1 - i].cache:
+                return CACHE_TARGET + rt
+            return rt
+    return -1
+
+i32 acquire_layer(^SokolBackend b):
+    for i in 0..<i32(#len(b.layer_targets)):
+        if !b.layer_busy[i]:
+            b.layer_busy[i] = true
+            return i
+    using #heap:
+        b.layer_targets = #append(b.layer_targets, make_target(b.width, b.height))
+        b.layer_busy = #append(b.layer_busy, true)
+    return i32(#len(b.layer_targets)) - 1
+
+// Draw target image `view` (frame-sized) over the open segment with opacity
+// `o`, v flipped where rendered images read upside down; only the part
+// inside the current clip (whole pixels), where a layer can hold anything,
+// so a layer under a small clip (a partial repaint) blends a small rect.
+private void composite(^SokolBackend b, sokol_gfx.sg_view tv, f32 o):
+    u8 a = base.to_byte(o)
+    f32 h = f32(b.height)
+    base.Rect d = base.intersect(clip_current(&b.clips), base.Rect(0.0, 0.0, f32(b.width), h))
+    if base.is_empty(d):
+        return
+    base.Rect src = base.Rect(d.x, h - d.y, d.w, 0.0 - d.h) if b.flip_v else d
+    if !ensure_room(b, 6):
+        return
+    sokol_gp.sgp_set_view(0, tv)
+    set_color(Rgba8(a, a, a, a))
+    sokol_gp.sgp_draw_textured_rect(0, sokol_gp.sgp_rect(d.x, d.y, d.w, d.h), sokol_gp.sgp_rect(src.x, src.y, src.w, src.h))
+    sokol_gp.sgp_reset_view(0)
+
+void layer_push(^SokolBackend b, f32 opacity):
+    f32 o = opacity
+    if o < 0.0:
+        o = 0.0
+    if !b.in_frame || o >= 1.0:
+        using #heap:
+            b.layers = #append(b.layers, Layer(-1, 1.0, false))
+        return
+    i32 rt = acquire_layer(b)
+    seg_close(b)
+    using #heap:
+        b.layers = #append(b.layers, Layer(rt, o, false))
+    b.layer_targets[rt].cleared = false
+    seg_begin(b, rt)
+
+void layer_pop(^SokolBackend b):
+    i64 n = #len(b.layers)
+    if n == 0:
+        return
+    Layer l = b.layers[n - 1]
+    #truncate(b.layers, n - 1)
+    if l.rt < 0:
+        return
+    seg_close(b)
+    seg_begin(b, current_target(b))
+    composite(b, b.layer_targets[l.rt].tex, l.opacity)
+    // Reusable: a later push_layer closes this segment (and so runs the
+    // composite) before it renders into the target again.
+    b.layer_busy[l.rt] = false

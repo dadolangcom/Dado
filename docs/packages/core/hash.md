@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:hash
 
 core:hash — hashes over bytes: the SHA family and HMAC for digests,
@@ -92,47 +92,47 @@ A key, seed or running hash always comes first.
 * `const u32 FNV1A32_OFFSET = 0x811c9dc5` — FNV-1a's 32-bit offset basis: the hash of no bytes, and where a running…
 * `const u64 FNV1A64_OFFSET = 0xcbf29ce484222325` — FNV-1a's 64-bit offset basis: the hash of no bytes, and where a running…
 * `u32 fnv1a32([]u8 data)` — The 32-bit FNV-1a of `data`.
-* `u32 fnv1a32_text(string8 text)` — The 32-bit FNV-1a of the bytes of `text`.
+* `u32 fnv1a32_text([]const char8 text)` — The 32-bit FNV-1a of the bytes of `text`.
 * `u32 fnv1a32_update(u32 h, []u8 data)` — `h` carried on over `data`: `fnv1a32_update(fnv1a32(a), b)` is the hash…
 * `u64 fnv1a64([]u8 data)` — The 64-bit FNV-1a of `data`.
-* `u64 fnv1a64_text(string8 text)` — The 64-bit FNV-1a of the bytes of `text`.
+* `u64 fnv1a64_text([]const char8 text)` — The 64-bit FNV-1a of the bytes of `text`.
 * `u64 fnv1a64_update(u64 h, []u8 data)` — `h` carried on over `data`: `fnv1a64_update(fnv1a64(a), b)` is the hash…
 * `u32 crc32([]u8 data)` — The CRC-32 of `data`: the reflected polynomial `0xEDB88320` that zlib,…
-* `u32 crc32_text(string8 text)` — The CRC-32 of the bytes of `text`.
+* `u32 crc32_text([]const char8 text)` — The CRC-32 of the bytes of `text`.
 * `u32 crc32_update(u32 crc, []u8 data)` — `crc` carried on over `data`, as zlib's `crc32(crc, buf, len)`: start…
 * `u64 combine64(u64 seed, u64 value)` — `seed` mixed with `value`, for hashing a record from its fields' hashes:
 * `u64 siphash24([16]u8 key, []u8 data)` — SipHash-2-4 of `data` under a 16-byte `key`, as the reference…
-* `u64 siphash24_text([16]u8 key, string8 text)` — SipHash-2-4 of the bytes of `text` under `key`.
+* `u64 siphash24_text([16]u8 key, []const char8 text)` — SipHash-2-4 of the bytes of `text` under `key`.
 * `u64 xxh64(u64 seed, []u8 data)` — xxHash's XXH64 of `data` with `seed` (0 for the plain hash): fast,…
-* `u64 xxh64_text(u64 seed, string8 text)` — XXH64 of the bytes of `text` with `seed`.
+* `u64 xxh64_text(u64 seed, []const char8 text)` — XXH64 of the bytes of `text` with `seed`.
 * `ref []char8 hex([$N]u8 digest)` — The digest as lowercase hex, two digits a byte — the form `sha256sum`,…
 * `bool digest_equal([$N]u8 a, [N]u8 b)` — Whether two digests are the same bytes. Not constant-time, which a…
-* `bool equal_hex([$N]u8 digest, string8 text)` — Whether `text` is `digest` in hex: exactly two digits a byte, upper or…
+* `bool equal_hex([$N]u8 digest, []const char8 text)` — Whether `text` is `digest` in hex: exactly two digits a byte, upper or…
 * `type Sha256Digest: [32]u8` — The 32 bytes of a SHA-256 digest, in the order FIPS 180-4 writes them.
 * `type Sha256` — A SHA-256 in progress. Start one with `sha256_init`, feed it with…
 * `void Sha256.update(^self, []u8 data)` — Feed `data`. Any split of a message across calls gives the digest the…
-* `void Sha256.update_text(^self, string8 text)` — Feed the bytes of `text`.
+* `void Sha256.update_text(^self, []const char8 text)` — Feed the bytes of `text`.
 * `Sha256Digest Sha256.finish(^self)` — Pad, compress the last block and answer the digest. The state is…
 * `Sha256 sha256_init()` — A fresh SHA-256: FIPS 180-4's initial hash value, nothing fed.
 * `Sha256Digest sha256([]u8 data)` — The SHA-256 of `data`, in one call.
-* `Sha256Digest sha256_text(string8 text)` — The SHA-256 of the bytes of `text`, in one call.
+* `Sha256Digest sha256_text([]const char8 text)` — The SHA-256 of the bytes of `text`, in one call.
 * `type Sha1Digest: [20]u8` — The 20 bytes of a SHA-1 digest, in the order FIPS 180-4 writes them.
 * `type Sha1` — A SHA-1 in progress: `sha1_init`, then `update` as the bytes arrive,…
 * `void Sha1.update(^self, []u8 data)` — Feed `data`. Any split of a message across calls gives the digest…
-* `void Sha1.update_text(^self, string8 text)` — Feed the bytes of `text`.
+* `void Sha1.update_text(^self, []const char8 text)` — Feed the bytes of `text`.
 * `Sha1Digest Sha1.finish(^self)` — Pad, compress the last block and answer the digest. The state is…
 * `Sha1 sha1_init()` — A fresh SHA-1: FIPS 180-4's initial hash value, nothing fed.
 * `Sha1Digest sha1([]u8 data)` — The SHA-1 of `data`, in one call.
-* `Sha1Digest sha1_text(string8 text)` — The SHA-1 of the bytes of `text`, in one call.
+* `Sha1Digest sha1_text([]const char8 text)` — The SHA-1 of the bytes of `text`, in one call.
 * `type Sha512Digest: [64]u8` — The 64 bytes of a SHA-512 digest, in the order FIPS 180-4 writes them.
 * `type Sha512` — A SHA-512 in progress: `sha512_init`, then `update` as the bytes…
 * `void Sha512.update(^self, []u8 data)` — Feed `data`. Any split of a message across calls gives the digest…
-* `void Sha512.update_text(^self, string8 text)` — Feed the bytes of `text`.
+* `void Sha512.update_text(^self, []const char8 text)` — Feed the bytes of `text`.
 * `Sha512Digest Sha512.finish(^self)` — Pad, compress the last block and answer the digest. The state is…
 * `Sha512 sha512_init()` — A fresh SHA-512: FIPS 180-4's initial hash value, nothing fed.
 * `Sha512Digest sha512([]u8 data)` — The SHA-512 of `data`, in one call.
-* `Sha512Digest sha512_text(string8 text)` — The SHA-512 of the bytes of `text`, in one call.
-* `Sha256Digest hmac_sha256([]u8 key, []u8 data)` — HMAC-SHA-256 of `data` under `key`.
-* `Sha256Digest hmac_sha256_text(string8 key, string8 text)` — HMAC-SHA-256 of the bytes of `text` under the bytes of `key`.
-* `Sha512Digest hmac_sha512([]u8 key, []u8 data)` — HMAC-SHA-512 of `data` under `key`.
-* `Sha512Digest hmac_sha512_text(string8 key, string8 text)` — HMAC-SHA-512 of the bytes of `text` under the bytes of `key`.
+* `Sha512Digest sha512_text([]const char8 text)` — The SHA-512 of the bytes of `text`, in one call.
+* `Sha256Digest hmac_sha256([]const u8 key, []const u8 data)` — HMAC-SHA-256 of `data` under `key`.
+* `Sha256Digest hmac_sha256_text([]const char8 key, []const char8 text)` — HMAC-SHA-256 of the bytes of `text` under the bytes of `key`.
+* `Sha512Digest hmac_sha512([]const u8 key, []const u8 data)` — HMAC-SHA-512 of `data` under `key`.
+* `Sha512Digest hmac_sha512_text([]const char8 key, []const char8 text)` — HMAC-SHA-512 of the bytes of `text` under the bytes of `key`.

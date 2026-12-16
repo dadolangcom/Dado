@@ -1,0 +1,387 @@
+package dom
+
+// Events (DOM §2): listeners registered from either runtime, events as
+// records the handlers query and change through an event id, and dispatch
+// along the path target → ancestors → document → WINDOW.
+//
+// A handler is the kept pair `(!void(rawptr, i64) proc, rawptr data)`, called
+// as `proc(data, event_id)`: a DadoScript `void(int)` lambda crosses into it
+// directly, and the JavaScript runtime registers a native trampoline with
+// its own `data`. Listeners of both languages live in one list per document,
+// so they run in registration order whatever language registered them.
+//
+// Phases: capture (root → parent, capture listeners), at target (every
+// listener of the target, capture ones first, as the DOM orders them), and
+// bubble (parent → WINDOW, non-capture listeners) when the event bubbles.
+// Each node's listeners are snapshotted when the dispatch reaches it, so a
+// listener added to that node meanwhile is not called by this dispatch; a
+// listener removed meanwhile is not called either.
+//
+// A failing handler does not stop the dispatch (the DOM's "report the
+// exception"): the runtime that owns the handler reports it, and
+// `event_failures` counts it.
+
+import "core:strings"
+import lexbor "vendor:lexbor"
+
+// Event phases (DOM Event.eventPhase).
+const i32 PHASE_NONE = 0
+const i32 PHASE_CAPTURING = 1
+const i32 PHASE_AT_TARGET = 2
+const i32 PHASE_BUBBLING = 3
+
+// How `dispatch` makes its event: Event's `bubbles` and `cancelable`.
+type EventInit:
+    bool bubbles
+    bool cancelable
+
+// ── listeners ────────────────────────────────────────────────────────────────
+
+private !void need_target(Node n):
+    if i64(n) == i64(WINDOW):
+        try need_document()
+        return
+    try lexbor.Node _ = need(n)
+    return
+
+private !i64 add(Node target, []const char8 kind, (!void(rawptr, i64) proc, rawptr data) handler, bool once, bool capture):
+    try need_target(target)
+    compact()
+    Listener l
+    l.id = st.next_listener
+    st.next_listener += 1
+    l.target = target
+    l.handler = handler
+    l.once = once
+    l.capture = capture
+    using #heap:
+        l.kind = strings.clone(kind)
+        st.listeners = #append(st.listeners, l)
+    return l.id
+
+// Registers `handler` for `kind` events on `target` (a node or WINDOW),
+// called with the event id at the target and while bubbling; `once` removes
+// it before its first call. Answers the listener id (for `remove_listener`).
+// Unlike addEventListener, registering the same handler twice adds two
+// listeners: the JavaScript runtime dedupes by function identity itself.
+!i64 add_listener(Node target, []const char8 kind, (!void(rawptr, i64) proc, rawptr data) handler, bool once):
+    return add(target, kind, handler, once, false)
+
+// As `add_listener`, for the capture phase (addEventListener with
+// `capture: true`): called on the way down, and at the target.
+!i64 add_capture_listener(Node target, []const char8 kind, (!void(rawptr, i64) proc, rawptr data) handler, bool once):
+    return add(target, kind, handler, once, true)
+
+// `add_listener(n, "click", handler, false)`.
+!i64 on_click(Node n, (!void(rawptr, i64) proc, rawptr data) handler):
+    return add(n, "click", handler, false, false)
+
+// Removes listener `id`; answers whether it was registered. Safe during a
+// dispatch (the listener is not called after this).
+bool remove_listener(i64 id):
+    for i in 0..<#len(st.listeners):
+        if st.listeners[i].id == id && !st.listeners[i].removed:
+            st.listeners[i].removed = true
+            compact()
+            return true
+    return false
+
+// How many listeners are registered (removed ones excluded).
+i64 listener_count():
+    i64 c = 0
+    for i in 0..<#len(st.listeners):
+        if !st.listeners[i].removed:
+            c += 1
+    return c
+
+// Removes every listener of the current document (before the VM or the
+// JavaScript runtime whose handlers they hold goes away).
+void clear_listeners():
+    for i in 0..<#len(st.listeners):
+        st.listeners[i].removed = true
+    compact()
+
+// Drops removed listeners from the list (never during a dispatch, which
+// walks it by index).
+private void compact():
+    if st.dispatch_depth > 0:
+        return
+    i64 w = 0
+    for i in 0..<#len(st.listeners):
+        if st.listeners[i].removed:
+            using #heap:
+                #delete(st.listeners[i].kind)
+            continue
+        if w != i:
+            st.listeners[w] = st.listeners[i]
+        w += 1
+    if w < #len(st.listeners):
+        #truncate(st.listeners, w)
+
+// ── events ───────────────────────────────────────────────────────────────────
+
+// A new event (DOM `new Event(kind, {bubbles, cancelable})`), not yet
+// dispatched; answers its id. `event_free` ends it.
+!i64 event_new([]const char8 kind, bool bubbles, bool cancelable):
+    try need_document()
+    EventRec e
+    e.id = st.next_event
+    st.next_event += 1
+    e.live = true
+    e.bubbles = bubbles
+    e.cancelable = cancelable
+    e.time_stamp = st.now
+    using #heap:
+        e.kind = strings.clone(kind)
+        // Reuse a freed slot so the table stays as long as the events alive.
+        for i in 0..<#len(st.events):
+            if !st.events[i].live:
+                st.events[i] = e
+                return e.id
+        st.events = #append(st.events, e)
+    return e.id
+
+// Ends event `ev` (its id names nothing afterwards).
+void event_free(i64 ev):
+    i64 i = event_slot(ev)
+    if i < 0:
+        return
+    using #heap:
+        #delete(st.events[i].kind)
+    free_payload(&st.events[i].extra)
+    st.events[i].live = false
+    st.events[i].id = 0
+
+private i64 event_slot(i64 ev):
+    if ev <= 0:
+        return -1
+    for i in 0..<#len(st.events):
+        if st.events[i].live && st.events[i].id == ev:
+            return i
+    return -1
+
+private !i64 need_event(i64 ev):
+    try need_document()
+    i64 i = event_slot(ev)
+    if i < 0:
+        fail failed(Failure.DOM_FAILURE, #format("event ", ev, " is not a live event"))
+    return i
+
+// The event's type ("click").
+!ref []char8 event_type(i64 ev):
+    try i64 i = need_event(ev)
+    []const char8 k = st.events[i].kind
+    return strings.clone(k)
+
+// The node the event is dispatched to (Node(0) before dispatch).
+!Node event_target(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].target
+
+// The node whose listeners are running (Node(0) outside dispatch).
+!Node event_current_target(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].current_target
+
+// The event's phase (PHASE_*).
+!i32 event_phase(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].phase
+
+// Whether the event bubbles.
+!bool event_bubbles(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].bubbles
+
+// Whether the event can be canceled.
+!bool event_cancelable(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].cancelable
+
+// Whether `event_prevent_default` canceled it.
+!bool event_default_prevented(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].default_prevented
+
+// Whether the host made it (input events), not a script.
+!bool event_is_trusted(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].trusted
+
+// The host time (`set_now`) when it was made, in milliseconds.
+!f64 event_time_stamp(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].time_stamp
+
+// How many of its handlers failed during dispatch.
+!i32 event_failures(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].failures
+
+// Whether a dispatch of it is in progress.
+!bool event_dispatching(i64 ev):
+    try i64 i = need_event(ev)
+    return st.events[i].dispatching
+
+// Event.preventDefault(): cancels the event when it is cancelable.
+!void event_prevent_default(i64 ev):
+    try i64 i = need_event(ev)
+    if st.events[i].cancelable:
+        st.events[i].default_prevented = true
+    return
+
+// Event.stopPropagation(): no node after the current one is visited.
+!void event_stop(i64 ev):
+    try i64 i = need_event(ev)
+    st.events[i].stop = true
+    return
+
+// Event.stopImmediatePropagation(): no further listener is called, not even
+// the current node's.
+!void event_stop_immediate(i64 ev):
+    try i64 i = need_event(ev)
+    st.events[i].stop = true
+    st.events[i].stop_immediate = true
+    return
+
+// Marks the event as made by the host (isTrusted), before dispatch.
+!void event_set_trusted(i64 ev, bool trusted):
+    try i64 i = need_event(ev)
+    st.events[i].trusted = trusted
+    return
+
+// ── dispatch ─────────────────────────────────────────────────────────────────
+
+// The propagation path: target, its ancestors, then WINDOW when the path
+// reached the document node.
+private ref []Node event_path(Node target):
+    ref []Node path
+    if i64(target) == i64(WINDOW):
+        path = #append(path, WINDOW)
+        return path
+    lexbor.Node p = lexbor_of(target)
+    lexbor.Node docnode = lexbor.document_node(&st.doc)
+    lexbor.Node c = p
+    bool reached = false
+    for c != nil:
+        path = #append(path, node_of(c))
+        if c == docnode:
+            reached = true
+        c = lexbor.parent(c)
+    if reached:
+        path = #append(path, WINDOW)
+    return path
+
+// Calls the listeners of `node` for event slot `ev_id` in `phase`;
+// `capture_pass` selects capture listeners (else non-capture ones); stops
+// early on stopImmediatePropagation.
+private void invoke(Node node, i64 ev_id, i32 phase, bool capture_pass, i64 doc_id):
+    i64 slot = event_slot(ev_id)
+    if slot < 0:
+        return
+    st.events[slot].current_target = node
+    st.events[slot].phase = phase
+    // The snapshot: listeners registered from here on have larger ids.
+    i64 last_id = st.next_listener - 1
+    i64 i = 0
+    for i < #len(st.listeners):
+        Listener l = st.listeners[i]
+        i += 1
+        if l.removed || l.id > last_id || i64(l.target) != i64(node) || l.capture != capture_pass:
+            continue
+        []const char8 k = l.kind
+        []const char8 want = st.events[slot].kind
+        if k != want:
+            continue
+        if l.once:
+            st.listeners[i - 1].removed = true
+        (!void(rawptr, i64) proc, rawptr data) h = l.handler
+        try h.proc(h.data, ev_id) else:
+            slot = event_slot(ev_id)
+            if slot >= 0:
+                st.events[slot].failures += 1
+        // A handler may have selected another document: come back.
+        if current_id != doc_id:
+            _ = select(doc_id)
+        slot = event_slot(ev_id)
+        if slot < 0 || st.events[slot].stop_immediate:
+            return
+
+private bool stopped(i64 ev_id):
+    i64 slot = event_slot(ev_id)
+    return slot < 0 || st.events[slot].stop
+
+// Dispatches event `ev` (from `event_new`) to `target` (DOM dispatchEvent):
+// capture, target and bubble phases. Answers whether it was canceled
+// (defaultPrevented; dispatchEvent answers the opposite). The event stays
+// live until `event_free`. DOM_FAILURE when it is already being dispatched.
+!bool dispatch_event(Node target, i64 ev):
+    try need_target(target)
+    try i64 slot = need_event(ev)
+    if st.events[slot].dispatching:
+        fail failed(Failure.DOM_FAILURE, "the event is already being dispatched (InvalidStateError)")
+    st.events[slot].dispatching = true
+    st.events[slot].target = target
+    st.events[slot].stop = false
+    st.events[slot].stop_immediate = false
+    i64 doc_id = current_id
+    st.dispatch_depth += 1
+    ref []Node path = event_path(target)
+    i64 n = #len(path)
+    // Activation (DOM §2.9; forms.dado): the target, legacy-pre-activation.
+    Activation act = activation_begin(&path, ev)
+    // Capture: from the outermost (WINDOW) down to the target's parent.
+    i64 k = n - 1
+    for k >= 1 && !stopped(ev):
+        invoke(path[k], ev, PHASE_CAPTURING, true, doc_id)
+        k -= 1
+    // At target: capture listeners, then the others.
+    if !stopped(ev):
+        invoke(target, ev, PHASE_AT_TARGET, true, doc_id)
+    if !stopped(ev):
+        invoke(target, ev, PHASE_AT_TARGET, false, doc_id)
+    // Bubble: from the parent out to WINDOW.
+    i64 b = 1
+    bool bubbles = false
+    i64 s0 = event_slot(ev)
+    if s0 >= 0:
+        bubbles = st.events[s0].bubbles
+    for bubbles && b < n && !stopped(ev):
+        invoke(path[b], ev, PHASE_BUBBLING, false, doc_id)
+        b += 1
+    #delete(path)
+    if current_id != doc_id:
+        _ = select(doc_id)
+    st.dispatch_depth -= 1
+    compact()
+    i64 s = event_slot(ev)
+    if s < 0:
+        return false
+    st.events[s].dispatching = false
+    st.events[s].current_target = Node(0)
+    st.events[s].phase = PHASE_NONE
+    bool canceled = st.events[s].default_prevented
+    // Activation behaviour, or legacy-canceled-activation (forms.dado).
+    activation_end(&act, ev, canceled)
+    return canceled
+
+// Makes an event of `kind` with `init`, dispatches it to `target` and frees
+// it; answers whether it was canceled (defaultPrevented).
+!bool dispatch(Node target, []const char8 kind, EventInit init):
+    try i64 ev = event_new(kind, init.bubbles, init.cancelable)
+    try bool canceled = dispatch_event(target, ev) else code:
+        event_free(ev)
+        fail code
+    event_free(ev)
+    return canceled
+
+// Host input: a trusted `click` (bubbles, cancelable) at `target`; answers
+// whether a listener canceled it.
+!bool click(Node target):
+    try i64 ev = event_new("click", true, true)
+    try event_set_trusted(ev, true)
+    try bool canceled = dispatch_event(target, ev) else code:
+        event_free(ev)
+        fail code
+    event_free(ev)
+    return canceled

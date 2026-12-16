@@ -1,0 +1,298 @@
+// The glyph cache: glyph images from the TextSystem, packed into RGBA8
+// premultiplied atlases (fixed ATLAS_W × ATLAS_H sokol images), and drawing
+// placed glyphs from them. The same scheme as backends/raylib/glyphs.dado:
+//
+// A glyph is cached per (font handle, glyph id, device scale, subpixel
+// bucket, luminance bucket). The pen's fractional device x is rounded to a
+// quarter pixel and the glyph rasterised for that fraction, then placed at
+// the whole-pixel pen (`text.image_rect`). Coverage glyphs are stored as
+// (v, v, v, v), v corrected by the text colour's luminance bucket
+// (mask_gamma.dado), and drawn tinted with the premultiplied text colour;
+// colour glyphs (BGRA premultiplied) are stored as RGBA and drawn modulated
+// by the colour's alpha only. Ellipse coverage masks live in the same atlases.
+//
+// Atlas pixels change on the CPU; a changed atlas is uploaded when the
+// segment that draws from it is closed into a pass (draw.dado), before the
+// pass runs. A packed glyph never moves, so draws recorded earlier in the
+// segment still find their pixels.
+package sokol_backend
+
+import "core:math"
+import "vendor:sokol/sokol_gfx"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+
+// Subpixel positions per device pixel.
+const i32 SUBPIXEL_STEPS = 4
+
+// A cached image: where it is (`atlas` -1: nothing to draw), and its offsets
+// from the whole-pixel pen (text.GlyphImage's `left`, `top`).
+type GlyphSlot:
+    i32 atlas
+    i32 x
+    i32 y
+    i32 w
+    i32 h
+    f32 left
+    f32 top
+    bool color
+
+private i32 scale_index(^SokolBackend b, f32 scale):
+    for i in 0..<i32(#len(b.scales)):
+        if b.scales[i] == scale:
+            return i
+    using #heap:
+        b.scales = #append(b.scales, scale)
+    return i32(#len(b.scales)) - 1
+
+// The cache key of a glyph: scale index (6 bits), font handle (20 bits),
+// glyph id (32 bits), luminance bucket (4 bits), subpixel bucket (2 bits).
+u64 glyph_key(i32 scale_idx, i32 font, u32 id, i32 lum, i32 bucket):
+    return (u64(scale_idx & 63) << 58) | (u64(font & 0xFFFFF) << 38) | (u64(id) << 6) | (u64(lum & 15) << 2) | u64(bucket & 3)
+
+// The slot of glyph `id` of font `font` at device scale `scale`, pen
+// fraction `bucket` / SUBPIXEL_STEPS, coverage corrected for luminance
+// bucket `lum`: from the cache, or rasterised and packed now.
+i32 glyph_slot(^SokolBackend b, i32 font, u32 id, f32 scale, i32 bucket, i32 lum):
+    i32 si = scale_index(b, scale)
+    u64 key = glyph_key(si, font, id, lum, bucket)
+    try i32 have = b.slot_of[key] else:
+        return add_glyph(b, key, si, font, id, scale, bucket, lum)
+    return have
+
+private i32 add_glyph(^SokolBackend b, u64 key, i32 si, i32 font, u32 id, f32 scale, i32 bucket, i32 lum):
+    using #heap:
+        GlyphSlot sl
+        sl.atlas = -1
+        if b.has_ts:
+            text.GlyphImage img = b.ts.rasterize(font, id, scale, f32(bucket) / f32(SUBPIXEL_STEPS))
+            sl = pack_image(b, img, lum)
+            if img.pixels != nil:
+                #delete(img.pixels)
+        i32 idx = i32(#len(b.slots))
+        b.slots = #append(b.slots, sl)
+        b.slot_of[key] = idx
+        if sl.color:
+            for l in 0..<LUM_BUCKETS:
+                b.slot_of[glyph_key(si, font, id, l, bucket)] = idx
+        return idx
+
+// Copies image `img` into an atlas, coverage corrected for luminance bucket
+// `lum` (LUM_RAW: as is), and answers its slot.
+GlyphSlot pack_image(^SokolBackend b, text.GlyphImage img, i32 lum):
+    GlyphSlot sl
+    sl.atlas = -1
+    sl.left = img.left
+    sl.top = img.top
+    sl.color = img.format == text.GlyphFormat.Color
+    i32 w = img.width
+    i32 h = img.height
+    i64 bpp = 4 if sl.color else 1
+    if w <= 0 || h <= 0 || i64(#len(img.pixels)) < i64(w) * i64(h) * bpp:
+        return sl
+    if w + 2 * PAD > ATLAS_W || h + 2 * PAD > ATLAS_H:
+        // Larger than an atlas: not drawn.
+        return sl
+    (i32 a, i32 ax, i32 ay) = place(b, w, h)
+    ^Atlas at = &b.atlases[a]
+    for r in 0..<h:
+        i64 row = (i64(ay + r) * i64(ATLAS_W) + i64(ax)) * 4
+        i64 src = i64(r) * i64(w) * bpp
+        for c in 0..<w:
+            i64 o = row + i64(c) * 4
+            if sl.color:
+                i64 sp = src + i64(c) * 4
+                at.pixels[o] = img.pixels[sp + 2]
+                at.pixels[o + 1] = img.pixels[sp + 1]
+                at.pixels[o + 2] = img.pixels[sp]
+                at.pixels[o + 3] = img.pixels[sp + 3]
+            else:
+                u8 v = correct_coverage(b, lum, img.pixels[src + i64(c)])
+                at.pixels[o] = v
+                at.pixels[o + 1] = v
+                at.pixels[o + 2] = v
+                at.pixels[o + 3] = v
+    at.dirty = true
+    sl.atlas = a
+    sl.x = ax
+    sl.y = ay
+    sl.w = w
+    sl.h = h
+    return sl
+
+// Make atlas `a`'s sokol image and view (once sokol is set up).
+void atlas_make_tex(^SokolBackend b, i32 a):
+    atlas_make_tex_at(b, &b.atlases[a])
+
+// Make atlas `at`'s sokol image and view (a glyph or a mask atlas).
+void atlas_make_tex_at(^SokolBackend b, ^Atlas at):
+    if at.has_tex || !b.gfx_ready:
+        return
+    sokol_gfx.sg_image_desc d
+    d.type_ = sokol_gfx.sg_image_type.SG_IMAGETYPE_2D
+    d.usage.dynamic_update = true
+    d.width = ATLAS_W
+    d.height = ATLAS_H
+    d.pixel_format = sokol_gfx.sg_pixel_format.SG_PIXELFORMAT_RGBA8
+    at.img = sokol_gfx.sg_make_image(&d)
+    sokol_gfx.sg_view_desc vd
+    vd.texture.image = at.img
+    at.texview = sokol_gfx.sg_make_view(&vd)
+    at.has_tex = true
+    at.uploaded = false
+    at.dirty = true
+
+// A new empty atlas at the end of `list`.
+private i32 new_atlas(^SokolBackend b, ^ref []Atlas list):
+    using #heap:
+        Atlas a
+        a.pk = new_packer(ATLAS_W, ATLAS_H)
+        a.pixels = #make([]u8, i64(ATLAS_W) * i64(ATLAS_H) * 4)
+        a.dirty = true
+        list^ = #append(list^, a)
+    i32 idx = i32(#len(list^)) - 1
+    atlas_make_tex_at(b, &list^[idx])
+    return idx
+
+// Room for a `w` × `h` box in the glyph atlases (`place_in`).
+private (i32 atlas, i32 x, i32 y) place(^SokolBackend b, i32 w, i32 h):
+    return place_in(b, &b.atlases, w, h)
+
+// Room for a `w` × `h` box in the atlases of `list`: the atlas and the box's
+// top-left. The last atlas is used while it fits; else it is marked full and
+// a new one starts.
+(i32 atlas, i32 x, i32 y) place_in(^SokolBackend b, ^ref []Atlas list, i32 w, i32 h):
+    i32 a = i32(#len(list^)) - 1
+    if a < 0 || !packer_fits(&list^[a].pk, w, h):
+        if a >= 0:
+            list^[a].pk.full = true
+        a = new_atlas(b, list)
+    (i32 x, i32 y) = packer_place(&list^[a].pk, w, h)
+    return (a, x, y)
+
+// Upload every changed atlas, glyphs' and masks' (outside a pass).
+void upload_atlases(^SokolBackend b):
+    if !b.gfx_ready:
+        return
+    for i in 0..<i32(#len(b.atlases)):
+        upload_one(b, &b.atlases[i])
+    for i in 0..<i32(#len(b.mask_atlases)):
+        upload_one(b, &b.mask_atlases[i])
+
+// Upload atlas `at` if it changed. sokol takes one update per image per
+// frame, so an atlas already uploaded in this commit window commits the
+// window first.
+private void upload_one(^SokolBackend b, ^Atlas at):
+    if !at.dirty:
+        return
+    atlas_make_tex_at(b, at)
+    if at.uploaded && at.uploaded_in == b.commits:
+        commit(b)
+        b.extra_commits += 1
+    sokol_gfx.sg_image_data data
+    data.mip_levels[0] = sokol_gfx.sg_range(rawptr(&at.pixels[0]), #c.size_t(#len(at.pixels)))
+    sokol_gfx.sg_update_image(at.img, &data)
+    b.uploads += 1
+    b.upload_bytes += i64(#len(at.pixels))
+    at.uploaded = true
+    at.uploaded_in = b.commits
+    at.dirty = false
+
+// The pen for a glyph at device x `px`: its whole pixel plus the quarter
+// pixel it is rasterised for, and that quarter (0..3).
+(f32 pen, i32 bucket) subpixel_pen(f32 px):
+    f32 fl = f32(math.down(f64(px)))
+    i32 q = i32(math.down(f64((px - fl) * f32(SUBPIXEL_STEPS)) + 0.5))
+    if q >= SUBPIXEL_STEPS:
+        fl += 1.0
+        q = 0
+    return (fl + f32(q) / f32(SUBPIXEL_STEPS), q)
+
+// Draw placed glyphs (CSS px from `origin`, the left end of the baseline).
+void glyphs_draw(^SokolBackend b, []text.PlacedGlyph glyphs, base.Point origin, base.Color c):
+    if !b.in_frame || c.a <= 0.0 || !b.has_ts || #len(glyphs) == 0:
+        return
+    f32 s = device_scale(b)
+    i32 lum = text_lum(b, c)
+    using #heap:
+        #truncate(b.draw_slots, 0)
+        #truncate(b.draw_pens, 0)
+        for g in glyphs:
+            (f32 pen_x, i32 q) = subpixel_pen((origin.x + g.x - b.view_x) * s)
+            f32 pen_y = f32(math.down(f64((origin.y + g.y - b.view_y) * s) + 0.5))
+            b.draw_slots = #append(b.draw_slots, glyph_slot(b, g.font, g.id, s, q, lum))
+            b.draw_pens = #append(b.draw_pens, base.Point(pen_x, pen_y))
+    Rgba8 tint = premul(c)
+    f32 al = c.a if c.a < 1.0 else 1.0
+    u8 ab = base.to_byte(al)
+    Rgba8 ctint = Rgba8(ab, ab, ab, ab)
+    for i in 0..<#len(b.draw_slots):
+        GlyphSlot sl = b.slots[b.draw_slots[i]]
+        if sl.atlas < 0:
+            continue
+        text.GlyphImage gi
+        gi.width = sl.w
+        gi.height = sl.h
+        gi.left = sl.left
+        gi.top = sl.top
+        base.Rect dst = text.image_rect(gi, b.draw_pens[i])
+        draw_textured(b, b.atlases[sl.atlas].texview, base.Rect(f32(sl.x), f32(sl.y), f32(sl.w), f32(sl.h)), dst, ctint if sl.color else tint)
+
+// The cache key of an ellipse mask: size and sub-pixel offset in quarter
+// pixels.
+u64 ellipse_key(i32 wq, i32 hq, i32 fx, i32 fy):
+    return (u64(wq & 0xFFFF) << 20) | (u64(hq & 0xFFFF) << 4) | (u64(fx & 3) << 2) | u64(fy & 3)
+
+// Coverage (0..255, 4 × 4 samples per pixel) of the ellipse of `wq` × `hq`
+// quarter pixels whose box starts `fx`, `fy` quarter pixels into its first
+// pixel; `tw` × `th` pixels, row-major.
+ref []u8 ellipse_coverage(i32 wq, i32 hq, i32 fx, i32 fy, i32 tw, i32 th):
+    f32 w = f32(wq) / 4.0
+    f32 h = f32(hq) / 4.0
+    f32 cx = f32(fx) / 4.0 + w / 2.0
+    f32 cy = f32(fy) / 4.0 + h / 2.0
+    f32 rx = w / 2.0
+    f32 ry = h / 2.0
+    ref []u8 px = #make([]u8, i64(tw) * i64(th))
+    if rx <= 0.0 || ry <= 0.0:
+        return px
+    for y in 0..<th:
+        for x in 0..<tw:
+            i32 hits = 0
+            for j in 0..<4:
+                for i in 0..<4:
+                    f32 sx = (f32(x) + (f32(i) + 0.5) / 4.0 - cx) / rx
+                    f32 sy = (f32(y) + (f32(j) + 0.5) / 4.0 - cy) / ry
+                    if sx * sx + sy * sy <= 1.0:
+                        hits += 1
+            px[i64(y) * i64(tw) + i64(x)] = u8((hits * 255 + 8) / 16)
+    return px
+
+// The slot of an ellipse coverage mask (see `ellipse_coverage`), packed into
+// the glyph atlases on first use.
+i32 ellipse_slot(^SokolBackend b, i32 wq, i32 hq, i32 fx, i32 fy):
+    u64 key = ellipse_key(wq, hq, fx, fy)
+    try i32 have = b.ellipse_of[key] else:
+        return add_ellipse(b, key, wq, hq, fx, fy)
+    return have
+
+private i32 add_ellipse(^SokolBackend b, u64 key, i32 wq, i32 hq, i32 fx, i32 fy):
+    i32 tw = i32(math.up(f64(f32(fx) / 4.0 + f32(wq) / 4.0)))
+    i32 th = i32(math.up(f64(f32(fy) / 4.0 + f32(hq) / 4.0)))
+    if tw < 1:
+        tw = 1
+    if th < 1:
+        th = 1
+    using #heap:
+        text.GlyphImage img
+        img.width = tw
+        img.height = th
+        img.format = text.GlyphFormat.Alpha
+        img.pixels = ellipse_coverage(wq, hq, fx, fy, tw, th)
+        GlyphSlot sl = pack_image(b, img, LUM_RAW)
+        #delete(img.pixels)
+        i32 idx = i32(#len(b.slots))
+        b.slots = #append(b.slots, sl)
+        b.ellipse_of[key] = idx
+        b.ellipse_count += 1
+        return idx

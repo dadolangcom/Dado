@@ -1,0 +1,360 @@
+package style
+
+import "core:strings"
+import "vendor:veneer/diag"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/css/selectors"
+import "vendor:veneer/css/counters"
+import lexbor "vendor:lexbor"
+
+// The entry point and the per-element walk that builds the styled tree.
+//
+// For each element in tree order: match (cascade.dado), sort, compute the
+// custom properties (vars.dado), compute the style (compute.dado); an
+// element whose display computes to `none` is left out with its subtree.
+// Then its counters (counters.dado), its ::marker (list items), ::before,
+// its children (elements and text), and ::after (content.dado).
+
+// Styles `html`: parses it (lexbor), collects every style sheet, runs the
+// cascade and builds the styled tree. Diagnostics go to `diags`; sources
+// (the HTML first, as source 0 when `sources` is empty) to `sources`.
+// Run it under the document's arena: everything it makes is allocated
+// from the current allocator.
+Styled style_document([]const char8 html, ^const Options opts, ^diag.Sources sources, ^diag.List diags):
+    lexbor.Document doc
+    try doc = lexbor.parse(html) else:
+        Styled out
+        out.html_source = sources^.add("document", html, diag.SourceKind.Html, -1, 0)
+        out.ok = false
+        return out
+    return style_parsed(&doc, html, opts, sources, diags, true)
+
+// Styles an already-parsed lexbor document, which a script may have changed
+// since it was parsed from `html` (the original source text, for the
+// positions of what still matches it). It reads the DOM and keeps no state
+// in it, so it can run again on the same document after more changes; each
+// run registers its sources again (the HTML first) and reports every style
+// diagnostic again, so give each run a fresh `sources` and `diags` (veneer
+// `restyle` does). A `<style>` text or `style` value that no longer equals
+// its slice of `html` (or belongs to an element a script created) is
+// registered as a `diag.SourceKind.ScriptStyle` source of its own, named
+// "<style> (set by script)" or "style attribute of #id (set by script)", so
+// its diagnostics still show the text they are about; an element with no
+// start tag in `html` gets no span (NO_SPAN) for HTML diagnostics. The
+// result's `doc` is `doc^` (the same document, not a copy).
+Styled style_dom(^lexbor.Document doc, []const char8 html, ^const Options opts, ^diag.Sources sources, ^diag.List diags):
+    return style_parsed(doc, html, opts, sources, diags, false)
+
+// The common body of `style_document` (`fresh`: `doc` was just parsed from
+// `html`) and `style_dom`.
+private Styled style_parsed(^lexbor.Document doc, []const char8 html, ^const Options opts, ^diag.Sources sources, ^diag.List diags, bool fresh):
+    Styled out
+    Engine e
+    engine_begin(&e, doc, html, opts, sources, diags, fresh)
+    out.html_source = e.html_source
+    collect_all(&e)
+    announce_font_faces(&e)
+    e.store = computed.new_store()
+    e.tree = styletree.new_tree()
+    walk_document(&e, nil)
+    if e.cscope.needs_second_walk():
+        // `reversed()` counters with no start value: their initial values are
+        // known now (css/counters), so build the tree again with them.
+        e.store = computed.new_store()
+        e.tree = styletree.new_tree()
+        restart_walk(&e)
+        walk_document(&e, nil)
+    out.ok = true
+    out.form_deps = form_deps_of(&e)
+    out.doc = e.doc
+    out.tree = e.tree
+    out.store = e.store
+    return out
+
+// Sets up `e` for styling `doc` (from `html`): sources and diagnostics, the
+// HTML source, the matcher, the rule index, the layers, the counter
+// registry and scope.
+void engine_begin(^Engine e, ^lexbor.Document doc, []const char8 html, ^const Options opts, ^diag.Sources sources, ^diag.List diags, bool fresh):
+    e^.sources = sources
+    e^.diags = diags
+    e^.opts = opts^
+    e^.fresh = fresh
+    e^.html_source = sources^.add("document", html, diag.SourceKind.Html, -1, 0)
+    e^.doc = doc^
+    e^.mctx = selectors.context(&e^.sel)
+    e^.index = selectors.rule_index(&e^.sel)
+    host_state(e)
+    init_layers(e)
+    e^.reg = counters.registry()
+    e^.cscope = counters.scope()
+
+// Collects every sheet (host, UA, the document's) and finishes the layers
+// and counter styles.
+void collect_all(^Engine e):
+    collect_host_sheets(e)
+    collect_document(e)
+    rank_layers(e)
+    finalize_counter_styles(e)
+
+// Resets the per-walk state (generated content, counters) for another walk.
+void restart_walk(^Engine e):
+    {i32: i32} fresh_ids
+    e^.symbols_ids = fresh_ids
+    e^.quote_depth = 0
+    e^.cscope.start()
+
+// One walk over the document from its root element, into `e.tree` and
+// `e.store` (made by the caller). `sess`: the Session reusing the previous
+// walk's styles (incremental.dado), or nil.
+void walk_document(^Engine e, ^Session sess):
+    Walker w
+    w.e = e
+    w.sess = sess
+    w.root_ratios = e^.opts.ratios
+    {(u64, i32): bool} hc
+    {(u64, i32): i32} pc
+    e^.mctx.has_cache = hc
+    e^.mctx.pos_cache = pc
+    lexbor.Node root = lexbor.root_element(&e^.doc)
+    if root != nil:
+        ElemInfo ni
+        walk_element(&w, root, -1, nil, ni, -1, computed.DISPLAY_BLOCK, false, 0, false, false)
+
+// The host's user-action state, target and language, for the matcher.
+void host_state(^Engine e):
+    lexbor.Node doc = lexbor.document_node(&e^.doc)
+    Environment env = e^.opts.env
+    e^.mctx.hovered = state_nodes(doc, env.hover_node, env.hover_ids)
+    e^.mctx.active = state_nodes(doc, env.active_node, env.active_ids)
+    e^.mctx.focused = state_nodes(doc, env.focus_node, env.focus_ids)
+    e^.mctx.focus_visible = state_nodes(doc, env.focus_visible_node, env.focus_visible_ids)
+    e^.mctx.target = selectors.resolve_target(doc, env.target_fragment)
+    e^.mctx.forms = env.forms
+    []const char8 dl = selectors.document_language(doc)
+    if #len(dl) > 0:
+        e^.mctx.default_lang = strings.clone(dl)
+    else:
+        e^.mctx.default_lang = strings.clone(env.default_language)
+
+// The elements in one user-action state: `node` when the host gave one (it
+// wins), else the elements named by `ids`.
+private ref []lexbor.Node state_nodes(lexbor.Node doc, lexbor.Node node, []const []const char8 ids):
+    ref []lexbor.Node out
+    if node != nil:
+        out = #append(out, lexbor.Node(node))
+        return out
+    for id in ids:
+        lexbor.Node n = selectors.resolve_target(doc, id)
+        if n != nil:
+            out = #append(out, n)
+    return out
+
+// The walk's reusable state.
+type Walker:
+    ^Engine e
+    // The session whose previous walk is reused, or nil (a from-scratch walk).
+    ^Session sess
+    ref []Match matches
+    Cascade cas
+    f32 root_size
+    f32 root_lh
+    FontRatios root_ratios
+
+// Computes the style of target `t` of `el` (the element itself or a
+// pseudo-element), with `w.matches` already collected.
+private (computed.ComputedStyle, ElemInfo, i32) style_target(^Walker w, lexbor.Node el, Target t, ^computed.ComputedStyle parent, ElemInfo pinfo, i32 parent_scope, computed.Display box_parent, bool has_box_parent, bool is_root, []const char8 who):
+    ^Engine e = w^.e
+    build_cascade(e, w^.matches, t, &w^.cas)
+    i32 scope = compute_customs(e, &w^.cas, &e^.scopes, &e^.binds, parent_scope, who)
+    Comp c
+    c.e = e
+    c.c = &w^.cas
+    c.parent = parent
+    c.parent_info = pinfo
+    c.root_size = w^.root_size
+    c.root_lh = w^.root_lh
+    c.root_ratios = w^.root_ratios
+    c.is_root = is_root
+    c.box_parent_display = box_parent
+    c.has_box_parent = has_box_parent
+    c.scopes = &e^.scopes
+    c.binds = &e^.binds
+    c.scope = scope
+    c.who = who
+    compute_style(&c)
+    // Animations and transitions (anim_hook.dado).
+    anim_style(w, el, t, &c)
+    if is_root:
+        w^.root_size = c.root_size
+        w^.root_lh = c.root_lh
+        w^.root_ratios = c.root_ratios
+    return (c.s, c.info, scope)
+
+// Whether a pseudo-element target has any matching rule (so a cascade is worth building).
+private bool has_target(^Walker w, Target t):
+    for m in w^.matches:
+        if m.target == t:
+            return true
+    return false
+
+// One element's styles: the element's, and its ::marker, ::before and
+// ::after when it has them (`*_style`: their indices in the store once
+// added, -1 when not added yet).
+type ElemStyles:
+    computed.ComputedStyle s
+    ElemInfo info
+    i32 scope
+    bool list_item
+    bool has_before
+    bool has_after
+    computed.ComputedStyle ms
+    computed.ComputedStyle bs
+    computed.ComputedStyle as
+    i32 sid
+    i32 msid
+    i32 bsid
+    i32 asid
+
+// Matches and computes `el`'s styles (the element's first; pseudo-elements
+// only when it is displayed).
+private ElemStyles compute_element(^Walker w, lexbor.Node el, ^computed.ComputedStyle parent, ElemInfo pinfo, i32 parent_scope, computed.Display box_parent, bool has_box_parent, bool is_root):
+    ^Engine e = w^.e
+    ElemStyles r
+    r.sid = -1
+    r.msid = -1
+    r.bsid = -1
+    r.asid = -1
+    ref []char8 who = describe(el)
+    collect_matches(e, el, &w^.matches)
+    (r.s, r.info, r.scope) = style_target(w, el, Target.Element, parent, pinfo, parent_scope, box_parent, has_box_parent, is_root, who)
+    if r.s.box.display.box == computed.DisplayBox.None:
+        #delete(who)
+        return r
+    // Form controls (controls.dado): author frame and forced line-height,
+    // from this element's cascade (before the pseudo-elements' matching).
+    control_style(w, el, &r.s)
+    // Table spans from colspan/rowspan/span (compute_tables.dado).
+    table_spans(el, &r.s)
+    th_text_align(w, el, &r.s, parent)
+    // Pseudo-element styles need the element's matches, which the
+    // children's matching overwrites: compute them now.
+    r.list_item = r.s.box.display.list_item
+    r.has_before = has_target(w, Target.Before)
+    r.has_after = has_target(w, Target.After)
+    computed.Display own_box = r.s.box.display
+    if r.list_item:
+        (r.ms, _, _) = style_target(w, el, Target.Marker, &r.s, r.info, r.scope, own_box, true, false, who)
+    if r.has_before:
+        (r.bs, _, _) = style_target(w, el, Target.Before, &r.s, r.info, r.scope, own_box, true, false, who)
+    if r.has_after:
+        (r.as, _, _) = style_target(w, el, Target.After, &r.s, r.info, r.scope, own_box, true, false, who)
+    #delete(who)
+    return r
+
+// Walks `el` and its subtree. `sub`: an ancestor's subtree is dirty (no
+// reuse below it); `pchanged`: the parent's style or custom properties
+// changed (this element is computed again). Both only matter with a session.
+private void walk_element(^Walker w, lexbor.Node el, i32 parent_node, ^computed.ComputedStyle parent, ElemInfo pinfo, i32 parent_scope, computed.Display box_parent, bool has_box_parent, i32 depth, bool sub, bool pchanged):
+    ^Engine e = w^.e
+    ^Session ss = w^.sess
+    bool is_root = parent_node < 0
+    []const char8 name = lexbor.local_name(el)
+    ElemStyles st
+    bool child_sub = sub
+    bool child_changed = false
+    if ss == nil:
+        st = compute_element(w, el, parent, pinfo, parent_scope, box_parent, has_box_parent, is_root)
+        if st.s.box.display.box == computed.DisplayBox.None:
+            return
+        st.sid = computed.add_style(&e^.store, &st.s)
+    else:
+        (bool shown, bool csub, bool cchanged) = session_element(ss, w, el, parent, pinfo, parent_scope, box_parent, has_box_parent, is_root, sub, pchanged, &st)
+        if !shown:
+            return
+        child_sub = csub
+        child_changed = cchanged
+    computed.Display own_box = st.s.box.display
+    bool list_item = st.list_item
+    u16 flags = 0
+    lexbor.Namespace ns = lexbor.namespace_of(el)
+    if ns == lexbor.Namespace.Html && name == "body" && parent_node >= 0 && e^.tree.nodes[parent_node].parent < 0:
+        flags = flags | styletree.FLAG_BODY
+    if ns == lexbor.Namespace.Html && name == "br":
+        flags = flags | styletree.FLAG_BR
+    if ns == lexbor.Namespace.Html && (name == "img" || name == "canvas"):
+        flags = flags | styletree.FLAG_REPLACED
+    if st.info.orig_block:
+        flags = flags | FLAG_ORIG_BLOCK
+    i32 node = styletree.add_element(&e^.tree, parent_node, st.sid, name, flags, el)
+    if ss != nil:
+        session_placed(ss, el, node)
+    // Form controls (controls.dado): the Control record; their insides are islands.
+    bool walk_children = true
+    if is_control_element(el) || name == "legend":
+        ref []char8 who = describe(el)
+        walk_children = add_control_node(w, el, node, &st.s, st.info, st.scope, who)
+        #delete(who)
+    counters_enter(e, &st.s, list_item)
+    if list_item:
+        counters_enter(e, &st.ms, false)
+        (bool has, ref []char8 mt) = marker_text(e, &st.ms, el)
+        if has:
+            i32 msid = st.msid
+            if msid < 0:
+                msid = computed.add_style(&e^.store, &st.ms)
+            []const char8 mts = mt
+            _ = styletree.add_marker(&e^.tree, node, msid, mts)
+        #delete(mt)
+        counters_leave(e)
+    if st.has_before:
+        add_pseudo(w, node, styletree.NodeKind.Before, &st.bs, st.bsid, el)
+    // Children.
+    computed.Display child_box = own_box
+    bool child_has_box = true
+    if own_box.box == computed.DisplayBox.Contents:
+        child_box = box_parent
+        child_has_box = has_box_parent
+    lexbor.Node ch = lexbor.first_child(el) if walk_children else nil
+    for ch != nil:
+        lexbor.NodeKind k = lexbor.kind(ch)
+        if k == lexbor.NodeKind.Element:
+            walk_element(w, ch, node, &st.s, st.info, st.scope, child_box, child_has_box, depth + 1, child_sub, child_changed)
+        else if k == lexbor.NodeKind.Text || k == lexbor.NodeKind.CData:
+            []const char8 t = lexbor.text(ch)
+            if #len(t) > 0:
+                // The DOM text node too: editing maps text fragments back to it (layout/caret.dado).
+                i32 tn = styletree.add_text(&e^.tree, node, t)
+                e^.tree.nodes[tn].dom = ch
+        ch = lexbor.next_sibling(ch)
+    if st.has_after:
+        add_pseudo(w, node, styletree.NodeKind.After, &st.as, st.asid, el)
+    counters_leave(e)
+
+// Adds a ::before/::after when its content generates something (`sid`: its
+// style's index when already in the store, else -1).
+private void add_pseudo(^Walker w, i32 node, styletree.NodeKind kind, ^computed.ComputedStyle ps, i32 sid, lexbor.Node el):
+    ^Engine e = w^.e
+    computed.Content ct = ps^.lists.content
+    if ct.kind != computed.ContentKind.Items:
+        return
+    if ps^.box.display.box == computed.DisplayBox.None:
+        return
+    counters_enter(e, ps, false)
+    ref []char8 text = content_text(e, ps, el)
+    counters_leave(e)
+    i32 id = sid
+    if id < 0:
+        id = computed.add_style(&e^.store, ps)
+    i32 pn = styletree.add_pseudo(&e^.tree, node, kind, id)
+    []const char8 t = text
+    if #len(t) > 0:
+        _ = styletree.add_text(&e^.tree, pn, t)
+    #delete(text)
+
+// "`<p id="x">`" for messages.
+private ref []char8 describe(lexbor.Node el):
+    ([]const char8 id, bool has_id) = lexbor.get_attr(el, "id")
+    if has_id:
+        return #format("`<", lexbor.local_name(el), " id=\"", id, "\">`")
+    return #format("`<", lexbor.local_name(el), ">`")

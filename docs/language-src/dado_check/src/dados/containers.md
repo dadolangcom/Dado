@@ -24,8 +24,17 @@
 //@
 //@ A string is JavaScript's: `s.len()` counts UTF-16 code units, `s[i]` is
 //@ one of them as a string, and `s[a..<b]` cuts at them; `code_point_at`
-//@ reads a code point's number and `bytes` the UTF-8. The methods are the
-//@ admitted lists — 26 for an array, 9 for a map, 19 for a string and
+//@ reads a code point's number and `bytes` the UTF-8. Characters are code
+//@ points: `s.count()` counts them and `s.chars()` lists them as a new
+//@ `[]string`, one code point each, in the order `for c in s` walks them — a
+//@ surrogate pair is one, and a lone surrogate one of its own, as JavaScript's
+//@ `for…of` reads it. A character past U+FFFF (an emoji, a rarer CJK
+//@ ideograph) is two units, so `s[i]` on text that may hold one is
+//@ `LNT1310`, a lint, unless the unit is compared against a literal
+//@ (`s[i] == "("`) or the text is a literal itself. Grapheme clusters, what a
+//@ reader sees as one character, are not there yet: `s.graphemes()` is
+//@ refused (`ERR1305`). The methods are the
+//@ admitted lists — 26 for an array, 9 for a map, 21 for a string and
 //@ `decode_utf8` on a `[]byte` — and another language's name for one is
 //@ refused naming DadoScript's (`ERR1305`): `size()` is `len()`, `push(v)` is `append(v)`.
 //@ The methods that take a function — `sort`, `filter`, `map`, `reduce`,

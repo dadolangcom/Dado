@@ -1,0 +1,772 @@
+package canvas
+
+// Text (HTML §4.12.5.1.8 and §4.12.5.1.15): `font` as a CSS font
+// shorthand string, fillText/strokeText/measureText through the page's
+// TextSystem (so web fonts work as they do in CSS), textAlign,
+// textBaseline, direction (ltr/rtl alignment; no bidi).
+//
+// A run is shaped once, then its glyph masks (rasterized by the text
+// system at the device scale, cached here) are summed into one coverage
+// mask, which is composited like any shape — so overlapping glyphs and
+// global alpha compose as in Chrome. Under a transform that is not a
+// uniform scale (rotation, skew, maxWidth squeezing), the mask is made at
+// the transform's largest scale in the text's own space and resampled into
+// the bitmap.
+//
+// strokeText draws the outline of the glyph masks (the coverage grown by
+// half the line width minus the coverage shrunk by it), since the text
+// systems give no glyph outlines: close to Chrome for the thin outlines
+// pages use, not exact for wide ones.
+
+import "core:math"
+import "core:strings"
+import "core:strings/parse"
+import "vendor:veneer/text"
+import "vendor:veneer/raster"
+
+// ── the font shorthand ───────────────────────────────────────────────────────
+
+private const f32 BASE_FONT_SIZE = 16.0
+
+// "10px sans-serif".
+FontSpec default_font():
+    FontSpec f
+    f.size = 10.0
+    f.weight = 400.0
+    f.style = 0
+    copy_into(&f.families, &f.families_len, "sans-serif")
+    copy_into(&f.text, &f.text_len, "10px sans-serif")
+    return f
+
+private void copy_into(^[MAX_FONT]char8 dst, ^i32 n, []const char8 s):
+    i32 k = 0
+    for ch in s:
+        if k >= MAX_FONT:
+            break
+        dst^[k] = ch
+        k += 1
+    n^ = k
+
+private void push(^[MAX_FONT]char8 dst, ^i32 n, []const char8 s):
+    for ch in s:
+        if n^ >= MAX_FONT:
+            return
+        dst^[n^] = ch
+        n^ += 1
+
+// The serialization (`font` getter).
+[]const char8 font_text(^Ctx2D c):
+    []const char8 all = c^.st.font.text[0..<int(c^.st.font.text_len)]
+    return all
+
+[]const char8 font_families(^FontSpec f):
+    []const char8 all = f^.families[0..<int(f^.families_len)]
+    return all
+
+private bool is_space(char8 ch):
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == char8(12)
+
+// The px of a font-size token, or -1.
+private f32 size_px([]const char8 tok):
+    [8][]const char8 kw_names = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"]
+    [8]f32 kw_px = [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0]
+    for i in 0..<8:
+        if tok == kw_names[i]:
+            return kw_px[i]
+    if tok == "larger":
+        return BASE_FONT_SIZE * 1.2
+    if tok == "smaller":
+        return BASE_FONT_SIZE / 1.2
+    // number + unit
+    int n = #len(tok)
+    int i = 0
+    for i < n && ((tok[i] >= '0' && tok[i] <= '9') || tok[i] == '.' || tok[i] == '+' || tok[i] == '-' || tok[i] == 'e' && i > 0 && i + 1 < n && (tok[i + 1] >= '0' && tok[i + 1] <= '9')):
+        i += 1
+    if i == 0:
+        return -1.0
+    f64 v = 0.0
+    try v = parse.to_f64(tok[0..<i]) else:
+        return -1.0
+    if !math.is_finite(v) || v < 0.0:
+        return -1.0
+    []const char8 unit = tok[i..<n]
+    f64 px = 0.0
+    if unit == "px":
+        px = v
+    else if unit == "pt":
+        px = v * 4.0 / 3.0
+    else if unit == "pc":
+        px = v * 16.0
+    else if unit == "in":
+        px = v * 96.0
+    else if unit == "cm":
+        px = v * 96.0 / 2.54
+    else if unit == "mm":
+        px = v * 96.0 / 25.4
+    else if unit == "q":
+        px = v * 96.0 / 101.6
+    else if unit == "em" || unit == "rem":
+        px = v * f64(BASE_FONT_SIZE)
+    else if unit == "%":
+        px = v * f64(BASE_FONT_SIZE) / 100.0
+    else if unit == "" && v == 0.0:
+        px = 0.0
+    else:
+        return -1.0
+    return f32(px)
+
+// Parses CSS `font` shorthand `text` (Fonts 4 §3.7; system font keywords
+// are not taken): style, variant, weight and stretch in any order, a size
+// (`/line-height` dropped), then the family list. ok false: not a font
+// (the setter is then ignored).
+(FontSpec f, bool ok) parse_font([]const char8 text_in):
+    FontSpec f
+    f.weight = 400.0
+    ref []char8 low = strings.to_lower(strings.trim(text_in))
+    []const char8 t = low
+    defer #delete(low)
+    // CSS-wide keywords are not fonts here
+    if t == "inherit" || t == "initial" || t == "unset" || t == "revert" || #len(t) == 0:
+        return (f, false)
+    int n = #len(t)
+    int i = 0
+    []const char8 style_word = ""
+    []const char8 variant_word = ""
+    []const char8 weight_word = ""
+    []const char8 stretch_word = ""
+    f32 size = -1.0
+    int prefix = 0
+    for i < n:
+        for i < n && is_space(t[i]):
+            i += 1
+        int b = i
+        for i < n && !is_space(t[i]):
+            i += 1
+        []const char8 tok = t[b..<i]
+        if #len(tok) == 0:
+            break
+        // size[/line-height]
+        []const char8 sz = tok
+        i64 slash = strings.index_of(tok, '/')
+        if slash >= 0:
+            sz = tok[0..<slash]
+        f32 px = size_px(sz)
+        if px >= 0.0:
+            size = px
+            if slash >= 0 && slash == #len(tok) - 1:
+                // "12px/ 1.5": the line height is the next token
+                for i < n && is_space(t[i]):
+                    i += 1
+                for i < n && !is_space(t[i]):
+                    i += 1
+            else if slash < 0:
+                // "12px / 1.5"
+                int j = i
+                for j < n && is_space(t[j]):
+                    j += 1
+                if j < n && t[j] == '/':
+                    j += 1
+                    for j < n && is_space(t[j]):
+                        j += 1
+                    for j < n && !is_space(t[j]):
+                        j += 1
+                    i = j
+            break
+        prefix += 1
+        if prefix > 4:
+            return (f, false)
+        if tok == "normal":
+            continue
+        if tok == "italic" || tok == "oblique":
+            if #len(style_word) > 0:
+                return (f, false)
+            style_word = tok
+            f.style = 1 if tok == "italic" else 2
+            continue
+        if tok == "small-caps":
+            variant_word = tok
+            continue
+        if tok == "bold" || tok == "bolder" || tok == "lighter":
+            weight_word = tok
+            f.weight = 700.0 if tok != "lighter" else 100.0
+            continue
+        if tok == "ultra-condensed" || tok == "extra-condensed" || tok == "condensed" || tok == "semi-condensed" || tok == "semi-expanded" || tok == "expanded" || tok == "extra-expanded" || tok == "ultra-expanded":
+            stretch_word = tok
+            continue
+        f64 w = 0.0
+        try w = parse.to_f64(tok) else:
+            return (f, false)
+        if w < 1.0 || w > 1000.0:
+            return (f, false)
+        weight_word = tok
+        f.weight = f32(w)
+    if size < 0.0:
+        return (f, false)
+    f.size = size
+    // the family list: the original case, quotes removed
+    []const char8 orig = strings.trim(text_in)
+    []const char8 fam_low = strings.trim(t[i..<n])
+    if #len(fam_low) == 0:
+        return (f, false)
+    []const char8 fam = strings.trim(orig[#len(orig) - #len(fam_low)..<#len(orig)])
+    i32 fl = 0
+    bool first = true
+    strings.Splitter it = strings.splitter(fam, ",")
+    []const char8 part = ""
+    for strings.split_next(&it, &part):
+        []const char8 p = strings.trim(part)
+        if #len(p) >= 2 && (p[0] == '"' || p[0] == '\'') && p[#len(p) - 1] == p[0]:
+            p = p[1..<#len(p) - 1]
+        if #len(p) == 0:
+            return (f, false)
+        if !first:
+            push(&f.families, &fl, ",")
+        push(&f.families, &fl, p)
+        first = false
+    f.families_len = fl
+    // serialization: the non-initial words, the size in px, the families
+    i32 tl = 0
+    if #len(style_word) > 0:
+        push(&f.text, &tl, style_word)
+        push(&f.text, &tl, " ")
+    if #len(variant_word) > 0:
+        push(&f.text, &tl, variant_word)
+        push(&f.text, &tl, " ")
+    if #len(weight_word) > 0:
+        push(&f.text, &tl, weight_word)
+        push(&f.text, &tl, " ")
+    if #len(stretch_word) > 0:
+        push(&f.text, &tl, stretch_word)
+        push(&f.text, &tl, " ")
+    ref []char8 num = format_num(f64(size))
+    []const char8 ns = num
+    push(&f.text, &tl, ns)
+    #delete(num)
+    push(&f.text, &tl, "px ")
+    first = true
+    strings.Splitter it2 = strings.splitter(font_families(&f), ",")
+    for strings.split_next(&it2, &part):
+        if !first:
+            push(&f.text, &tl, ", ")
+        push(&f.text, &tl, part)
+        first = false
+    f.text_len = tl
+    return (f, true)
+
+// `font` setter: false (unchanged) when `v` is not a font.
+bool set_font(^Ctx2D c, []const char8 v):
+    (FontSpec f, bool ok) = parse_font(v)
+    if ok:
+        c^.st.font = f
+    return ok
+
+// `v` with at most six significant digits, trailing zeros dropped.
+ref []char8 format_num(f64 v):
+    ref []char8 o
+    if v != v:
+        o = #append(o, '0')
+        return o
+    bool neg = v < 0.0
+    f64 a = -v if neg else v
+    i32 int_digits = 1
+    f64 t = a
+    for t >= 10.0 && int_digits < 18:
+        t = t / 10.0
+        int_digits += 1
+    i32 dec = math.max(6 - int_digits, 0)
+    i64 scale = 1
+    for _ in 0..<dec:
+        scale *= 10
+    i64 q = i64(a * f64(scale) + 0.5)
+    if q == 0:
+        neg = false
+    i64 ip = q / scale
+    i64 fp = q % scale
+    if neg:
+        o = #append(o, '-')
+    ref []char8 is = #format(ip)
+    for ch in is:
+        o = #append(o, ch)
+    #delete(is)
+    if fp != 0:
+        [20]char8 fd
+        i32 k = dec - 1
+        i64 x = fp
+        for k >= 0:
+            fd[k] = char8(i32('0') + i32(x % 10))
+            x = x / 10
+            k -= 1
+        i32 last = dec - 1
+        for last >= 0 && fd[last] == '0':
+            last -= 1
+        o = #append(o, '.')
+        for j in 0..=last:
+            o = #append(o, fd[j])
+    return o
+
+// ── fonts through the text system ────────────────────────────────────────────
+
+private {u64: i32} g_fonts
+
+// Forgets the resolved fonts (a new text system).
+void forget_fonts():
+    using #heap:
+        #delete(g_fonts)
+        #delete(g_run_of)
+        if g_runs != nil:
+            #truncate(g_runs, 0)
+            #truncate(g_run_glyphs, 0)
+    g_fonts = {}
+    g_run_of = {}
+
+private u64 font_key(^FontSpec f):
+    u64 h = u64(14695981039346656037)
+    for ch in font_families(f):
+        h = (h ~ u64(u8(ch))) * u64(1099511628211)
+    h = (h ~ u64(math.nearest(f64(f^.size) * 64.0))) * u64(1099511628211)
+    h = (h ~ u64(f^.weight)) * u64(1099511628211)
+    h = (h ~ u64(f^.style)) * u64(1099511628211)
+    return h
+
+// The text system's face for the state's font (-1 without a text system).
+private i32 resolve_font(^Ctx2D c):
+    if !g_ts_live:
+        return -1
+    ^FontSpec f = &c^.st.font
+    u64 k = font_key(f)
+    i32 got = -1
+    try got = g_fonts[k] else:
+        got = -1
+    if got >= 0:
+        return got
+    [16][]const char8 fams
+    int nf = 0
+    strings.Splitter it = strings.splitter(font_families(f), ",")
+    []const char8 part = ""
+    for strings.split_next(&it, &part):
+        if nf < 16:
+            fams[nf] = part
+            nf += 1
+    text.FontRequest req
+    req.size = f^.size
+    req.weight = f^.weight
+    req.style = text.FontStyle.Normal
+    if f^.style == 1:
+        req.style = text.FontStyle.Italic
+    else if f^.style == 2:
+        req.style = text.FontStyle.Oblique
+        req.oblique_angle = 14.0
+    req.stretch = 100.0
+    i32 font = g_ts.font(fams[0..<nf], req)
+    using #heap:
+        g_fonts[k] = font
+    return font
+
+// ── glyph images (cached) ────────────────────────────────────────────────────
+
+private type GlyphKey:
+    i32 font
+    u32 id
+    u32 scale_bits
+    u8 sub
+
+private type CachedGlyph:
+    GlyphKey key
+    i32 width
+    i32 height
+    f32 left
+    f32 top
+    i64 at
+
+private ref []CachedGlyph g_glyphs
+private {u64: i32} g_glyph_of
+private ref []u8 g_glyph_px
+
+// Glyph pixel bytes kept before the cache starts over.
+private const i64 GLYPH_BUDGET = 16777216
+
+private u64 glyph_hash(GlyphKey k):
+    u64 h = u64(14695981039346656037)
+    h = (h ~ u64(u32(k.font))) * u64(1099511628211)
+    h = (h ~ u64(k.id)) * u64(1099511628211)
+    h = (h ~ u64(k.scale_bits)) * u64(1099511628211)
+    h = (h ~ u64(k.sub)) * u64(1099511628211)
+    return h
+
+private bool same_key(GlyphKey a, GlyphKey b):
+    return a.font == b.font && a.id == b.id && a.scale_bits == b.scale_bits && a.sub == b.sub
+
+// The cached A8 image of glyph `id` of `font` at `scale` with the pen's
+// fraction quantised to quarters (`sub` 0..3): its index in g_glyphs.
+private i32 glyph_image(i32 font, u32 id, f32 scale, u8 sub):
+    GlyphKey k = GlyphKey(font, id, u32(scale * 1024.0 + 0.5), sub)
+    u64 h = glyph_hash(k)
+    i32 at = -1
+    try at = g_glyph_of[h] else:
+        at = -1
+    if at >= 0 && same_key(g_glyphs[at].key, k):
+        return at
+    text.GlyphImage gi = g_ts.rasterize(font, id, scale, f32(sub) * 0.25)
+    using #heap:
+        if i64(#len(g_glyph_px)) > GLYPH_BUDGET:
+            #truncate(g_glyph_px, 0)
+            #truncate(g_glyphs, 0)
+            #delete(g_glyph_of)
+            g_glyph_of = {}
+        CachedGlyph cg
+        cg.key = k
+        cg.width = gi.width
+        cg.height = gi.height
+        cg.left = gi.left
+        cg.top = gi.top
+        cg.at = i64(#len(g_glyph_px))
+        int n = int(gi.width) * int(gi.height)
+        if gi.format == text.GlyphFormat.Color:
+            // colour emoji: their alpha as coverage (canvas text is one colour)
+            for i in 0..<n:
+                g_glyph_px = #append(g_glyph_px, gi.pixels[i * 4 + 3])
+        else:
+            for i in 0..<n:
+                g_glyph_px = #append(g_glyph_px, gi.pixels[i])
+        #delete(gi.pixels)
+        g_glyphs = #append(g_glyphs, cg)
+        at = i32(#len(g_glyphs)) - 1
+        g_glyph_of[h] = at
+    return at
+
+// ── shaped runs (cached: charts draw the same labels every frame) ──────────
+
+private type ShapedRun:
+    u64 key
+    i32 font
+    f32 width
+    i32 first
+    i32 count
+
+private ref []ShapedRun g_runs
+private ref []text.Glyph g_run_glyphs
+private {u64: i32} g_run_of
+
+// Runs kept before the cache starts over.
+private const i32 RUN_BUDGET = 512
+
+private u64 run_key(i32 font, []const char8 s):
+    u64 h = u64(14695981039346656037)
+    h = (h ~ u64(u32(font))) * u64(1099511628211)
+    for ch in s:
+        h = (h ~ u64(u8(ch))) * u64(1099511628211)
+    return h ~ (u64(#len(s)) << 40)
+
+// Shapes `s` in `font` into c^.run, through the cache (heap).
+private void shape_cached(^Ctx2D c, i32 font, []const char8 s):
+    u64 k = run_key(font, s)
+    i32 at = -1
+    try at = g_run_of[k] else:
+        at = -1
+    if c^.run.glyphs != nil:
+        #truncate(c^.run.glyphs, 0)
+    if at >= 0 && g_runs[at].key == k && g_runs[at].font == font:
+        ShapedRun r = g_runs[at]
+        for i in 0..<int(r.count):
+            c^.run.glyphs = #append(c^.run.glyphs, g_run_glyphs[int(r.first) + i])
+        c^.run.width = r.width
+        return
+    text.ShapeOptions o
+    g_ts.shape(font, s, o, &c^.run)
+    if i32(#len(g_runs)) >= RUN_BUDGET:
+        #truncate(g_runs, 0)
+        #truncate(g_run_glyphs, 0)
+        #delete(g_run_of)
+        g_run_of = {}
+    ShapedRun r = ShapedRun(k, font, c^.run.width, i32(#len(g_run_glyphs)), i32(#len(c^.run.glyphs)))
+    for g in c^.run.glyphs:
+        g_run_glyphs = #append(g_run_glyphs, g)
+    g_runs = #append(g_runs, r)
+    g_run_of[k] = i32(#len(g_runs)) - 1
+
+// ── laying a run out ─────────────────────────────────────────────────────────
+
+// What a run needs for drawing and measuring: its font, metrics, width,
+// and the offsets of the alignment point (x: from textAlign; y: the
+// alphabetic baseline below the textBaseline point).
+private type Line:
+    i32 font
+    text.FontMetrics fm
+    f32 width
+    f32 ax
+    f32 by
+
+// Shapes `s` (whitespace other than spaces becomes spaces) into c^.run.
+private Line layout_line(^Ctx2D c, []const char8 s):
+    Line l
+    l.font = resolve_font(c)
+    if l.font < 0:
+        return l
+    l.fm = g_ts.metrics(l.font)
+    ref []char8 clean = strings.clone(s)
+    for i in 0..<#len(clean):
+        char8 ch = clean[i]
+        if ch == '\t' || ch == '\n' || ch == '\r' || ch == char8(12):
+            clean[i] = ' '
+    []const char8 cs = clean
+    using #heap:
+        shape_cached(c, l.font, cs)
+    #delete(clean)
+    l.width = c^.run.width
+    u8 align = c^.st.align
+    bool rtl = c^.st.direction == DIR_RTL
+    if align == ALIGN_START:
+        align = ALIGN_RIGHT if rtl else ALIGN_LEFT
+    else if align == ALIGN_END:
+        align = ALIGN_LEFT if rtl else ALIGN_RIGHT
+    if align == ALIGN_RIGHT:
+        l.ax = -l.width
+    else if align == ALIGN_CENTER:
+        l.ax = -l.width * 0.5
+    l.by = baseline_shift(c^.st.baseline, l.fm)
+    return l
+
+// How far below the textBaseline point the alphabetic baseline is.
+private f32 baseline_shift(u8 b, text.FontMetrics fm):
+    if b == BASE_TOP:
+        return fm.ascent
+    if b == BASE_HANGING:
+        return fm.ascent * 0.8
+    if b == BASE_MIDDLE:
+        return (fm.ascent - fm.descent) * 0.5
+    if b == BASE_IDEOGRAPHIC || b == BASE_BOTTOM:
+        return -fm.descent
+    return 0.0
+
+// Sums the run's glyph masks into `out`, drawn at `scale` (device px per
+// text unit) with the alphabetic baseline origin at (ox, oy) in out's
+// pixel space.
+private void run_mask(^Ctx2D c, ^Line l, f32 scale, f32 ox, f32 oy, ^raster.Mask out):
+    // the bounds first
+    i32 x0 = 2147483647
+    i32 y0 = 2147483647
+    i32 x1 = -2147483647
+    i32 y1 = -2147483647
+    f32 pen = 0.0
+    int ng = #len(c^.run.glyphs)
+    for gi in 0..<ng:
+        text.Glyph g = c^.run.glyphs[gi]
+        f32 px = ox + (pen + g.x_offset) * scale
+        f32 py = f32(math.nearest(f64(oy + g.y_offset * scale)))
+        pen += g.advance
+        if g.id == 0 && g.advance == 0.0:
+            continue
+        f32 fl = f32(math.down(f64(px)))
+        u8 sub = u8(i32((px - fl) * 4.0) & 3)
+        i32 at = glyph_image(g.font, g.id, scale, sub)
+        CachedGlyph cg = g_glyphs[at]
+        if cg.width <= 0 || cg.height <= 0:
+            continue
+        i32 gx = i32(fl) + i32(cg.left)
+        i32 gy = i32(py) - i32(cg.top)
+        x0 = math.min(x0, gx)
+        y0 = math.min(y0, gy)
+        x1 = math.max(x1, gx + cg.width)
+        y1 = math.max(y1, gy + cg.height)
+    if x1 <= x0 || y1 <= y0:
+        raster.mask_reset(out, raster.IRect(0, 0, 0, 0))
+        return
+    raster.mask_reset(out, raster.IRect(x0, y0, x1 - x0, y1 - y0))
+    pen = 0.0
+    for gi in 0..<ng:
+        text.Glyph g = c^.run.glyphs[gi]
+        f32 px = ox + (pen + g.x_offset) * scale
+        f32 py = f32(math.nearest(f64(oy + g.y_offset * scale)))
+        pen += g.advance
+        if g.id == 0 && g.advance == 0.0:
+            continue
+        f32 fl = f32(math.down(f64(px)))
+        u8 sub = u8(i32((px - fl) * 4.0) & 3)
+        i32 at = glyph_image(g.font, g.id, scale, sub)
+        CachedGlyph cg = g_glyphs[at]
+        if cg.width <= 0 || cg.height <= 0:
+            continue
+        i32 gx = i32(fl) + i32(cg.left) - x0
+        i32 gy = i32(py) - i32(cg.top) - y0
+        for yy in 0..<cg.height:
+            int src = int(cg.at) + int(yy) * int(cg.width)
+            int dst = int(gy + yy) * int(out^.w) + int(gx)
+            for xx in 0..<cg.width:
+                u32 v = u32(out^.cov[#no_bounds dst + int(xx)]) + u32(g_glyph_px[#no_bounds src + int(xx)])
+                out^.cov[#no_bounds dst + int(xx)] = u8(math.min(v, u32(255)))
+
+// The outline of coverage `m` for strokeText: grown by `r` px minus shrunk
+// by `r` px (a square-root-free disc max/min filter), into `out`.
+private void outline_mask(^Ctx2D c, ^raster.Mask m, f32 r, ^raster.Mask out):
+    i32 ri = i32(math.up(f64(r)))
+    if ri < 1:
+        ri = 1
+    raster.IRect rr = raster.IRect(m^.x - ri, m^.y - ri, m^.w + 2 * ri, m^.h + 2 * ri)
+    raster.mask_reset(out, rr)
+    f32 r2 = r * r
+    for y in 0..<rr.h:
+        for x in 0..<rr.w:
+            i32 sx = rr.x + x
+            i32 sy = rr.y + y
+            u32 hi = 0
+            u32 lo = 255
+            for dy in -ri..=ri:
+                for dx in -ri..=ri:
+                    f32 d2 = f32(dx * dx + dy * dy)
+                    if d2 > r2 + 0.5:
+                        continue
+                    u32 v = u32(raster.mask_at(m, sx + dx, sy + dy))
+                    hi = math.max(hi, v)
+                    lo = math.min(lo, v)
+            out^.cov[int(y) * int(rr.w) + int(x)] = u8(hi - lo if hi > lo else 0)
+
+// Resamples local mask `src` (local px = text units × s, at `local_of`
+// device px: local = s · T⁻¹ · device) into device mask `out` within `clip`.
+private void map_mask(^raster.Mask src, raster.Transform to_device, raster.IRect clip, ^raster.Mask out):
+    (raster.Transform inv, bool ok) = raster.invert(to_device)
+    if !ok || src^.w == 0 || src^.h == 0:
+        raster.mask_reset(out, raster.IRect(0, 0, 0, 0))
+        return
+    // device bounds of the local rect's corners
+    [4]raster.Pt q
+    q[0] = raster.apply(to_device, f32(src^.x), f32(src^.y))
+    q[1] = raster.apply(to_device, f32(src^.x + src^.w), f32(src^.y))
+    q[2] = raster.apply(to_device, f32(src^.x), f32(src^.y + src^.h))
+    q[3] = raster.apply(to_device, f32(src^.x + src^.w), f32(src^.y + src^.h))
+    f32 bx0 = q[0].x
+    f32 by0 = q[0].y
+    f32 bx1 = q[0].x
+    f32 by1 = q[0].y
+    for i in 1..<4:
+        bx0 = math.min(bx0, q[i].x)
+        by0 = math.min(by0, q[i].y)
+        bx1 = math.max(bx1, q[i].x)
+        by1 = math.max(by1, q[i].y)
+    i32 ix0 = i32(math.down(f64(bx0))) - 1
+    i32 iy0 = i32(math.down(f64(by0))) - 1
+    i32 ix1 = i32(math.up(f64(bx1))) + 1
+    i32 iy1 = i32(math.up(f64(by1))) + 1
+    raster.IRect r = raster.irect_intersect(raster.IRect(ix0, iy0, ix1 - ix0, iy1 - iy0), clip)
+    raster.mask_reset(out, r)
+    for y in 0..<r.h:
+        for x in 0..<r.w:
+            f64 dxp = f64(r.x + x) + 0.5
+            f64 dyp = f64(r.y + y) + 0.5
+            f32 u = f32(inv.a * dxp + inv.c * dyp + inv.e) - 0.5
+            f32 v = f32(inv.b * dxp + inv.d * dyp + inv.f) - 0.5
+            f32 fu = f32(math.down(f64(u)))
+            f32 fv = f32(math.down(f64(v)))
+            i32 u0 = i32(fu)
+            i32 v0 = i32(fv)
+            f32 au = u - fu
+            f32 av = v - fv
+            f32 c00 = f32(raster.mask_at(src, u0, v0))
+            f32 c10 = f32(raster.mask_at(src, u0 + 1, v0))
+            f32 c01 = f32(raster.mask_at(src, u0, v0 + 1))
+            f32 c11 = f32(raster.mask_at(src, u0 + 1, v0 + 1))
+            f32 top = c00 + (c10 - c00) * au
+            f32 bot = c01 + (c11 - c01) * au
+            f32 val = top + (bot - top) * av
+            out^.cov[int(y) * int(r.w) + int(x)] = raster.unit_byte(val / 255.0)
+
+// fillText (`stroke` false) or strokeText: `max_width` < 0 for none.
+void draw_text(^Ctx2D c, []const char8 s, f64 x, f64 y, f64 max_width, bool stroke):
+    if !math.is_finite(x) || !math.is_finite(y) || #len(s) == 0 || c^.surf.w == 0:
+        return
+    if max_width == 0.0 || (max_width > 0.0 && !math.is_finite(max_width)):
+        return
+    using #heap:
+        Line l = layout_line(c, s)
+        if l.font < 0 || #len(c^.run.glyphs) == 0:
+            return
+        f32 squeeze = 1.0
+        if max_width > 0.0 && f64(l.width) > max_width:
+            squeeze = f32(max_width / f64(l.width))
+        // text space → device: the transform, the text origin, the squeeze
+        raster.Transform t = raster.mul(c^.st.m, raster.Transform(f64(squeeze), 0.0, 0.0, 1.0, x + f64(l.ax * squeeze), y + f64(l.by)))
+        bool simple = t.b == 0.0 && t.c == 0.0 && t.a > 0.0 && t.a == t.d
+        if simple:
+            f32 sc = f32(t.a)
+            run_mask(c, &l, sc, f32(t.e), f32(t.f), &c^.mask)
+            raster.mask_clip_rect(&c^.mask, raster.surface_rect(&c^.surf))
+        else:
+            f32 sc = f32(raster.max_scale(t))
+            if !(sc > 1.0e-4):
+                return
+            run_mask(c, &l, sc, 0.0, 0.0, &c^.mask2)
+            // local = sc × text space; device = t × (1/sc) × local
+            raster.Transform to_dev = raster.mul(t, raster.scale(1.0 / f64(sc), 1.0 / f64(sc)))
+            map_mask(&c^.mask2, to_dev, raster.surface_rect(&c^.surf), &c^.mask)
+        if stroke:
+            f32 hw = c^.st.line_width * 0.5 * f32(math.max(raster.max_scale(c^.st.m), 1.0e-6))
+            outline_mask(c, &c^.mask, hw, &c^.mask2)
+            raster.mask_clip_rect(&c^.mask2, raster.surface_rect(&c^.surf))
+            draw_mask(c, &c^.mask2, paint_of(c, c^.st.stroke, c^.st.m))
+        else:
+            if c^.st.fill.kind == STYLE_COLOR:
+                correct_text_mask(&c^.mask, c^.st.fill.color)
+            draw_mask(c, &c^.mask, paint_of(c, c^.st.fill, c^.st.m))
+
+// TextMetrics (HTML §4.12.5.1.15): width; actualBoundingBox left, right,
+// ascent, descent; fontBoundingBox ascent, descent; the hanging,
+// alphabetic and ideographic baselines — all from the textAlign and
+// textBaseline point.
+type Metrics:
+    f64 width
+    f64 left
+    f64 right
+    f64 ascent
+    f64 descent
+    f64 font_ascent
+    f64 font_descent
+    f64 hanging
+    f64 alphabetic
+    f64 ideographic
+
+// measureText(s) (zero metrics without a text system).
+Metrics measure_text(^Ctx2D c, []const char8 s):
+    Metrics m
+    using #heap:
+        Line l = layout_line(c, s)
+        if l.font < 0:
+            return m
+        m.width = f64(l.width)
+        m.font_ascent = f64(l.fm.ascent - l.by)
+        m.font_descent = f64(l.fm.descent + l.by)
+        m.alphabetic = f64(-l.by)
+        m.hanging = f64(l.fm.ascent * 0.8 - l.by)
+        m.ideographic = f64(-l.fm.descent - l.by)
+        if #len(c^.run.glyphs) == 0:
+            return m
+        // the ink: glyph images at 4x, in text units
+        f32 k = 4.0
+        run_mask(c, &l, k, 0.0, 0.0, &c^.mask2)
+        if c^.mask2.w == 0:
+            m.left = f64(-l.ax)
+            m.right = f64(l.ax)
+            return m
+        // tight bounds of the coverage
+        i32 lx = c^.mask2.w
+        i32 ly = c^.mask2.h
+        i32 hx = -1
+        i32 hy = -1
+        for y in 0..<c^.mask2.h:
+            for x in 0..<c^.mask2.w:
+                if c^.mask2.cov[int(y) * int(c^.mask2.w) + int(x)] > 8:
+                    lx = math.min(lx, x)
+                    ly = math.min(ly, y)
+                    hx = math.max(hx, x)
+                    hy = math.max(hy, y)
+        if hx < 0:
+            m.left = f64(-l.ax)
+            m.right = f64(l.ax)
+            return m
+        f32 left = f32(c^.mask2.x + lx) / k
+        f32 right = f32(c^.mask2.x + hx + 1) / k
+        f32 top = f32(c^.mask2.y + ly) / k
+        f32 bottom = f32(c^.mask2.y + hy + 1) / k
+        m.left = f64(-(left + l.ax))
+        m.right = f64(right + l.ax)
+        m.ascent = f64(-top - l.by)
+        m.descent = f64(bottom + l.by)
+    return m

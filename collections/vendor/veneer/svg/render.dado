@@ -1,0 +1,556 @@
+package svg
+
+import "core:math"
+import "core:strings"
+import "vendor:veneer/raster"
+import lexbor "vendor:lexbor"
+
+// The painting properties of an element, inherited ones from its parent
+// (SVG 2 §13, Painting): what a shape is filled and stroked with.
+type Style:
+    Paint fill
+    Paint stroke
+    f32 fill_opacity
+    f32 stroke_opacity
+    raster.FillRule fill_rule
+    Length stroke_width
+    raster.Cap cap
+    raster.Join join
+    f32 miter
+    [16]f32 dash
+    i32 ndash
+    Length dash_offset
+    bool visible
+    Rgba color
+    // not inherited
+    f32 opacity
+    bool display_none
+
+// The initial style of an outer <svg>: black fill, no stroke, `color`
+// the element's CSS colour.
+Style initial_style(Rgba current):
+    Style s
+    s.fill.kind = PaintKind.Color
+    s.fill.color = Rgba(0.0, 0.0, 0.0, 1.0)
+    s.stroke.kind = PaintKind.None
+    s.fill_opacity = 1.0
+    s.stroke_opacity = 1.0
+    s.fill_rule = raster.FillRule.NonZero
+    s.stroke_width = Length(1.0, U_PX, true)
+    s.cap = raster.Cap.Butt
+    s.join = raster.Join.Miter
+    s.miter = 4.0
+    s.ndash = 0
+    s.dash_offset = Length(0.0, U_PX, true)
+    s.visible = true
+    s.color = current
+    s.opacity = 1.0
+    return s
+
+// What a child starts from: the inherited properties, the rest initial.
+private Style inherit(^Style p):
+    Style s = p^
+    s.opacity = 1.0
+    s.display_none = false
+    return s
+
+// Scratch kept across renders (heap): the rasterizer, compositor, a mask and
+// a path. One per document (or per process; not thread-safe).
+type Renderer:
+    raster.Rasterizer r
+    raster.Compositor cp
+    raster.Mask mask
+    raster.Path path
+    bool ready
+
+void init_renderer(^Renderer rd):
+    if rd^.ready:
+        return
+    rd^.r = raster.create()
+    rd^.cp = raster.compositor()
+    rd^.path.verbs = #make([]u8, 64, #heap)
+    #truncate(rd^.path.verbs, 0)
+    rd^.path.pts = #make([]f32, 128, #heap)
+    #truncate(rd^.path.pts, 0)
+    rd^.mask.cov = #make([]u8, 256, #heap)
+    rd^.ready = true
+
+void free_renderer(^Renderer rd):
+    if !rd^.ready:
+        return
+    raster.destroy(&rd^.r)
+    raster.compositor_free(&rd^.cp)
+    raster.free_mask(&rd^.mask)
+    raster.free_path(&rd^.path)
+    rd^.ready = false
+
+// One render: where it draws and the viewport percentages resolve against.
+private type Ctx:
+    ^Renderer rd
+    raster.Surface target
+    f32 vw
+    f32 vh
+    lexbor.Node doc
+    i32 depth
+
+// Renders the outer `<svg>` element `el` into a new heap surface of
+// `round(css_w × scale)` × `round(css_h × scale)` device px: its content
+// box is css_w × css_h CSS px, `current` its CSS `color` (what
+// currentColor means). The caller owns the surface (`raster.surface_free`,
+// or hand its pixels to images.add_rgba).
+raster.Surface render(^Renderer rd, lexbor.Node el, f32 css_w, f32 css_h, f32 scale, Rgba current):
+    init_renderer(rd)
+    i32 dw = i32(math.max(1.0, math.nearest(f64(css_w * scale))))
+    i32 dh = i32(math.max(1.0, math.nearest(f64(css_h * scale))))
+    raster.Surface s = raster.surface_create(dw, dh)
+    if !(css_w > 0.0) || !(css_h > 0.0):
+        return s
+    Ctx c
+    c.rd = rd
+    c.target = s
+    c.vw = css_w
+    c.vh = css_h
+    c.doc = document_of(el)
+    raster.Transform dev = raster.scale(f64(dw) / f64(css_w), f64(dh) / f64(css_h))
+    Style st = initial_style(current)
+    apply_attributes(&c, el, &st)
+    if st.display_none:
+        return s
+    // the outer element's CSS opacity (style="") is the cascade's (a layer in
+    // paint); only its opacity attribute is ours
+    st.opacity = opacity_value(attr(el, "opacity"), 1.0)
+    raster.Transform m = dev
+    (f32 vx, f32 vy, f32 vbw, f32 vbh, bool has_vb) = parse_view_box(attr(el, "viewBox"))
+    if has_vb:
+        Aspect a = parse_aspect(attr(el, "preserveAspectRatio"))
+        m = raster.mul(dev, view_box_transform(vx, vy, vbw, vbh, 0.0, 0.0, css_w, css_h, a))
+        c.vw = vbw
+        c.vh = vbh
+    if st.opacity < 1.0:
+        draw_group_layer(&c, el, &st, m, st.opacity)
+    else:
+        draw_children(&c, el, &st, m)
+    return c.target
+
+// The value of attribute `name` ("" when absent).
+[]const char8 attr(lexbor.Node el, []const char8 name):
+    ([]const char8 v, bool found) = lexbor.get_attr(el, name)
+    if !found:
+        return ""
+    return v
+
+private bool has_attr(lexbor.Node el, []const char8 name):
+    ([]const char8 _, bool found) = lexbor.get_attr(el, name)
+    return found
+
+private lexbor.Node document_of(lexbor.Node n):
+    lexbor.Node d = n
+    for true:
+        lexbor.Node p = lexbor.parent(d)
+        if p == nil:
+            return d
+        d = p
+    return d
+
+// ---------------------------------------------------------------------------
+// Properties
+
+// Applies `el`'s presentation attributes, then its `style=""` declarations
+// (which win), to `st`.
+private void apply_attributes(^Ctx c, lexbor.Node el, ^Style st):
+    lexbor.Attr a = lexbor.first_attr(el)
+    for a != nil:
+        apply_prop(c, st, lexbor.attr_name(a), lexbor.attr_value(a))
+        a = lexbor.next_attr(a)
+    ([]const char8 css, bool found) = lexbor.get_attr(el, "style")
+    if found:
+        apply_style_text(c, st, css)
+
+// `prop: value; …` declarations, the subset of CSS a style attribute needs.
+private void apply_style_text(^Ctx c, ^Style st, []const char8 css):
+    int i = 0
+    int n = #len(css)
+    for i < n:
+        int j = i
+        for j < n && css[j] != ';':
+            j += 1
+        []const char8 decl = css[i..<j]
+        i64 colon = strings.index_of(decl, ':')
+        if colon > 0:
+            []const char8 name = strings.trim(decl[..<colon])
+            []const char8 value = strings.trim(decl[colon + 1..<#len(decl)])
+            // drop !important
+            i64 bang = strings.index_of(value, '!')
+            if bang >= 0:
+                value = strings.trim(value[..<bang])
+            apply_prop(c, st, name, value)
+        i = j + 1
+
+private f32 opacity_value([]const char8 v, f32 old):
+    Scan sc = Scan(strings.trim(v), 0)
+    f64 x = 0.0
+    if !number(&sc, &x):
+        return old
+    if !at_end(&sc) && sc.s[sc.i] == '%':
+        x = x / 100.0
+    return f32(math.clamp(x, 0.0, 1.0))
+
+// One property (a presentation attribute or a declaration); unknown names
+// and invalid values change nothing.
+private void apply_prop(^Ctx c, ^Style st, []const char8 name, []const char8 value_in):
+    []const char8 value = strings.trim(value_in)
+    if value == "inherit" || #len(value) == 0:
+        return
+    if name == "fill":
+        (Paint p, bool ok) = parse_paint(value)
+        if ok:
+            st^.fill = p
+    else if name == "stroke":
+        (Paint p, bool ok) = parse_paint(value)
+        if ok:
+            st^.stroke = p
+    else if name == "fill-opacity":
+        st^.fill_opacity = opacity_value(value, st^.fill_opacity)
+    else if name == "stroke-opacity":
+        st^.stroke_opacity = opacity_value(value, st^.stroke_opacity)
+    else if name == "opacity":
+        st^.opacity = opacity_value(value, st^.opacity)
+    else if name == "fill-rule":
+        if value == "evenodd":
+            st^.fill_rule = raster.FillRule.EvenOdd
+        else if value == "nonzero":
+            st^.fill_rule = raster.FillRule.NonZero
+    else if name == "stroke-width":
+        Length l = parse_length(value)
+        if l.ok && l.v >= 0.0:
+            st^.stroke_width = l
+    else if name == "stroke-linecap":
+        if value == "butt":
+            st^.cap = raster.Cap.Butt
+        else if value == "round":
+            st^.cap = raster.Cap.Round
+        else if value == "square":
+            st^.cap = raster.Cap.Square
+    else if name == "stroke-linejoin":
+        if value == "miter" || value == "miter-clip" || value == "arcs":
+            st^.join = raster.Join.Miter
+        else if value == "round":
+            st^.join = raster.Join.Round
+        else if value == "bevel":
+            st^.join = raster.Join.Bevel
+    else if name == "stroke-miterlimit":
+        Scan sc = Scan(value, 0)
+        f64 x = 0.0
+        if number(&sc, &x) && x >= 1.0:
+            st^.miter = f32(x)
+    else if name == "stroke-dasharray":
+        if value == "none":
+            st^.ndash = 0
+            return
+        Scan sc = Scan(value, 0)
+        [16]f32 d
+        i32 k = 0
+        bool bad = false
+        for k < 16:
+            skip_sep(&sc)
+            if at_end(&sc):
+                break
+            Length l
+            if !length_at(&sc, &l) || l.v < 0.0:
+                bad = true
+                break
+            d[k] = resolve(l, Axis.Diag, c^.vw, c^.vh)
+            k += 1
+        if bad:
+            st^.ndash = 0
+            return
+        st^.dash = d
+        st^.ndash = k
+    else if name == "stroke-dashoffset":
+        Length l = parse_length(value)
+        if l.ok:
+            st^.dash_offset = l
+    else if name == "visibility":
+        st^.visible = value == "visible"
+    else if name == "display":
+        st^.display_none = value == "none"
+    else if name == "color":
+        (Rgba col, bool cur, bool ok) = parse_color(value)
+        if ok && !cur:
+            st^.color = col
+
+// ---------------------------------------------------------------------------
+// The tree
+
+private bool is_svg_element(lexbor.Node n):
+    return lexbor.is_element(n) && lexbor.namespace_of(n) == lexbor.Namespace.Svg
+
+private void draw_children(^Ctx c, lexbor.Node el, ^Style st, raster.Transform m):
+    lexbor.Node ch = lexbor.first_child(el)
+    for ch != nil:
+        if is_svg_element(ch):
+            draw_element(c, ch, st, m)
+        ch = lexbor.next_sibling(ch)
+
+// Draws the children of `el` into a layer composited with `opacity`.
+private void draw_group_layer(^Ctx c, lexbor.Node el, ^Style st, raster.Transform m, f32 opacity):
+    raster.Surface saved = c^.target
+    c^.target = raster.surface_create(saved.w, saved.h)
+    draw_children(c, el, st, m)
+    raster.Surface layer = c^.target
+    c^.target = saved
+    raster.composite_surface(&c^.target, &layer, 0, 0, opacity)
+    raster.surface_free(&layer)
+
+private f32 len_attr(^Ctx c, lexbor.Node el, []const char8 name, Axis axis, f32 dflt):
+    ([]const char8 v, bool found) = lexbor.get_attr(el, name)
+    if !found:
+        return dflt
+    Length l = parse_length(v)
+    if !l.ok:
+        return dflt
+    return resolve(l, axis, c^.vw, c^.vh)
+
+private void draw_element(^Ctx c, lexbor.Node el, ^Style parent, raster.Transform pm):
+    if c^.depth > 32:
+        return
+    []const char8 name = lexbor.local_name(el)
+    if name == "defs" || name == "symbol" || name == "title" || name == "desc" || name == "metadata" || name == "linearGradient" || name == "radialGradient" || name == "clipPath" || name == "mask" || name == "pattern" || name == "style" || name == "script" || name == "marker" || name == "filter" || name == "foreignObject" || name == "text":
+        return
+    Style st = inherit(parent)
+    apply_attributes(c, el, &st)
+    if st.display_none:
+        return
+    raster.Transform m = pm
+    ([]const char8 tv, bool has_t) = lexbor.get_attr(el, "transform")
+    if has_t:
+        (raster.Transform t, bool ok) = parse_transform(tv)
+        if ok:
+            m = raster.mul(pm, t)
+    c^.depth += 1
+    if name == "g" || name == "a":
+        if st.opacity < 1.0:
+            draw_group_layer(c, el, &st, m, st.opacity)
+        else:
+            draw_children(c, el, &st, m)
+    else if name == "switch":
+        lexbor.Node ch = lexbor.first_child(el)
+        for ch != nil:
+            if is_svg_element(ch):
+                draw_element(c, ch, &st, m)
+                break
+            ch = lexbor.next_sibling(ch)
+    else if name == "svg":
+        f32 w = len_attr(c, el, "width", Axis.X, c^.vw)
+        f32 h = len_attr(c, el, "height", Axis.Y, c^.vh)
+        draw_viewport(c, el, el, &st, m, len_attr(c, el, "x", Axis.X, 0.0), len_attr(c, el, "y", Axis.Y, 0.0), w, h)
+    else if name == "use":
+        draw_use(c, el, &st, m)
+    else:
+        draw_shape(c, el, name, &st, m)
+    c^.depth -= 1
+
+// A new viewport (a nested <svg>, or a <symbol> or <svg> a <use> shows) at
+// (x, y, w, h): `vb_el`'s viewBox mapped into it, `el`'s children drawn.
+private void draw_viewport(^Ctx c, lexbor.Node el, lexbor.Node vb_el, ^Style st, raster.Transform m, f32 x, f32 y, f32 w, f32 h):
+    if !(w > 0.0) || !(h > 0.0):
+        return
+    f32 ovw = c^.vw
+    f32 ovh = c^.vh
+    raster.Transform mm = raster.mul(m, raster.translate(f64(x), f64(y)))
+    c^.vw = w
+    c^.vh = h
+    (f32 vx, f32 vy, f32 vbw, f32 vbh, bool has_vb) = parse_view_box(attr(vb_el, "viewBox"))
+    if has_vb:
+        Aspect a = parse_aspect(attr(vb_el, "preserveAspectRatio"))
+        mm = raster.mul(m, view_box_transform(vx, vy, vbw, vbh, x, y, w, h, a))
+        c^.vw = vbw
+        c^.vh = vbh
+    if st^.opacity < 1.0:
+        draw_group_layer(c, el, st, mm, st^.opacity)
+    else:
+        draw_children(c, el, st, mm)
+    c^.vw = ovw
+    c^.vh = ovh
+
+// The element whose id is `id` in the document, or nil.
+private lexbor.Node find_id(^Ctx c, []const char8 id):
+    lexbor.Node n = c^.doc
+    for n != nil:
+        if lexbor.is_element(n):
+            ([]const char8 v, bool found) = lexbor.get_attr(n, "id")
+            if found && v == id:
+                return n
+        n = lexbor.next_in_tree(n, c^.doc)
+    return nil
+
+private void draw_use(^Ctx c, lexbor.Node el, ^Style st, raster.Transform m):
+    ([]const char8 href, bool found) = lexbor.get_attr(el, "href")
+    if !found:
+        ([]const char8 h2, bool f2) = lexbor.get_attr(el, "xlink:href")
+        href = h2
+        found = f2
+    []const char8 t = strings.trim(href)
+    if !found || #len(t) < 2 || t[0] != '#':
+        return
+    lexbor.Node target = find_id(c, t[1..<#len(t)])
+    if target == nil || !is_svg_element(target):
+        return
+    // a use that contains itself draws nothing
+    lexbor.Node up = el
+    for up != nil:
+        if up == target:
+            return
+        up = lexbor.parent(up)
+    f32 x = len_attr(c, el, "x", Axis.X, 0.0)
+    f32 y = len_attr(c, el, "y", Axis.Y, 0.0)
+    []const char8 tn = lexbor.local_name(target)
+    if tn == "symbol" || tn == "svg":
+        Style ts = inherit(st)
+        apply_attributes(c, target, &ts)
+        if ts.display_none && tn == "svg":
+            return
+        f32 w = len_attr(c, el, "width", Axis.X, len_attr(c, target, "width", Axis.X, c^.vw))
+        f32 h = len_attr(c, el, "height", Axis.Y, len_attr(c, target, "height", Axis.Y, c^.vh))
+        raster.Transform tm = m
+        ([]const char8 tv, bool has_t) = lexbor.get_attr(target, "transform")
+        if has_t && tn == "symbol":
+            (raster.Transform tt, bool ok) = parse_transform(tv)
+            if ok:
+                tm = raster.mul(m, tt)
+        c^.depth += 1
+        draw_viewport(c, target, target, &ts, tm, x, y, w, h)
+        c^.depth -= 1
+        return
+    raster.Transform mm = raster.mul(m, raster.translate(f64(x), f64(y)))
+    draw_element(c, target, st, mm)
+
+// ---------------------------------------------------------------------------
+// Shapes
+
+// Builds `el`'s geometry into the renderer's path; false when it draws
+// nothing (a zero size, no data). `fillable`: whether it has an interior.
+private (bool ok, bool fillable) build_shape(^Ctx c, lexbor.Node el, []const char8 name, ^raster.Path p):
+    raster.reset(p)
+    if name == "path":
+        parse_path_data(attr(el, "d"), p)
+        return (!raster.is_empty_path(p), true)
+    if name == "rect":
+        f32 x = len_attr(c, el, "x", Axis.X, 0.0)
+        f32 y = len_attr(c, el, "y", Axis.Y, 0.0)
+        f32 w = len_attr(c, el, "width", Axis.X, 0.0)
+        f32 h = len_attr(c, el, "height", Axis.Y, 0.0)
+        if !(w > 0.0) || !(h > 0.0):
+            return (false, true)
+        bool hx = has_attr(el, "rx")
+        bool hy = has_attr(el, "ry")
+        f32 rx = len_attr(c, el, "rx", Axis.X, 0.0)
+        f32 ry = len_attr(c, el, "ry", Axis.Y, 0.0)
+        if hx && !hy:
+            ry = rx
+        if hy && !hx:
+            rx = ry
+        rx = math.clamp(rx, 0.0, w * 0.5)
+        ry = math.clamp(ry, 0.0, h * 0.5)
+        if rx > 0.0 && ry > 0.0:
+            raster.round_rect(p, x, y, w, h, [rx, rx, rx, rx], [ry, ry, ry, ry])
+        else:
+            raster.move_to(p, x, y)
+            raster.line_to(p, x + w, y)
+            raster.line_to(p, x + w, y + h)
+            raster.line_to(p, x, y + h)
+            raster.close_path(p)
+        return (true, true)
+    if name == "circle":
+        f32 cx = len_attr(c, el, "cx", Axis.X, 0.0)
+        f32 cy = len_attr(c, el, "cy", Axis.Y, 0.0)
+        f32 r = len_attr(c, el, "r", Axis.Diag, 0.0)
+        if !(r > 0.0):
+            return (false, true)
+        raster.ellipse_shape(p, cx, cy, r, r)
+        return (true, true)
+    if name == "ellipse":
+        f32 cx = len_attr(c, el, "cx", Axis.X, 0.0)
+        f32 cy = len_attr(c, el, "cy", Axis.Y, 0.0)
+        bool hx = has_attr(el, "rx")
+        bool hy = has_attr(el, "ry")
+        f32 rx = len_attr(c, el, "rx", Axis.X, 0.0)
+        f32 ry = len_attr(c, el, "ry", Axis.Y, 0.0)
+        if hx && !hy:
+            ry = rx
+        if hy && !hx:
+            rx = ry
+        if !(rx > 0.0) || !(ry > 0.0):
+            return (false, true)
+        raster.ellipse_shape(p, cx, cy, rx, ry)
+        return (true, true)
+    if name == "line":
+        raster.move_to(p, len_attr(c, el, "x1", Axis.X, 0.0), len_attr(c, el, "y1", Axis.Y, 0.0))
+        raster.line_to(p, len_attr(c, el, "x2", Axis.X, 0.0), len_attr(c, el, "y2", Axis.Y, 0.0))
+        return (true, false)
+    if name == "polyline" || name == "polygon":
+        []const char8 pts = attr(el, "points")
+        Scan sc = Scan(pts, 0)
+        int k = 0
+        for true:
+            skip_sep(&sc)
+            f64 x = 0.0
+            f64 y = 0.0
+            if !number(&sc, &x):
+                break
+            skip_sep(&sc)
+            if !number(&sc, &y):
+                break
+            if k == 0:
+                raster.move_to(p, f32(x), f32(y))
+            else:
+                raster.line_to(p, f32(x), f32(y))
+            k += 1
+        if k == 0:
+            return (false, true)
+        if name == "polygon":
+            raster.close_path(p)
+        return (true, true)
+    return (false, false)
+
+private Rgba paint_color(Paint pt, ^Style st):
+    if pt.kind == PaintKind.Current:
+        return st^.color
+    return pt.color
+
+private void draw_shape(^Ctx c, lexbor.Node el, []const char8 name, ^Style st, raster.Transform m):
+    ^raster.Path p = &c^.rd^.path
+    (bool ok, bool fillable) = build_shape(c, el, name, p)
+    if !ok || !st^.visible:
+        return
+    bool fill = fillable && st^.fill.kind != PaintKind.None
+    f32 sw = resolve(st^.stroke_width, Axis.Diag, c^.vw, c^.vh)
+    bool stroke = st^.stroke.kind != PaintKind.None && sw > 0.0
+    if !fill && !stroke:
+        return
+    f32 op = st^.opacity
+    if op < 1.0 && fill && stroke:
+        // fill and stroke are one group under opacity
+        raster.Surface saved = c^.target
+        c^.target = raster.surface_create(saved.w, saved.h)
+        paint_fill_stroke(c, st, m, fill, stroke, sw, 1.0)
+        raster.Surface layer = c^.target
+        c^.target = saved
+        raster.composite_surface(&c^.target, &layer, 0, 0, op)
+        raster.surface_free(&layer)
+        return
+    paint_fill_stroke(c, st, m, fill, stroke, sw, op)
+
+private void paint_fill_stroke(^Ctx c, ^Style st, raster.Transform m, bool fill, bool stroke, f32 sw, f32 alpha):
+    ^Renderer rd = c^.rd
+    raster.IRect clip = raster.surface_rect(&c^.target)
+    if fill:
+        raster.fill_path(&rd^.r, &rd^.path, m, st^.fill_rule, clip, &rd^.mask)
+        Rgba col = paint_color(st^.fill, st)
+        raster.composite(&rd^.cp, &c^.target, &rd^.mask, raster.solid(col.r, col.g, col.b, col.a * st^.fill_opacity), raster.Op.SourceOver, alpha, clip, nil)
+    if stroke:
+        raster.StrokeStyle ss = raster.StrokeStyle(sw, st^.cap, st^.join, st^.miter, resolve(st^.dash_offset, Axis.Diag, c^.vw, c^.vh))
+        []f32 dash = st^.dash[..<int(st^.ndash)]
+        raster.stroke_path(&rd^.r, &rd^.path, m, ss, dash, clip, &rd^.mask)
+        Rgba col = paint_color(st^.stroke, st)
+        raster.composite(&rd^.cp, &c^.target, &rd^.mask, raster.solid(col.r, col.g, col.b, col.a * st^.stroke_opacity), raster.Op.SourceOver, alpha, clip, nil)

@@ -1,0 +1,150 @@
+// Coverage masks (`fill_mask`): a mask is planned at the device scale into
+// nine-patch cells (masks.plan); uniform cells are rects, the others are
+// coverage images rendered once per key (masks.render) into mask atlases —
+// RGBA8 (v, v, v, v), like coverage glyphs — and drawn tinted with the
+// premultiplied colour, 1:1 or (1 px strips) stretched with the source
+// pinned to the texel's centre.
+//
+// The mask atlases and cache are separate from the glyph cache so that they
+// can be dropped whole: at `begin_frame`, when the cached masks hold more
+// than MASK_BUDGET pixels and twice what the last frame used, everything is
+// forgotten (and re-rendered as frames need it). In steady state nothing is rendered or uploaded.
+package raylib_backend
+
+import "vendor:raylib"
+import "vendor:veneer/base"
+import "vendor:veneer/masks"
+
+// Mask pixels kept between frames, at most.
+const i64 MASK_BUDGET = 4194304
+
+// A rendered mask: where it is in the mask atlases, or (`atlas` -1) a
+// uniform coverage `value`.
+type MaskSlot:
+    i32 atlas
+    i32 x
+    i32 y
+    i32 w
+    i32 h
+    f32 value
+    // Its pixels (w × h of its key), counted towards the cache.
+    i64 px
+
+// Count slot `idx` (`px` pixels) as used in this frame, once.
+private void mask_touch(^RaylibBackend b, i32 idx, i64 px):
+    using #heap:
+        for i64(#len(b.mask_seen)) <= i64(idx):
+            b.mask_seen = #append(b.mask_seen, u32(0))
+    if b.mask_seen[idx] != b.frame_no:
+        b.mask_seen[idx] = b.frame_no
+        b.mask_frame_px += px
+
+// The slot of key `k`: cached, or rendered and packed now.
+private i32 mask_slot(^RaylibBackend b, ^masks.Key k):
+    i32 have = masks.cache_get(&b.mask_cache, k)
+    if have >= 0:
+        mask_touch(b, have, b.mask_slots[have].px)
+        return have
+    using #heap:
+        ref []u8 cov = masks.render(k)
+        i32 w = k^.v[0]
+        i32 h = k^.v[1]
+        MaskSlot sl
+        sl.atlas = -1
+        if #len(cov) == 0 || masks.is_uniform(cov):
+            sl.value = f32(cov[0]) / 255.0 if #len(cov) > 0 else 0.0
+        else:
+            (i32 a, i32 ax, i32 ay) = place_in(&b.mask_atlases, w, h)
+            ^Atlas at = &b.mask_atlases[a]
+            for r in 0..<h:
+                i64 row = (i64(ay + r) * i64(at.width) + i64(ax)) * 4
+                i64 src = i64(r) * i64(w)
+                for c in 0..<w:
+                    u8 v = cov[src + i64(c)]
+                    i64 o = row + i64(c) * 4
+                    at.pixels[o] = v
+                    at.pixels[o + 1] = v
+                    at.pixels[o + 2] = v
+                    at.pixels[o + 3] = v
+            mark_dirty(at, ay, ay + h)
+            sl.atlas = a
+            sl.x = ax
+            sl.y = ay
+            sl.w = w
+            sl.h = h
+        #delete(cov)
+        sl.px = i64(w) * i64(h)
+        i32 idx = i32(#len(b.mask_slots))
+        b.mask_slots = #append(b.mask_slots, sl)
+        masks.cache_put(&b.mask_cache, k, idx, sl.px)
+        mask_touch(b, idx, sl.px)
+        return idx
+
+// A device-px rect in `c`, clipped.
+private void device_rect(^RaylibBackend b, base.Rect d, base.Color c):
+    base.Rect r = d
+    if b.opt.clip == ClipMode.Software:
+        r = base.intersect(r, clip_top(b))
+    if base.is_empty(r):
+        return
+    raylib.DrawRectangleRec(raylib.Rectangle(r.x, r.y, r.w, r.h), premul(c))
+
+void paint_mask(^RaylibBackend b, base.Rect dst, masks.Mask m, base.Color c):
+    if !b.in_frame || c.a <= 0.0:
+        return
+    using #heap:
+        masks.plan(&b.planner, base.translate(dst, 0.0 - b.view_x, 0.0 - b.view_y), m, device_scale(b))
+        #truncate(b.draw_slots, 0)
+        for cell in b.planner.cells:
+            i32 si = -1
+            if cell.image:
+                si = mask_slot(b, &cell.key)
+            b.draw_slots = #append(b.draw_slots, si)
+        for a in 0..<i32(#len(b.mask_atlases)):
+            atlas_upload_at(b, &b.mask_atlases[a])
+    raylib.Color tint = premul(c)
+    for i in 0..<#len(b.planner.cells):
+        masks.Cell cell = b.planner.cells[i]
+        base.Rect d = base.Rect(f32(cell.x), f32(cell.y), f32(cell.w), f32(cell.h))
+        if !cell.image:
+            device_rect(b, d, base.fade(c, cell.value))
+            continue
+        MaskSlot sl = b.mask_slots[b.draw_slots[i]]
+        if sl.atlas < 0:
+            if sl.value > 0.0:
+                device_rect(b, d, base.fade(c, sl.value))
+            continue
+        base.Rect src = base.Rect(f32(sl.x), f32(sl.y), f32(sl.w), f32(sl.h))
+        if cell.stretch_x:
+            src.x += 0.5
+            src.w = 0.0
+        if cell.stretch_y:
+            src.y += 0.5
+            src.h = 0.0
+        draw_texture_clipped(b, b.mask_atlases[sl.atlas].tex, src, d, tint)
+
+// Forgets every mask when the cache is over budget (between frames): over
+// MASK_BUDGET and over twice the pixels the last frame used, so the masks
+// one frame needs are never dropped just to be rendered and uploaded again.
+void masks_frame_start(^RaylibBackend b):
+    b.mask_last_px = b.mask_frame_px
+    b.mask_frame_px = 0
+    b.frame_no += 1
+    i64 budget = MASK_BUDGET
+    if 2 * b.mask_last_px > budget:
+        budget = 2 * b.mask_last_px
+    if b.mask_cache.pixels <= budget:
+        return
+    masks_release(b)
+
+// Frees the mask atlases and forgets every mask.
+void masks_release(^RaylibBackend b):
+    for i in 0..<#len(b.mask_atlases):
+        if b.mask_atlases[i].has_tex:
+            raylib.UnloadTexture(b.mask_atlases[i].tex)
+        if b.mask_atlases[i].pixels != nil:
+            #delete(b.mask_atlases[i].pixels)
+    #truncate(b.mask_atlases, 0)
+    #truncate(b.mask_slots, 0)
+    #truncate(b.mask_seen, 0)
+    masks.cache_reset(&b.mask_cache)

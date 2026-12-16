@@ -1,0 +1,296 @@
+package dados_runtime
+
+// The runtime: `script.Runtime` for `<script type="text/dados">` tags.
+//
+//     dados_runtime.DadosRuntime rt = dados_runtime.create(
+//         dados_runtime.registry(app.dados_run, app.dados_names()))
+//     rt.begin(&page)                 // one VM per page
+//     for each tag rt claims, in processing-model order: rt.run(&tag)
+//     each host frame: rt.frame(now)  // channel handlers; handler failures
+//     rt.begin_task() / rt.end_task() // around host event dispatch (budget)
+//     rt.end()
+//
+// Every failure becomes a diagnostic in `page.diags` (SCRIPTING.md rule 5):
+// SCR0101 (no registered class), SCR0102 (inline body), SCR0103 (failed in
+// `init` / `ready`, with the script's error text and stack line), and two
+// codes proposed here: SCR0104 (stopped: over the per-call budget) and
+// SCR0105 (a script's event or channel handler failed).
+
+import "core:fmt"
+import "core:script"
+import "core:strings"
+import seam "vendor:veneer/script"
+import dom "vendor:veneer/dom"
+import "vendor:veneer/diag"
+import "vendor:veneer/base"
+
+// The code for a call stopped by the budget (proposed; not yet in the
+// catalogue, where it is reported as an uncatalogued error until added).
+const []const char8 CODE_BUDGET = "SCR0104"
+// The code for a handler failure outside `init`/`ready` (proposed).
+const []const char8 CODE_HANDLER = "SCR0105"
+
+// The page's runtime state, on the heap: the VM's sinks and the watchdog
+// are pointed at from other code (the VM, the watchdog thread) for the VM's
+// life, so they must not move.
+private type State:
+    ^seam.PageContext page
+    // The page's dom document (`dom.current()` at `begin`), selected before
+    // every call into the VM.
+    i64 doc
+    bool has_vm
+    VM vm
+    Watch watch
+    i64 budget_ns
+    // The sinks of one call the runtime makes (scoped with `using`).
+    ref []char8 call_out
+    ref []char8 call_err
+    // The VM's own sinks: what its scripts print and how they fail outside
+    // the runtime's calls (event handlers the host dispatches through dom).
+    ref []char8 vm_out
+    ref []char8 vm_err
+    // Everything the page's scripts printed, for the host (`take_output`).
+    ref []char8 output
+    // Statistics (tests, the host's status line).
+    i32 vms_made
+    i32 stops
+    i32 ran
+
+type DadosRuntime using seam.Runtime:
+    Registry reg
+    // Also write what scripts print to standard output as it is captured.
+    bool echo_output
+    ref State st
+    bool begun
+
+    bool claims(^self, ^const seam.ScriptTag t):
+        return t^.kind == seam.ScriptKind.Dados
+
+    void begin(^self, ^seam.PageContext page):
+        if self.begun:
+            self.end()
+        self.st = #new(State)
+        self.st^.page = page
+        self.st^.doc = dom.current()
+        f64 ms = page^.task_budget_ms
+        self.st^.budget_ns = i64(ms * 1000000.0) if ms > 0.0 else 0
+        if self.st^.budget_ns > 0:
+            _ = watch_open(&self.st^.watch)
+        self.begun = true
+
+    void run(^self, ^const seam.ScriptTag t):
+        if !self.begun || !self.claims(t):
+            return
+        ^State s = self.st
+        ^seam.PageContext page = s^.page
+        if !t^.has_src:
+            diag.report_code(page^.diags, "SCR0102", t^.tag_span, "an inline `<script type=\"text/dados\">` is not run", "", "", "")
+            return
+        []const char8 written = t^.src
+        []const char8 key = registry_key(written)
+        if !self.reg.has(key):
+            ref []char8 m = #format("`", written, "` names no DadoScript class this application was built with")
+            ref []char8 dym = diag.did_you_mean(key, self.reg.names)
+            []const char8 dym_s = dym
+            diag.report_code(page^.diags, "SCR0101", t^.tag_span, m, "", "", dym_s)
+            #delete(m)
+            #delete(dym)
+            return
+        if !ensure_vm(s, t^.tag_span):
+            return
+        _ = dom.select(s^.doc)
+        i32 stage = STAGE_NONE
+        i64 status = 0
+        i32 code = 0
+        bool failed = false
+        RunFn f = self.reg.run
+        VM vm = s^.vm
+        watch_arm(&s^.watch, vm, s^.budget_ns)
+        using out: fmt.to_run(&s^.call_out), err: fmt.to_run(&s^.call_err):
+            try status = f(vm, key, &stage) else c:
+                failed = true
+                code = c
+        bool over = watch_disarm(&s^.watch)
+        s^.ran += 1
+        take_call_output(s, self.echo_output)
+        []const char8 phase = "`ready`" if stage == STAGE_READY else "`init`"
+        if over:
+            ref []char8 what = #format("`", written, "` was stopped in ", phase)
+            report_budget(s, t^.tag_span, what)
+            #delete(what)
+        else if failed && stage == STAGE_NONE:
+            ref []char8 m = #format("`", written, "` names no DadoScript class this application was built with")
+            diag.report_code(page^.diags, "SCR0101", t^.tag_span, m, "the application's registry lists the name, but its run function has no arm for it: regenerate it with script/dados/gen/gen_registry.py", "", "")
+            #delete(m)
+        else if failed || status != 0:
+            ref []char8 m = #format("`", written, "` failed in ", phase)
+            if !failed:
+                #delete(m)
+                m = #format("`", written, "` failed in ", phase, " (status ", status, ")")
+            []const char8 why = strings.trim(s^.call_err)
+            ref []char8 reason
+            if #len(why) > 0:
+                reason = strings.clone(why)
+            else if failed:
+                reason = #format("`init` failed with code ", code)
+            else:
+                reason = #format("`ready` answered ", status)
+            diag.report_code(page^.diags, "SCR0103", t^.tag_span, m, reason)
+            #delete(m)
+            #delete(reason)
+        #truncate(s^.call_err, 0)
+
+    bool frame(^self, f64 now):
+        if !self.begun:
+            return false
+        ^State s = self.st
+        if s^.has_vm:
+            _ = dom.select(s^.doc)
+            VM vm = s^.vm
+            watch_arm(&s^.watch, vm, s^.budget_ns)
+            i64 delivered = #script_pump(vm)
+            bool over = watch_disarm(&s^.watch)
+            if over:
+                report_budget(s, base.NO_SPAN, "a DadoScript channel handler was stopped")
+            _ = delivered
+        report_handler_failures(s, self.echo_output)
+        // DadoScript timers are v2 (SCRIPTING.md): nothing is ever pending.
+        // (Animation frames are dom's: dom/frames.dado, run by the host.)
+        return false
+
+    f64 next_due(^self, f64 now):
+        return 1.0e300
+
+    void end(^self):
+        if !self.begun:
+            return
+        ^State s = self.st
+        watch_close(&s^.watch)
+        report_handler_failures(s, self.echo_output)
+        retire_vm(s)
+        #delete(s^.call_out)
+        #delete(s^.call_err)
+        #delete(s^.vm_out)
+        #delete(s^.vm_err)
+        #delete(s^.output)
+        #delete(self.st)
+        self.begun = false
+
+    // The host calls these around an input event it dispatches through dom
+    // (dom.click etc.), so a DadoScript listener is held to the same per-call
+    // budget. (`script.Runtime` has no such hook yet; see the report.)
+    void begin_task(^self):
+        if !self.begun || !self.st^.has_vm:
+            return
+        _ = dom.select(self.st^.doc)
+        VM vm = self.st^.vm
+        watch_arm(&self.st^.watch, vm, self.st^.budget_ns)
+
+    void end_task(^self):
+        if !self.begun:
+            return
+        if watch_disarm(&self.st^.watch):
+            report_budget(self.st, base.NO_SPAN, "a DadoScript event handler was stopped")
+        report_handler_failures(self.st, self.echo_output)
+
+    // Everything the page's scripts printed since the last call (the caller
+    // `#delete`s it).
+    ref []char8 take_output(^self):
+        ref []char8 out
+        if !self.begun:
+            return out
+        report_handler_failures(self.st, self.echo_output)
+        out = self.st^.output
+        ref []char8 empty
+        self.st^.output = empty
+        return out
+
+    // How many scripts `run` called into a VM, how many VMs were made, and
+    // how many calls the budget stopped.
+    i32 scripts_run(self):
+        return self.st^.ran if self.begun else 0
+
+    i32 vms_made(self):
+        return self.st^.vms_made if self.begun else 0
+
+    i32 budget_stops(self):
+        return self.st^.stops if self.begun else 0
+
+// A runtime over the application's registry (`begin` makes its VM).
+DadosRuntime create(Registry reg):
+    DadosRuntime r
+    r.reg = reg
+    return r
+
+// ── the VM ───────────────────────────────────────────────────────────────────
+
+// Makes the page's VM if it has none (first script, or after a stop ended
+// the last one); reports SCR0103 at `span` when the engine cannot be made.
+private bool ensure_vm(^State s, base.Span span):
+    if s^.has_vm:
+        return true
+    try VM vm = #script_vm(out: fmt.to_run(&s^.vm_out), err: fmt.to_run(&s^.vm_err), on_error: script.CONTINUE) else code:
+        ref []char8 why = #format("the DadoScript engine could not be made (code ", code, "): ", #script_error())
+        diag.report_code(s^.page^.diags, "SCR0103", span, "no DadoScript VM for this page", why)
+        #delete(why)
+        return false
+    s^.vm = vm
+    s^.has_vm = true
+    s^.vms_made += 1
+    return true
+
+// Deletes the VM (every instance in it; a handler a script left registered
+// with dom fails `script.STALE` from then on, never reaching freed memory).
+private void retire_vm(^State s):
+    if !s^.has_vm:
+        return
+    VM vm = s^.vm
+    #delete(vm)
+    s^.has_vm = false
+
+// ── diagnostics ──────────────────────────────────────────────────────────────
+
+// Reports a stop by the budget ("<what>: it ran past the 50 ms budget"),
+// retires the stopped VM and drops what the stopped engine left in its sinks.
+private void report_budget(^State s, base.Span span, []const char8 what):
+    s^.stops += 1
+    f64 ms = s^.page^.task_budget_ms
+    i64 whole = i64(ms)
+    ref []char8 message
+    if f64(whole) == ms:
+        message = #format(what, ": it ran past the ", whole, " ms budget")
+    else:
+        message = #format(what, ": it ran past the ", ms, " ms budget")
+    diag.report_code(s^.page^.diags, CODE_BUDGET, span, message, "each call into a DadoScript VM runs under the page's per-call budget (SCRIPTING.md, Decisions 3); the VM was stopped, its instances end, and the page's later scripts run in a fresh VM. DOM changes made before the stop stay", "", "make the work incremental (do a slice per frame), or raise the host's task budget")
+    #delete(message)
+    retire_vm(s)
+    #truncate(s^.call_err, 0)
+
+// Moves what one call printed into the page's output.
+private void take_call_output(^State s, bool echo):
+    if #len(s^.call_out) == 0:
+        return
+    []const char8 o = s^.call_out
+    if echo:
+        fmt.print(o)
+    using #heap:
+        for i in 0..<#len(o):
+            s^.output = #append(s^.output, o[i])
+    #truncate(s^.call_out, 0)
+
+// Moves what the VM printed outside the runtime's calls into the page's
+// output, and reports what failed there (event handlers dispatched through
+// dom, channel handlers) as one SCR0105.
+private void report_handler_failures(^State s, bool echo):
+    if #len(s^.vm_out) > 0:
+        []const char8 o = s^.vm_out
+        if echo:
+            fmt.print(o)
+        using #heap:
+            for i in 0..<#len(o):
+                s^.output = #append(s^.output, o[i])
+        #truncate(s^.vm_out, 0)
+    []const char8 why = strings.trim(s^.vm_err)
+    if #len(why) > 0:
+        diag.report_code(s^.page^.diags, CODE_HANDLER, base.NO_SPAN, "a DadoScript handler failed", why, "", "")
+    #truncate(s^.vm_err, 0)

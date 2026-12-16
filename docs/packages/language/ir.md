@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.9 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:ir
 
@@ -10,7 +10,7 @@ with its family.
 
 ## Declarations
 
-130 declarations, 126 public.
+135 declarations, 129 public.
 
 * `u32 konst(u32 c)`
 * `bool is_const(u32 opd)`
@@ -25,7 +25,7 @@ with its family.
 * `void otherwise(^Fn f, u32 head)` — An IF's then-body ends here and its else-body starts.
 * `u32 span(^Fn f, u32 i)` — A head's whole length.
 * `u32 fn_ref(^Fn f, u32 pkg, u32 name, u8 flags)` — The function reference `(pkg, name)`, added once.
-* `u32 verify(^Fn f)` — Structure holds: every body ends inside its parent, operands name slots,…
+* `u32 verify(^Fn f)` — Structure holds: every body ends inside its parent; every operand (`dst`,…
 * `const u32 NONE = 0xFFFFFFFF`
 * `const u8 O_BLOCK = 0` — Ops. A body is the ops after its head, `len` of them; `break n` and…
 * `const u8 O_LOOP = 1`
@@ -101,6 +101,7 @@ with its family.
 * `const u8 CK_STALE = 5`
 * `const u8 CK_FLOAT_INT = 6`
 * `const u8 CK_SENT = 7`
+* `const u8 CK_EDGE = 8`
 * `const u8 F_PURE = 1` — Op facts.
 * `const u8 F_MAY_TRAP = 2`
 * `const u8 E_READS = 1` — O_C_INLINE effects.
@@ -137,4 +138,6 @@ with its family.
 * `const u8 H_BROKEN = 8` — Its check raised an error: analysis skips it.
 * `type Fn` — One function's IR. `node` is item-relative (from the item's first node),…
 * `void Fn.free(^self)`
+* `const [22][]const char8 FIELDS = ("n--", "npn", "pnn", "n--", "n--", "p--", "pnn", "p--", "p--", "pp-", "pnn", "pp-", "p--", "nnp", "pnp", "nnn", "nn-", "p--", "n--", "ppp", "pn-", "p--")` — What `a`, `b` and `c` of each op hold, one letter each: `p` an operand (a…
+* `char8 field_kind(u8 o, i64 k)` — The letter for field `k` (0 `a`, 1 `b`, 2 `c`) of op `o`.
 * `void print(^Fn f, ^ref []char8 out)`

@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:fmt
 
 core:fmt — where rendered bytes go, and what shape they arrive in.
@@ -12,7 +12,7 @@ core:fmt — where rendered bytes go, and what shape they arrive in.
 
     _ = fmt.put_string("n = ", out)
     _ = fmt.put_signed(42, out)
-    string8 line = fmt.written(c)      // the bytes, as a view
+    []const char8 line = fmt.written(c)      // the bytes, as a view
 
 **The compiler owns what a value looks like; this package owns where it goes
 and how it is shaped.** `#render(v, sink)` renders one value in the one form
@@ -142,10 +142,10 @@ checked by the type system rather than by a runtime scan of a string.
 
 ## Declarations
 
-105 declarations, 46 public.
+106 declarations, 46 public.
 
 * `i64 put_bytes([]char8 bytes, Sink out)` — Hand `bytes` to `out`, and answer how many it took.
-* `i64 put_string(string8 s, Sink out)` — The bytes of a `string8`, written whole — embedded `\0` included, because a…
+* `i64 put_string([]const char8 s, Sink out)` — The bytes of a `[]const char8`, written whole — embedded `\0` included, because a…
 * `i64 put_cstring(cstring c, Sink out)` — The bytes at `c`, up to its `\0`. One walk to find the length C threw away —…
 * `i64 put_char(char8 b, Sink out)` — One byte.
 * `i64 put_repeat(char8 b, i64 n, Sink out)` — `b`, `n` times. `n <= 0` writes nothing. This is what every alignment in the…
@@ -162,13 +162,13 @@ checked by the type system rather than by a runtime scan of a string.
 * `i32 render_unsigned($T value, []char8 into) where T is int && T in (u8, u16, u32, u64)` — `value` in decimal, as `put_unsigned` writes it, at the start of `into`.
 * `i64 put_hex($T value, i32 digits, bool upper, bool prefix, Sink out) where T is int && T in (u8, u16, u32, u64)` — Hexadecimal, with an optional `0x` and an optional minimum digit count that…
 * `i64 put_binary($T value, i32 digits, bool prefix, Sink out) where T is int && T in (u8, u16, u32, u64)` — Binary, with an optional `0b` and the same floor rule as `put_hex`.
-* `i64 put_string_pad(string8 s, Pad p, Sink out)` — A `string8` in a field, measured in display columns (`chars.display_width`):
+* `i64 put_string_pad([]const char8 s, Pad p, Sink out)` — A `[]const char8` in a field, measured in display columns (`chars.display_width`):
 * `i64 put_signed_pad($T value, Pad p, Sink out) where T is int && T in (i8, i16, i32, i64)` — A signed decimal in a field.
 * `i64 put_unsigned_pad($T value, Pad p, Sink out) where T is int && T in (u8, u16, u32, u64)` — An unsigned decimal in a field.
 * `i64 put_bool(bool v, Sink out)` — `true` or `false`, which is what the compiler's own renderer writes.
-* `i64 put_bool_as(bool v, string8 when_true, string8 when_false, Sink out)` — `v` as one of two words the caller chose — `yes`/`no`, `on`/`off`, `1`/`0`.
-* `i64 put_quoted(string8 s, Sink out)` — `s` between double quotes, with the eight escapes the language's own literals…
-* `i64 put_float($T value, i32 places, Sink out) where T is float` — `value` with exactly `places` places after the point, rounded half away from…
+* `i64 put_bool_as(bool v, []const char8 when_true, []const char8 when_false, Sink out)` — `v` as one of two words the caller chose — `yes`/`no`, `on`/`off`, `1`/`0`.
+* `i64 put_quoted([]const char8 s, Sink out)` — `s` between double quotes, with the eight escapes the language's own literals…
+* `i64 put_float($T value, i32 places, Sink out) where T is float` — `value` with exactly `places` places after the point: the exact binary…
 * `i64 put_float_pad($T value, i32 places, Pad p, Sink out) where T is float` — `value` as `put_float` writes it, in a field: the padding goes around the…
 * `i32 render_float($T value, i32 places, []char8 into) where T is float` — `value` as `put_float` writes it, at the start of `into`. Answers how many…
 * `i64 put_float_exp($T value, i32 places, Sink out) where T is float` — `value` in exponent notation, `d.ddde+NN`: one digit before the point,…
@@ -178,7 +178,7 @@ checked by the type system rather than by a runtime scan of a string.
 * `type Cursor` — Where a `to_bytes` sink is up to. `into` is the caller's storage, `used` is…
 * `Cursor over([]char8 into)` — A cursor over storage the caller owns.
 * `Sink to_bytes(^Cursor c)` — A sink that fills a cursor and drops what will not fit.
-* `string8 written(Cursor c)` — What has landed in the cursor so far, as text. Free — a window over the…
+* `[]const char8 written(Cursor c)` — What has landed in the cursor so far, as text. Free — a window over the…
 * `void rewind(^Cursor c)` — Forget the bytes without forgetting the storage. The overflow flag goes with…
 * `Sink to_run(^ref([]char8) dst)` — A sink that appends to a run the caller owns, growing it as needed.
 * `Sink counting(^i64 n)` — A sink that writes nothing and adds every byte it is offered to `n`.

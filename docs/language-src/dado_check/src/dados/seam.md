@@ -8,8 +8,8 @@
 //@ file of its package sees. The function takes and answers scalars — a
 //@ sized integer, `f32` or `f64`, `bool`, `char8`, `char16`, `char32`, a
 //@ string of any width or a `cstring` — and slices, arrays, tuples and maps
-//@ of them, and it may answer a new string or array as `ref([]char8)` or
-//@ `ref([]T)`, or a Dado function as a value. A Dado array, and a shape
+//@ of them, and it may answer a new string or array as `ref []charN` or
+//@ `ref []T`, or a Dado function as a value. A Dado array, and a shape
 //@ whose slots share one type, is the script's fixed array, `[2]f32` its
 //@ `[2]float` (see *Arrays and tuples cross the seam*); a matrix and a
 //@ `#soa` array are the arrays they are, and a map is the script's map (see
@@ -18,7 +18,10 @@
 //@ the signature names (see *Enums, `distinct` types and unions cross the
 //@ seam*). It may take or answer a handle of a script class, `npc.Goblin`,
 //@ which the script passes and receives as its own instance. It may be
-//@ failable.
+//@ failable, written `!T`. One that names its failure enum, `Why!i32`, is
+//@ refused at the script's call (`ERR1206`): a script's failure carries a
+//@ number and a message and not a Dado enum, so the script calls a `!T`
+//@ function that calls it and fails with the code's number.
 //@
 //@ The script passes its own values and the compiler converts them. A
 //@ script's `int` is Dado's, so it adapts to the width it meets as a Dado
@@ -31,8 +34,10 @@
 //@ direction: a float passed to an integer parameter is refused, naming
 //@ `int(x)`, and an int passed to an `f32` or `f64` — or as an element of
 //@ an array or a slice of them — is refused, naming `float(x)`. A literal
-//@ adapts to the float it meets, as in Dado, so `half(2)` is a call. A string crosses as a copy,
-//@ read as UTF-8, and a `char32` takes a string of exactly one code point.
+//@ adapts to the float it meets, as in Dado, so `half(2)` is a call. A string crosses as a copy
+//@ at the width of the parameter (see *Maps, strings of every width, matrices
+//@ and functions cross the seam*), and a `char32` takes a string of exactly
+//@ one code point.
 //@ A `char8` is a byte, which a script holds as an int: it wraps into one as
 //@ a `u8` does. A `char16` takes a string of exactly one UTF-16 code unit —
 //@ JavaScript's own character — and any other string raises when the call

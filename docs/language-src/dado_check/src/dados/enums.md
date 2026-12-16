@@ -18,6 +18,6 @@
 //@ every member covers them all. A Dado enum the script names is open, as
 //@ Dado holds it — a value of one need not be a member — so a `switch`
 //@ over one needs `else`, as Dado's does (see *Enums, `distinct` types and
-//@ unions cross the seam*). A member no arm names is reported as a warning
-//@ — an error under `--strict` — so a member added later shows every
+//@ unions cross the seam*). A member no arm names is reported as a lint,
+//@ an error under `dado` check and build, so a member added later shows every
 //@ `switch` it reaches.

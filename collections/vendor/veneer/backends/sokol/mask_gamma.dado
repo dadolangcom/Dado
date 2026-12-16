@@ -1,0 +1,178 @@
+// Skia-style coverage preblending for grayscale-AA text (Options.text_gamma).
+//
+// A copy of backends/raylib/mask_gamma.dado (same maths, same tables): that
+// file lives in package raylib_backend, and importing it would make every
+// sokol build link raylib. Keep the two in step.
+//
+// A port of Skia's SkMaskGamma (src/core/SkMaskGamma.cpp,
+// SkTMaskGamma_build_correcting_lut): Chrome on Linux draws A8 glyphs with a
+// coverage lookup table chosen by the text colour's luminance, built with
+// contrast SK_GAMMA_CONTRAST (0.2) and paint / device gamma SK_GAMMA_EXPONENT
+// (1.2). The table makes a linear (non gamma-correct) blend of the tinted
+// coverage land where a blend in the gamma space would, plus a contrast boost
+// that fades out as the text gets lighter: dark text on light backgrounds
+// comes out heavier.
+//
+// Per luminance bucket i (3 bits, 8 tables), src = scale255(i) / 255 (Skia's
+// sk_t_scale255<3>: the bucket's bits repeated), dst = 1 - src (Skia's guess
+// at the background), and for every coverage a in 0..255:
+//     c      = contrast * toLuma(dst)                     (tapers to 0 for white)
+//     srca   = a + (1 - a) * c * a                         (apply_contrast)
+//     linOut = toLuma(src) * srca + (1 - srca) * toLuma(dst)
+//     table  = (fromLuma(linOut) - dst) / (src - dst)      (undo the linear blend)
+// with table = srca when |src - dst| < 1/256. toLuma(x) is x^gamma (gamma 1:
+// linear; gamma 0: the sRGB curve), fromLuma its inverse.
+//
+// The text colour's luminance (SkColorSpaceLuminance::computeLuminance):
+// fromLuma(0.2126 r' + 0.7152 g' + 0.0722 b') with r' = toLuma(r) etc.,
+// rounded to a byte, bucket = byte >> 5. Alpha is ignored, as in Skia.
+package sokol_backend
+
+import "core:math"
+import "core:os"
+import "core:strings"
+import "core:strings/parse"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+
+// Luminance buckets (Skia's SkMaskGamma::kLuminanceBits = 3).
+const i32 LUM_BITS = 3
+const i32 LUM_BUCKETS = 8
+// The "bucket" of raw, uncorrected coverage (text_gamma off).
+const i32 LUM_RAW = 8
+
+private f64 to_luma(f64 gamma, f64 x):
+    if gamma == 0.0:
+        if x <= 0.04045:
+            return x / 12.92
+        return math.raised((x + 0.055) / 1.055, 2.4)
+    if gamma == 1.0:
+        return x
+    return math.raised(x, gamma)
+
+private f64 from_luma(f64 gamma, f64 l):
+    if gamma == 0.0:
+        if l <= 0.0031308:
+            return l * 12.92
+        return 1.055 * math.raised(l, 1.0 / 2.4) - 0.055
+    if gamma == 1.0:
+        return l
+    return math.raised(l, 1.0 / gamma)
+
+private u8 round_byte(f64 v):
+    f64 x = math.down(255.0 * v + 0.5)
+    if x <= 0.0:
+        return 0
+    if x >= 255.0:
+        return 255
+    return u8(x)
+
+// Skia's sk_t_scale255<LUM_BITS>: bucket `i` widened back to 0..255.
+i32 lum_scale255(i32 i):
+    return (i << 5) | (i << 2) | (i >> 1)
+
+// Skia's apply_contrast.
+private f64 apply_contrast(f64 srca, f64 contrast):
+    return srca + (1.0 - srca) * contrast * srca
+
+// The correcting table for source luminance byte `src_i`, written to
+// `out[at .. at + 256]`.
+void build_correcting_lut(ref []u8 out, i64 at, i32 src_i, f64 contrast, f64 paint_gamma, f64 device_gamma):
+    f64 src = f64(src_i) / 255.0
+    f64 lin_src = to_luma(paint_gamma, src)
+    f64 dst = 1.0 - src
+    f64 lin_dst = to_luma(device_gamma, dst)
+    f64 adj = contrast * lin_dst
+    bool flat = math.abs(src - dst) < 1.0 / 256.0
+    for i in 0..<256:
+        f64 raw = f64(i) / 255.0
+        f64 srca = apply_contrast(raw, adj)
+        if flat:
+            out[at + i64(i)] = round_byte(srca)
+        else:
+            f64 lin_out = lin_src * srca + (1.0 - srca) * lin_dst
+            f64 o = from_luma(device_gamma, lin_out)
+            out[at + i64(i)] = round_byte((o - dst) / (src - dst))
+
+// The LUM_BUCKETS tables, 256 bytes each, bucket-major (SkTMaskGamma's
+// constructor).
+ref []u8 build_mask_gamma(f32 contrast, f32 paint_gamma, f32 device_gamma):
+    using #heap:
+        ref []u8 t = #make([]u8, i64(LUM_BUCKETS) * 256)
+        for i in 0..<LUM_BUCKETS:
+            build_correcting_lut(t, i64(i) * 256, lum_scale255(i), f64(contrast), f64(paint_gamma), f64(device_gamma))
+        return t
+
+// The luminance bucket (0..LUM_BUCKETS-1) of text colour `c`.
+i32 luminance_bucket(base.Color c, f32 paint_gamma):
+    f64 g = f64(paint_gamma)
+    f64 r = to_luma(g, f64(math.clamp(c.r, 0.0, 1.0)))
+    f64 gr = to_luma(g, f64(math.clamp(c.g, 0.0, 1.0)))
+    f64 bl = to_luma(g, f64(math.clamp(c.b, 0.0, 1.0)))
+    f64 l = r * 0.2126 + gr * 0.7152 + bl * 0.0722
+    i32 byte = i32(round_byte(from_luma(g, l)))
+    return byte >> (8 - LUM_BITS)
+
+// The mask gamma in use, decided once: none with Options.text_gamma off;
+// else the text system's own (TextSystem.mask_gamma: Chrome's values for the
+// platform whose rasteriser made the coverage) with
+// Options.text_gamma_from_system; else Options' contrast and exponent.
+text.MaskGamma used_mask_gamma(^SokolBackend b):
+    if !b.has_mask_gamma:
+        text.MaskGamma g = text.MaskGamma(true, b.opt.text_contrast, b.opt.text_gamma_exponent, 1.0)
+        if b.opt.text_gamma_from_system && b.has_ts:
+            g = b.ts.mask_gamma()
+        g = env_mask_gamma(g)
+        if !b.opt.text_gamma:
+            g.apply = false
+        if g.luminance_scale <= 0.0:
+            g.luminance_scale = 1.0
+        b.mask_gamma = g
+        b.has_mask_gamma = true
+    return b.mask_gamma
+
+// The glyph-cache luminance bucket for drawing in colour `c`: LUM_RAW when
+// no mask gamma applies.
+i32 text_lum(^SokolBackend b, base.Color c):
+    text.MaskGamma g = used_mask_gamma(b)
+    if !g.apply:
+        return LUM_RAW
+    base.Color l = c
+    l.r = c.r * g.luminance_scale
+    l.g = c.g * g.luminance_scale
+    l.b = c.b * g.luminance_scale
+    return luminance_bucket(l, g.gamma)
+
+// Coverage `v` corrected for bucket `lum` (the tables are built on first use).
+u8 correct_coverage(^SokolBackend b, i32 lum, u8 v):
+    if lum < 0 || lum >= LUM_BUCKETS:
+        return v
+    if !b.has_gamma_tables:
+        text.MaskGamma g = used_mask_gamma(b)
+        b.gamma_tables = build_mask_gamma(g.contrast, g.gamma, g.gamma)
+        b.has_gamma_tables = true
+    return b.gamma_tables[i64(lum) * 256 + i64(v)]
+
+// VENEER_TEXT_GAMMA overrides the mask gamma, for tuning text weight against
+// a browser on the machine at hand: `off` (coverage as rasterised), `linux`
+// (Chrome on Linux), or `contrast,gamma,luminance_scale` (gamma 0: sRGB).
+private text.MaskGamma env_mask_gamma(text.MaskGamma g):
+    try ref []char8 v = os.get_env("VENEER_TEXT_GAMMA") else:
+        return g
+    []const char8 s = v
+    if s == "off":
+        text.MaskGamma o = g
+        o.apply = false
+        return o
+    if s == "linux":
+        return text.linux_mask_gamma()
+    ref [][]const char8 parts = strings.split(s, ",")
+    if #len(parts) != 3:
+        return g
+    try f64 c = parse.to_f64(parts[0]) else:
+        return g
+    try f64 e = parse.to_f64(parts[1]) else:
+        return g
+    try f64 l = parse.to_f64(parts[2]) else:
+        return g
+    return text.MaskGamma(true, f32(c), f32(e), f32(l))

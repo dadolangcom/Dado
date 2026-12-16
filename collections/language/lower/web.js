@@ -98,8 +98,7 @@ let unroom = null;
 const ENCODED = new Int32Array(1000);
 let encoded = 0;
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
-const wellFormed = typeof "".isWellFormed === "function";
+const decoder = new TextDecoder();
 const MAX_SAFE = 9007199254740991;
 
 function views() {
@@ -312,9 +311,9 @@ export function __dados_stashn(...args) {
 
 // Stashed string `i` encoded as UTF-8 into the scratch: a short ASCII string
 // (16 characters or fewer) by a loop, anything else by `encodeInto` into the
-// scratch's cached view. A string that does not fit, or holds a lone
-// surrogate, is encoded the slow way (`slow8`), never sent down the thunk;
-// `k` is the site, in a dev build, to count it.
+// scratch's cached view, a lone surrogate as U+FFFD. A string that does not
+// fit is encoded the slow way (`slow8`), never sent down the thunk; `k` is
+// the site, in a dev build, to count it.
 export function __dados_in8(i, k) {
     const s = __dados_a[i];
     let n = -1;
@@ -330,7 +329,7 @@ export function __dados_in8(i, k) {
             }
             if (k === s.length) n = k;
         }
-        if (n < 0 && !(wellFormed && !s.isWellFormed())) {
+        if (n < 0) {
             if (shared) {
                 const b = encoder.encode(s);
                 if (b.length <= CAP - cursor) {
@@ -355,13 +354,12 @@ export function __dados_in8(i, k) {
     slow8(i, s);
 }
 
-// Stashed string `i`, the slow way: its bytes — a lone surrogate as the
-// engine encodes it, its own three bytes, where `TextEncoder` writes U+FFFD —
+// Stashed string `i`, the slow way: its bytes, a lone surrogate as U+FFFD,
 // after the scratch's; when they do not fit, the scratch's strings so far are
 // moved into a block of the module's heap big enough for them and these, and
 // the rest of the call's strings follow them there.
 function slow8(i, s) {
-    const b = wellFormed && s.isWellFormed() ? encoder.encode(s) : engineUtf8(s);
+    const b = encoder.encode(s);
     let base = ROOM !== 0 ? ROOM : SCR;
     const cap = ROOM !== 0 ? ROOM_CAP : CAP;
     if (b.length > cap - cursor) {
@@ -390,43 +388,6 @@ function slow8(i, s) {
     __dados_C.bytes_in += b.length;
 }
 
-// `s` as UTF-8 with each lone surrogate its own three bytes, as the engine
-// copies a string out: the well-formed runs between them by `TextEncoder`.
-function engineUtf8(s) {
-    const parts = [];
-    let from = 0;
-    let n = 0;
-    const len = s.length;
-    for (let i = 0; i < len; i++) {
-        const c = s.charCodeAt(i);
-        if (c < 0xd800 || c > 0xdfff) continue;
-        if (c <= 0xdbff) {
-            const d = i + 1 < len ? s.charCodeAt(i + 1) : 0;
-            if (d >= 0xdc00 && d <= 0xdfff) {
-                i++;
-                continue;
-            }
-        }
-        // A lone surrogate: a high with no low after it, or a low with no
-        // high before it (a paired low was skipped with its high above).
-        const run = encoder.encode(s.slice(from, i));
-        parts.push(run, Uint8Array.of(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)));
-        n += run.length + 3;
-        from = i + 1;
-    }
-    if (from === 0) return encoder.encode(s);
-    const last = encoder.encode(s.slice(from));
-    parts.push(last);
-    n += last.length;
-    const out = new Uint8Array(n);
-    let at = 0;
-    for (const p of parts) {
-        out.set(p, at);
-        at += p.length;
-    }
-    return out;
-}
-
 // Stashed string `i` as a `char32`: exactly one code point. Any other string
 // raises the `Error` the thunk raises, naming the function `fn` and its
 // parameter `param`; `k` is the site, in a dev build, to count it.
@@ -436,7 +397,7 @@ export function __dados_ch32(i, fn, param, k) {
     if (c === undefined || s.length !== (c > 0xffff ? 2 : 1) || (c >= 0xd800 && c <= 0xdfff)) {
         if (k !== undefined) __dados_F[k]++;
         // Its bytes crossed in before the check refused them, as natively.
-        __dados_C.bytes_in += engineUtf8(s).length;
+        __dados_C.bytes_in += encoder.encode(s).length;
         release();
         throw new Error("`" + fn + "`'s parameter `" + param + "` is a character, which takes a string of exactly one code point");
     }
@@ -496,7 +457,7 @@ export function __dados_ein(i, N, fn, param) {
             __dados_a[i] = n;
             return;
         }
-        __dados_C.bytes_in += engineUtf8(v).length;
+        __dados_C.bytes_in += encoder.encode(v).length;
     } else if (typeof v === "number") {
         if (Number.isInteger(v) && v >= -MAX_SAFE && v <= MAX_SAFE) return;
     } else if (typeof v === "bigint") {
@@ -528,7 +489,7 @@ export function __dados_lit(r, I, B) {
 // ── answers
 
 // The text of `n` bytes at `p`, copied: a short ASCII run by a loop, anything
-// else by `TextDecoder`; bytes that are not UTF-8 as the engine reads them.
+// else by `TextDecoder`, ill-formed bytes as U+FFFD.
 function text(p, n) {
     fresh(p + n);
     __dados_C.bytes_out += n;
@@ -543,11 +504,7 @@ function text(p, n) {
         if (k === n) return s;
     }
     const bytes = shared ? U8.slice(p, p + n) : U8.subarray(p, p + n);
-    try {
-        return decoder.decode(bytes);
-    } catch {
-        return host.decode(bytes);
-    }
+    return decoder.decode(bytes);
 }
 
 // A 64-bit integer from its halves, in its canonical tier.

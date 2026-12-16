@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.1 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:index
 
@@ -7,29 +7,30 @@ packages its imports reach, each file lexed, interned and parsed once.
 
 ## Declarations
 
-39 declarations, 24 public.
+45 declarations, 25 public.
 
 * `const u32 NONE = 0xFFFFFFFF`
 * `type Import`
 * `type Source`
 * `type Package`
 * `type Program`
-* `string8 Program.text(^self, u32 sym)`
-* `string8 Program.spell(^self, u32 f, u32 n)` — The token text of node `n`'s main token in file `f`.
+* `[]const char8 Program.text(^self, u32 sym)`
+* `[]const char8 Program.spell(^self, u32 f, u32 n)` — The token text of node `n`'s main token in file `f`.
 * `u32 Program.sym(^self, u32 f, u32 n)`
 * `ref [](ref []char8) g_keep` — Texts held for the compilation (the process).
-* `string8 hold(ref []char8 s)`
-* `bool collection_key(string8 key)` — Whether a package's key names a collection's package (`core:os`,…
-* `string8 clean(string8 path)` — `a/b/../c` as `a/c`, `./` dropped: one key per directory.
+* `[]const char8 hold(ref []char8 s)`
+* `bool collection_key([]const char8 key)` — Whether a package's key names a collection's package (`core:os`,…
+* `[]const char8 clean([]const char8 path)` — `a/b/../c` as `a/c`, `./` dropped, `/../y` as `/y`: one key per…
 * `type Lookups` — The driver's lookups (Rust's `packages::Imports`), per run:
 * `Lookups g_look`
 * `bool g_stdin_on` — `--stdin`: the input file's text; `--package`: a file argument loads its…
-* `string8 g_stdin`
-* `string8 g_stdin_path`
+* `[]const char8 g_stdin`
+* `[]const char8 g_stdin_path`
 * `bool g_package`
-* `string8 coll_dir(string8 root, string8 coll, string8 rest)` — The directory `<coll>:<rest>` names, whether or not it exists.
-* `Program load(string8 path, string8 root)` — `path` (a `.dado` file or a package directory) and every package it…
-* `ref []string8 g_tests` — `--test=`, in order; each one's identity (canonical); a load refusal.
-* `ref []string8 g_test_ids`
-* `string8 g_load_err`
-* `bool test_header(string8 src)` — Rust's `test_header`: `@test` on the first line, a word.
+* `[]const char8 coll_dir([]const char8 root, []const char8 coll, []const char8 rest)` — The directory `<coll>:<rest>` names, whether or not it exists.
+* `Program load([]const char8 path, []const char8 root)` — `path` (a `.dado` file or a package directory) and every package it…
+* `ref [][]const char8 g_tests` — `--test=`, in order; each one's identity (canonical); a load refusal.
+* `ref [][]const char8 g_test_ids`
+* `[]const char8 g_load_err`
+* `bool test_header([]const char8 src)` — Rust's `test_header`: `@test` on the first line, a word.
+* `ref [][]const char8 packages_named(^Program p, []const char8 name)` — The import paths (`<collection>:<path>`) of every package under the…

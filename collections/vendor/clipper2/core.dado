@@ -1,0 +1,379 @@
+// Exact and floating-point geometric primitives, ported from upstream's
+// clipper.core.h at f9c5eb6. Every function here reproduces upstream's result bit
+// for bit, including the order of its floating-point operations: a difference of two
+// i64s is taken in i64 and then converted, exactly where upstream converts, and no
+// sum is reassociated. (Dado emits C11, compiled with -ffp-contract=off, and
+// baseline x86-64 has no FMA, so `a*b + c` is never fused — the same as the oracle.)
+//
+// Integer arithmetic wraps in Dado, where C++ is undefined on overflow. Upstream keeps
+// coordinates inside ±MAX_COORD, where none of these overflow, and outside it the
+// wrap is what the oracle's own machine code does too.
+//
+// These are package-private: the rows that build the engine, rect clipping,
+// triangulation and offsetting call them directly.
+package clipper2
+
+private const u64 MASK32 = 0xFFFFFFFF
+
+// ── 128-bit products ────────────────────────────────────────────────────────
+//
+// Upstream compares two 64×64-bit products with `__int128` when the compiler has it
+// (clipper.core.h:729 and :759; gcc and clang on x86-64 do, so the oracle takes that
+// path), and otherwise with a portable branch built on `MultiplyUInt64`. Dado has no
+// 128-bit integer, so the port takes the portable branch — with one repair: upstream's
+// `std::abs(INT64_MIN)` is undefined, and `magnitude` below answers 2^63 exactly.
+// With that, the portable branch equals the `__int128` one for **every** pair of i64
+// inputs: a·b = c·d exactly when |a|·|b| = |c|·|d| (at most 2^126, which fits) and the
+// signs agree, a zero product having sign 0. core_test.dado holds that against an
+// independent shift-and-add product and against values computed with unbounded
+// integers.
+
+// `MultiplyUInt64(a, b)`: the full 128-bit product of two u64s as (lo, hi), by 32-bit
+// limbs, transcribed from upstream (its `UInt128Struct` is `{lo, hi}`).
+private (u64 lo, u64 hi) multiply_u64(u64 a, u64 b):
+    u64 x1 = (a & MASK32) * (b & MASK32)
+    u64 x2 = (a >> 32) * (b & MASK32) + (x1 >> 32)
+    u64 x3 = (a & MASK32) * (b >> 32) + (x2 & MASK32)
+    u64 lo = ((x3 & MASK32) << 32) | (x1 & MASK32)
+    u64 hi = (a >> 32) * (b >> 32) + (x2 >> 32) + (x3 >> 32)
+    return (lo, hi)
+
+// `TriSign(x)`: 1, 0 or -1.
+private i32 tri_sign(i64 x):
+    if x > 0:
+        return 1
+    if x < 0:
+        return 0 - 1
+    return 0
+
+// |v| as a u64, exact for every i64 including INT64_MIN (2^63).
+private u64 magnitude(i64 v):
+    if v < 0:
+        return u64(0) - u64(v)
+    return u64(v)
+
+// ── a floating-point filter in front of the 128-bit products ─────────────────
+//
+// `product_diff_sign_filtered(a, b, c, d)`: the sign of a·b - c·d (1 or -1) when double
+// arithmetic settles it, else `FILTER_UNDECIDED`, and then only the exact 128-bit branch
+// may answer. It never answers wrongly; the proof:
+//
+// Let u = 2^-53 (the unit roundoff of round-to-nearest doubles), and fa, fb, fc, fd the
+// i64s converted, pa = fl(fa·fb), pc = fl(fc·fd). Each conversion and each product is
+// one rounding, so fa = a(1+e1), fb = b(1+e2), pa = fa·fb(1+e3) with |ei| <= u, and
+// pa = a·b·(1+θ) with |θ| <= (1+u)^3 - 1 < 3.001u (no underflow: a nonzero product of
+// integers is at least 1; no overflow: |a·b| <= 2^126). Likewise pc. So the error
+// E = |(pa - pc) - (a·b - c·d)| <= 3.001u(|a·b| + |c·d|), and since
+// |a·b| <= |pa|/(1 - 3.001u), E <= 3.002u(|pa| + |pc|) < 0.376·2^-50(|pa| + |pc|).
+//
+// The test computes D = fl(pa - pc) and B = fl(fl(|pa| + |pc|)·2^-50). Multiplying by
+// 2^-50 is exact (a power of two, far from the subnormals), so B = (|pa| + |pc|)(1+e5)
+// >= (|pa| + |pc|)(1 - u); and |pa - pc| >= |D|/(1 + u). If D > B then
+//   pa - pc >= B/(1 + u) >= 2^-50(|pa| + |pc|)(1 - u)/(1 + u) > 0.99·2^-50(|pa| + |pc|) > E,
+// so a·b - c·d >= (pa - pc) - E > 0: the sign is 1. If D < -B, the mirror argument gives
+// -1. Otherwise (including D = 0, and any NaN, which cannot arise from finite integers)
+// the filter answers `FILTER_UNDECIDED`. The margin (2^-50 against 0.376·2^-50) is kept
+// wide on purpose. It assumes IEEE doubles rounding to nearest (SSE2 on x86-64, never
+// x87 extended precision), no FMA contraction (-ffp-contract=off) and no
+// reassociation (no -ffast-math). core_test.dado holds it against the exact branch on
+// products near 2^126 and near-ties, and checks that both outcomes occur.
+private i32 product_diff_sign_filtered(i64 a, i64 b, i64 c, i64 d):
+    f64 pa = f64(a) * f64(b)
+    f64 pc = f64(c) * f64(d)
+    f64 diff = pa - pc
+    f64 mag = (pa if pa >= 0.0 else 0.0 - pa) + (pc if pc >= 0.0 else 0.0 - pc)
+    f64 bound = mag * FILTER_SCALE
+    if diff > bound:
+        return 1
+    if diff < 0.0 - bound:
+        return 0 - 1
+    return FILTER_UNDECIDED
+
+// 2^-50, exactly.
+private const f64 FILTER_SCALE = 8.8817841970012523e-16
+
+// `product_diff_sign_filtered`'s "the doubles cannot tell".
+private const i32 FILTER_UNDECIDED = 2
+
+// `ProductsAreEqual(a, b, c, d)`: whether a·b = c·d, exactly.
+//
+// When both products fit in an i64 they are compared as they are: that is exact, and it
+// is one multiply each, as the oracle's `__int128` path is. Only when one does not fit
+// does the portable branch run (for coordinates within ±MAX_COORD that is when a
+// difference exceeds about 2^31). Both branches answer the same; core_test.dado drives
+// each against the reference.
+private bool products_are_equal(i64 a, i64 b, i64 c, i64 d):
+    (i64 ab, bool ab_fits) = #mul_fits(a, b)
+    (i64 cd, bool cd_fits) = #mul_fits(c, d)
+    if ab_fits && cd_fits:
+        return ab == cd
+    if product_diff_sign_filtered(a, b, c, d) != FILTER_UNDECIDED:
+        return false // the filter proved a·b - c·d nonzero
+    return products_are_equal_exact(a, b, c, d)
+
+// `products_are_equal`'s portable branch, always.
+private bool products_are_equal_exact(i64 a, i64 b, i64 c, i64 d):
+    (u64 ab_lo, u64 ab_hi) = multiply_u64(magnitude(a), magnitude(b))
+    (u64 cd_lo, u64 cd_hi) = multiply_u64(magnitude(c), magnitude(d))
+    i32 sign_ab = tri_sign(a) * tri_sign(b)
+    i32 sign_cd = tri_sign(c) * tri_sign(d)
+    return ab_lo == cd_lo && ab_hi == cd_hi && sign_ab == sign_cd
+
+// `CrossProductSign(pt1, pt2, pt3)`: the sign (1, 0, -1) of
+// (pt2.x-pt1.x)(pt3.y-pt2.y) - (pt2.y-pt1.y)(pt3.x-pt2.x), compared exactly.
+private i32 cross_product_sign(Point64 pt1, Point64 pt2, Point64 pt3):
+    i64 a = pt2.x - pt1.x
+    i64 b = pt3.y - pt2.y
+    i64 c = pt2.y - pt1.y
+    i64 d = pt3.x - pt2.x
+    (i64 ab, bool ab_fits) = #mul_fits(a, b)
+    (i64 cd, bool cd_fits) = #mul_fits(c, d)
+    if ab_fits && cd_fits:
+        // exact in i64, as in products_are_equal
+        if ab > cd:
+            return 1
+        if ab < cd:
+            return 0 - 1
+        return 0
+    i32 sign_ab = tri_sign(a) * tri_sign(b)
+    i32 sign_cd = tri_sign(c) * tri_sign(d)
+    if sign_ab != sign_cd:
+        return 1 if sign_ab > sign_cd else 0 - 1
+    i32 f = product_diff_sign_filtered(a, b, c, d)
+    if f != FILTER_UNDECIDED:
+        return f
+    return product_diff_sign_exact(a, b, c, d, sign_ab)
+
+// The sign of a·b - c·d by 128-bit magnitudes (`multiply_u64`), given the products'
+// common sign `sign_ab` (nonzero). The exact branch of `cross_product_sign`.
+private i32 product_diff_sign_exact(i64 a, i64 b, i64 c, i64 d, i32 sign_ab):
+    (u64 ab_lo, u64 ab_hi) = multiply_u64(magnitude(a), magnitude(b))
+    (u64 cd_lo, u64 cd_hi) = multiply_u64(magnitude(c), magnitude(d))
+    i32 r = 0
+    if ab_hi != cd_hi:
+        r = 1 if ab_hi > cd_hi else 0 - 1
+    else if ab_lo != cd_lo:
+        r = 1 if ab_lo > cd_lo else 0 - 1
+    else:
+        return 0
+    return r if sign_ab > 0 else 0 - r
+
+// `IsCollinear(pt1, shared_pt, pt2)`: whether the three points are collinear, exactly
+// (upstream #777: `ProductsAreEqual` rather than a floating cross product).
+private bool is_collinear(Point64 pt1, Point64 shared_pt, Point64 pt2):
+    i64 a = shared_pt.x - pt1.x
+    i64 b = pt2.y - shared_pt.y
+    i64 c = shared_pt.y - pt1.y
+    i64 d = pt2.x - shared_pt.x
+    return products_are_equal(a, b, c, d)
+
+// ── floating products and distances ─────────────────────────────────────────
+//
+// Upstream's templates, one generic body for `Point64` (T = i64) and `PointD`
+// (T = f64): each coordinate difference is taken in T and then converted to f64, as
+// upstream's `static_cast<double>` does.
+
+// `Sqr(v)`: v² in f64.
+private f64 sqr($T v) where T is scalar:
+    return f64(v) * f64(v)
+
+// `CrossProduct(pt1, pt2, pt3)`: (pt2-pt1) × (pt3-pt2).
+private f64 cross_product([2]$T pt1, [2]T pt2, [2]T pt3) where T is scalar:
+    return f64(pt2.x - pt1.x) * f64(pt3.y - pt2.y) - f64(pt2.y - pt1.y) * f64(pt3.x - pt2.x)
+
+// `CrossProduct(vec1, vec2)`: note upstream multiplies **in T** and converts the
+// product (so for i64 the product wraps where C++ overflows).
+private f64 cross_vec([2]$T vec1, [2]T vec2) where T is scalar:
+    return f64(vec1.y * vec2.x) - f64(vec2.y * vec1.x)
+
+// `DotProduct(pt1, pt2, pt3)`: (pt2-pt1) · (pt3-pt2).
+private f64 dot_product([2]$T pt1, [2]T pt2, [2]T pt3) where T is scalar:
+    return f64(pt2.x - pt1.x) * f64(pt3.x - pt2.x) + f64(pt2.y - pt1.y) * f64(pt3.y - pt2.y)
+
+// `DotProduct(vec1, vec2)`: products in T, as `cross_vec`.
+private f64 dot_vec([2]$T vec1, [2]T vec2) where T is scalar:
+    return f64(vec1.x * vec2.x) + f64(vec1.y * vec2.y)
+
+// `DistanceSqr(pt1, pt2)`.
+private f64 distance_sqr([2]$T pt1, [2]T pt2) where T is scalar:
+    return sqr(pt1.x - pt2.x) + sqr(pt1.y - pt2.y)
+
+// `PerpendicDistFromLineSqrd(pt, line1, line2)`: the squared distance from `pt` to
+// the line through line1 and line2; 0 when the line is a point.
+private f64 perpendic_dist_from_line_sqrd([2]$T pt, [2]T line1, [2]T line2) where T is scalar:
+    f64 a = f64(pt.x - line1.x)
+    f64 b = f64(pt.y - line1.y)
+    f64 c = f64(line2.x - line1.x)
+    f64 d = f64(line2.y - line1.y)
+    if c == 0.0 && d == 0.0:
+        return 0.0
+    return sqr(a * d - c * b) / (c * c + d * d)
+
+// ── intersections and nearest points ───────────────────────────────────────
+
+// `GetLineIntersectPt(ln1a, ln1b, ln2a, ln2b, ip)` for Point64, upstream's default
+// build (not CLIPPER2_HI_PRECISION). `ok` is false for parallel lines, and `ip` is then
+// (0, 0) — upstream leaves its out-parameter untouched, so a caller that reads it
+// after `false` passes its own fallback. Otherwise `ip` is clamped to segment 1: ln1a
+// when t <= 0, ln1b when t >= 1, else `static_cast<int64_t>(ln1a.x + t*dx1)`
+// (a truncation of an f64 that lies between two i64 coordinates).
+private (bool ok, Point64 ip) get_line_intersect_pt(Point64 ln1a, Point64 ln1b, Point64 ln2a, Point64 ln2b):
+    (i32 how, Point64 ip) = line_intersect_how(ln1a, ln1b, ln2a, ln2b)
+    return (how != LI_PARALLEL, ip)
+
+// Which of `GetLineIntersectPt`'s answers a call gives (the Z lane needs it: under USINGZ
+// the answer carries ln1a's or ln1b's z when it *is* that point, and z 0 when computed).
+private const i32 LI_PARALLEL = 0
+private const i32 LI_A = 1
+private const i32 LI_B = 2
+private const i32 LI_HIT = 3
+
+// `get_line_intersect_pt`, saying which answer it is: LI_PARALLEL (ip (0, 0)), LI_A
+// (ln1a), LI_B (ln1b) or LI_HIT (computed).
+private (i32 how, Point64 ip) line_intersect_how(Point64 ln1a, Point64 ln1b, Point64 ln2a, Point64 ln2b):
+    f64 dx1 = f64(ln1b.x - ln1a.x)
+    f64 dy1 = f64(ln1b.y - ln1a.y)
+    f64 dx2 = f64(ln2b.x - ln2a.x)
+    f64 dy2 = f64(ln2b.y - ln2a.y)
+    f64 det = dy1 * dx2 - dy2 * dx1
+    if det == 0.0:
+        return (LI_PARALLEL, (0, 0))
+    f64 t = (f64(ln1a.x - ln2a.x) * dy2 - f64(ln1a.y - ln2a.y) * dx2) / det
+    if t <= 0.0:
+        return (LI_A, ln1a)
+    if t >= 1.0:
+        return (LI_B, ln1b)
+    return (LI_HIT, (to_i64(f64(ln1a.x) + t * dx1), to_i64(f64(ln1a.y) + t * dy1)))
+
+// `GetLineIntersectPt` for PointD: as above with no conversion at the end.
+private (bool ok, PointD ip) get_line_intersect_pt_d(PointD ln1a, PointD ln1b, PointD ln2a, PointD ln2b):
+    (i32 how, PointD ip) = line_intersect_how_d(ln1a, ln1b, ln2a, ln2b)
+    return (how != LI_PARALLEL, ip)
+
+// `line_intersect_how` for PointD.
+private (i32 how, PointD ip) line_intersect_how_d(PointD ln1a, PointD ln1b, PointD ln2a, PointD ln2b):
+    f64 dx1 = ln1b.x - ln1a.x
+    f64 dy1 = ln1b.y - ln1a.y
+    f64 dx2 = ln2b.x - ln2a.x
+    f64 dy2 = ln2b.y - ln2a.y
+    f64 det = dy1 * dx2 - dy2 * dx1
+    if det == 0.0:
+        return (LI_PARALLEL, (0.0, 0.0))
+    f64 t = ((ln1a.x - ln2a.x) * dy2 - (ln1a.y - ln2a.y) * dx2) / det
+    if t <= 0.0:
+        return (LI_A, ln1a)
+    if t >= 1.0:
+        return (LI_B, ln1b)
+    return (LI_HIT, (ln1a.x + t * dx1, ln1a.y + t * dy1))
+
+// `SegmentsIntersect(seg1a, seg1b, seg2a, seg2b, inclusive)`: whether two segments
+// cross. Parallel segments never do. `inclusive` counts segments that touch at an end
+// point. Transcribed branch for branch: the tests against `cp` are upstream's, and
+// they are strict or not exactly as upstream writes them.
+private bool segments_intersect(Point64 seg1a, Point64 seg1b, Point64 seg2a, Point64 seg2b, bool inclusive = false):
+    f64 dy1 = f64(seg1b.y - seg1a.y)
+    f64 dx1 = f64(seg1b.x - seg1a.x)
+    f64 dy2 = f64(seg2b.y - seg2a.y)
+    f64 dx2 = f64(seg2b.x - seg2a.x)
+    f64 cp = dy1 * dx2 - dy2 * dx1
+    if cp == 0.0:
+        return false
+    f64 t = f64(seg1a.x - seg2a.x) * dy2 - f64(seg1a.y - seg2a.y) * dx2
+    if inclusive:
+        if t == 0.0:
+            return true
+        if t > 0.0:
+            if cp < 0.0 || t > cp:
+                return false
+        else if cp > 0.0 || t < cp:
+            return false
+        t = f64(seg1a.x - seg2a.x) * dy1 - f64(seg1a.y - seg2a.y) * dx1
+        if t == 0.0:
+            return true
+        if t > 0.0:
+            return cp > 0.0 && t <= cp
+        return cp < 0.0 && t >= cp
+    if t == 0.0:
+        return false
+    if t > 0.0:
+        if cp < 0.0 || t >= cp:
+            return false
+    else if cp > 0.0 || t <= cp:
+        return false
+    t = f64(seg1a.x - seg2a.x) * dy1 - f64(seg1a.y - seg2a.y) * dx1
+    if t == 0.0:
+        return false
+    if t > 0.0:
+        return cp > 0.0 && t < cp
+    return cp < 0.0 && t > cp
+
+// `GetClosestPointOnSegment(off_pt, seg1, seg2)` for Point64: the nearest point of the
+// segment, with the offset along it rounded half to even (`nearbyint`) and added in i64.
+private Point64 get_closest_point_on_segment(Point64 off_pt, Point64 seg1, Point64 seg2):
+    if seg1.x == seg2.x && seg1.y == seg2.y:
+        return seg1
+    f64 dx = f64(seg2.x - seg1.x)
+    f64 dy = f64(seg2.y - seg1.y)
+    f64 q = (f64(off_pt.x - seg1.x) * dx + f64(off_pt.y - seg1.y) * dy) / (sqr(dx) + sqr(dy))
+    if q < 0.0:
+        q = 0.0
+    else if q > 1.0:
+        q = 1.0
+    return (seg1.x + nearbyint_to_i64(q * dx), seg1.y + nearbyint_to_i64(q * dy))
+
+// `GetClosestPointOnSegment` for PointD.
+private PointD get_closest_point_on_segment_d(PointD off_pt, PointD seg1, PointD seg2):
+    if seg1.x == seg2.x && seg1.y == seg2.y:
+        return seg1
+    f64 dx = seg2.x - seg1.x
+    f64 dy = seg2.y - seg1.y
+    f64 q = ((off_pt.x - seg1.x) * dx + (off_pt.y - seg1.y) * dy) / (sqr(dx) + sqr(dy))
+    if q < 0.0:
+        q = 0.0
+    else if q > 1.0:
+        q = 1.0
+    return (seg1.x + q * dx, seg1.y + q * dy)
+
+// ── moving points ───────────────────────────────────────────────────────────
+
+// `TranslatePoint(pt, dx, dy)` for Point64: upstream builds `Point64(pt.x + dx, …)`
+// from doubles, and that constructor rounds half away from zero (`std::round`).
+private Point64 translate_point(Point64 pt, f64 dx, f64 dy):
+    return (round_to_i64(f64(pt.x) + dx), round_to_i64(f64(pt.y) + dy))
+
+// `TranslatePoint` for PointD.
+private PointD translate_point_d(PointD pt, f64 dx, f64 dy):
+    return (pt.x + dx, pt.y + dy)
+
+// `ReflectPoint(pt, pivot)`: pt mirrored through pivot, in T.
+private [2]T reflect_point([2]$T pt, [2]T pivot) where T is scalar:
+    return [pivot.x + (pivot.x - pt.x), pivot.y + (pivot.y - pt.y)]
+
+// `MidPoint(p1, p2)`: in T, so for i64 the halving truncates toward zero, as C++'s `/`.
+private [2]T mid_point([2]$T p1, [2]T p2) where T is scalar:
+    return [(p1.x + p2.x) / 2, (p1.y + p2.y) / 2]
+
+// `GetSign(val)`: 1, 0 or -1.
+private i32 get_sign($T v) where T is scalar:
+    if v == 0:
+        return 0
+    return 1 if v > 0 else 0 - 1
+
+// ── duplicates ──────────────────────────────────────────────────────────────
+
+// `StripDuplicates(path, is_closed_path)`, in place: removes each vertex equal to the
+// one before it (`std::unique`), then, for a closed path, trailing vertices equal to
+// the first. Answers the new length; `p[..<n]` is the stripped path.
+private i64 strip_duplicates([][2]$T p, bool is_closed) where T is scalar:
+    i64 n = #len(p)
+    if n == 0:
+        return 0
+    i64 w = 1
+    for i in 1..<n:
+        if p[i] != p[w - 1]:
+            p[w] = p[i]
+            w += 1
+    if is_closed:
+        for w > 1 && p[w - 1] == p[0]:
+            w -= 1
+    return w

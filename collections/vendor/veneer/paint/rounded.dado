@@ -1,0 +1,463 @@
+package paint
+
+// Rounded rectangles, rings and shadows (Backgrounds 3 §5, §7): their
+// geometry here, their pixels through the Backend's `fill_mask` (coverage
+// masks, masks/masks.dado), which every backend anti-aliases and caches.
+//
+// # Geometry
+//
+// `Radii` holds the four corners' horizontal and vertical radii in px,
+// clockwise from the top-left (CORNER_TL … CORNER_BL). `fit_radii` applies
+// §5.5's overlap scaling (every radius times f = min(1, side / sum of the two
+// radii along it)) and makes a corner with a zero radius square in both axes.
+// `inner_radii` gives the padding or content edge's radii (§5.3: the outer
+// radius minus the border width, never below 0), `grow_radii` an outline's
+// (each rounded corner grows by the distance), `spread_radii` a shadow's
+// (§7.1.1: r + s·(1 + (r/s − 1)³) when r < s).
+//
+// A rounded rect as a polygon (`rrect_polygon`): each rounded corner is an
+// elliptic arc of `arc_segments(r)` chords, ≈ 1.5·√r (r the larger radius;
+// 1..16), which keeps the chord error under about 0.1 px. Containment and
+// convex clipping work on those (and dashed, dotted, groove, ridge, inset
+// and outset rounded borders are still quads along them: rframe.dado).
+//
+// # Drawing (all one `fill_mask` each)
+//
+// - `fill_rounded_rect`: the rounded rect (a square one is a `fill_rect`).
+// - `fill_rounded_rect_in`: the rounded rect intersected with another (a
+//   background inside an ancestor's rounded overflow clip).
+// - `stroke_rounded_rect` / `fill_ring`: the region between a rounded rect
+//   and the rect inset by the border widths with `inner_radii` (solid
+//   borders and outlines; widths may differ per side).
+// - `fill_shadow`: the shadow shape blurred with σ = blur / 2 (§7.1.1), the
+//   box's border box cut out (§7.1.1: an outer shadow is drawn only outside
+//   the border box, so it never shows through a translucent background).
+//   The cut is exact for any offset and spread (the mask is a product, not a
+//   nine-patch of the shadow alone).
+// - `fill_inset_shadow`: the padding box minus the blurred hole.
+// The backend plans each mask into nine-patch cells: corner images shared
+// by every box with the same radii, widths and blur, 1 px strips stretched
+// along the sides, rects in the middle (masks/plan.dado).
+
+import "core:math"
+import "vendor:veneer/base"
+import "vendor:veneer/layout"
+import "vendor:veneer/masks"
+import "vendor:veneer/css/computed"
+
+const i32 CORNER_TL = 0
+const i32 CORNER_TR = 1
+const i32 CORNER_BR = 2
+const i32 CORNER_BL = 3
+
+// The four corners' radii in px, clockwise from the top-left: `rx` horizontal,
+// `ry` vertical.
+type Radii:
+    [4]f32 rx
+    [4]f32 ry
+
+// Every corner with radius `r` in both axes.
+Radii uniform_radii(f32 r):
+    Radii q
+    for c in 0..<4:
+        q.rx[c] = r
+        q.ry[c] = r
+    return q
+
+// Whether every corner is square.
+bool is_square(Radii q):
+    for c in 0..<4:
+        if q.rx[c] > 0.0 && q.ry[c] > 0.0:
+            return false
+    return true
+
+// The largest radius of any corner.
+f32 max_radius(Radii q):
+    f32 m = 0.0
+    for c in 0..<4:
+        m = maxf(m, maxf(q.rx[c], q.ry[c]))
+    return m
+
+// `q` fitted to `r` (Backgrounds 3 §5.5): negative radii become 0, a corner
+// with a zero radius is square, and when two radii along a side add up to
+// more than the side, every radius is scaled by the smallest such ratio.
+Radii fit_radii(base.Rect r, Radii q):
+    Radii o
+    if r.w <= 0.0 || r.h <= 0.0:
+        return o
+    for c in 0..<4:
+        if q.rx[c] > 0.0 && q.ry[c] > 0.0:
+            o.rx[c] = q.rx[c]
+            o.ry[c] = q.ry[c]
+    f32 f = 1.0
+    f32 top = o.rx[CORNER_TL] + o.rx[CORNER_TR]
+    f32 bottom = o.rx[CORNER_BL] + o.rx[CORNER_BR]
+    f32 left = o.ry[CORNER_TL] + o.ry[CORNER_BL]
+    f32 right = o.ry[CORNER_TR] + o.ry[CORNER_BR]
+    if top > r.w:
+        f = minf(f, r.w / top)
+    if bottom > r.w:
+        f = minf(f, r.w / bottom)
+    if left > r.h:
+        f = minf(f, r.h / left)
+    if right > r.h:
+        f = minf(f, r.h / right)
+    if f < 1.0:
+        for c in 0..<4:
+            o.rx[c] = o.rx[c] * f
+            o.ry[c] = o.ry[c] * f
+    return o
+
+// The radii of the edge `w` inside an edge with radii `q` (§5.3: the padding
+// edge from the border edge, the content edge from the padding edge).
+Radii inner_radii(Radii q, base.Edges w):
+    Radii o
+    [4]f32 wx = [w.left, w.right, w.right, w.left]
+    [4]f32 wy = [w.top, w.top, w.bottom, w.bottom]
+    for c in 0..<4:
+        f32 x = q.rx[c] - wx[c]
+        f32 y = q.ry[c] - wy[c]
+        if x > 0.0 && y > 0.0:
+            o.rx[c] = x
+            o.ry[c] = y
+    return o
+
+// Every rounded corner grown by `d` (shrunk when negative, never below 0);
+// square corners stay square. Outlines (and Chrome's outline radii) use this.
+Radii grow_radii(Radii q, f32 d):
+    Radii o
+    for c in 0..<4:
+        if q.rx[c] > 0.0 && q.ry[c] > 0.0:
+            o.rx[c] = maxf(0.0, q.rx[c] + d)
+            o.ry[c] = maxf(0.0, q.ry[c] + d)
+    return o
+
+private f32 spread_one(f32 r, f32 s):
+    if s < 0.0:
+        return maxf(0.0, r + s)
+    if r <= 0.0:
+        return 0.0
+    if r >= s:
+        return r + s
+    f32 k = r / s - 1.0
+    return r + s * (1.0 + k * k * k)
+
+// The radii of a shadow shape spread by `s` (Backgrounds 3 §7.1.1): r + s,
+// except that for r < s the spread is scaled by 1 + (r/s − 1)³, so a square
+// corner stays square; a negative spread shrinks each radius (not below 0).
+Radii spread_radii(Radii q, f32 s):
+    Radii o
+    for c in 0..<4:
+        if q.rx[c] > 0.0 && q.ry[c] > 0.0:
+            o.rx[c] = spread_one(q.rx[c], s)
+            o.ry[c] = spread_one(q.ry[c], s)
+    return o
+
+// Corner `c` of `r`: the outer corner point (X, Y) and the inward directions.
+(f32, f32, f32, f32) corner_frame(base.Rect r, i32 c):
+    if c == CORNER_TL:
+        return (r.x, r.y, 1.0, 1.0)
+    if c == CORNER_TR:
+        return (r.x + r.w, r.y, -1.0, 1.0)
+    if c == CORNER_BR:
+        return (r.x + r.w, r.y + r.h, -1.0, -1.0)
+    return (r.x, r.y + r.h, 1.0, -1.0)
+
+// The point at parameter `phi` (0..π/2) on corner `c`'s arc: an ellipse
+// (rx, ry) in the corner at (X, Y) with inward directions (ux, uy). Parameter
+// 0 is where the arc meets the side before the corner (clockwise), π/2 where
+// it meets the side after it. A zero radius gives the corner point.
+base.Point arc_point(f32 X, f32 Y, f32 ux, f32 uy, f32 rx, f32 ry, i32 c, f32 phi):
+    f32 cs = f32(math.cosine(f64(phi)))
+    f32 sn = f32(math.sine(f64(phi)))
+    f32 cx = X + ux * rx
+    f32 cy = Y + uy * ry
+    if c == CORNER_TL || c == CORNER_BR:
+        return base.Point(cx - ux * rx * cs, cy - uy * ry * sn)
+    return base.Point(cx - ux * rx * sn, cy - uy * ry * cs)
+
+// How many chords an arc of radius up to `r` is drawn with.
+i32 arc_segments(f32 r):
+    if r <= 0.0:
+        return 1
+    i32 n = i32(math.up(math.root(f64(r)) * 1.5))
+    if n < 1:
+        return 1
+    if n > 16:
+        return 16
+    return n
+
+// The most vertices a Poly holds.
+const i32 POLY_MAX = 200
+
+// A convex polygon, clockwise on screen (y down).
+type Poly:
+    [200]base.Point pts
+    i32 n
+
+void poly_add(^Poly p, base.Point q):
+    if p^.n >= POLY_MAX:
+        return
+    if p^.n > 0:
+        base.Point l = p^.pts[p^.n - 1]
+        if l.x == q.x && l.y == q.y:
+            return
+    p^.pts[p^.n] = q
+    p^.n += 1
+
+// Rounded rect `r` with radii `q` as a polygon in `out`: `seg` chords per
+// rounded corner (0: `arc_segments` of each corner's radius). With `fixed`,
+// every corner gives exactly seg + 1 vertices (square ones repeat their
+// point), so two polygons built with the same `seg` match vertex for vertex
+// (rings of matching vertices). An empty rect gives an empty polygon.
+void rrect_polygon(base.Rect r, Radii q, i32 seg, bool fixed, ^Poly out):
+    out^.n = 0
+    if r.w <= 0.0 || r.h <= 0.0:
+        return
+    for c in 0..<4:
+        (f32 X, f32 Y, f32 ux, f32 uy) = corner_frame(r, i32(c))
+        f32 rx = q.rx[c]
+        f32 ry = q.ry[c]
+        bool round = rx > 0.0 && ry > 0.0
+        i32 n = seg if seg > 0 else arc_segments(maxf(rx, ry))
+        if !round && !fixed:
+            poly_add(out, base.Point(X, Y))
+            continue
+        for k in 0..=n:
+            f32 phi = f32(k) / f32(n) * f32(math.PI * 0.5)
+            base.Point pt = base.Point(X, Y)
+            if round:
+                pt = arc_point(X, Y, ux, uy, rx, ry, i32(c), phi)
+            if fixed:
+                out^.pts[out^.n] = pt
+                out^.n += 1
+            else:
+                poly_add(out, pt)
+    if !fixed && out^.n > 1:
+        base.Point a = out^.pts[0]
+        base.Point b = out^.pts[out^.n - 1]
+        if a.x == b.x && a.y == b.y:
+            out^.n -= 1
+
+// Whether point `pt` is inside rounded rect `r` / `q` (edges included, with
+// a small tolerance).
+bool rrect_contains(base.Rect r, Radii q, base.Point pt):
+    f32 eps = 0.01
+    if pt.x < r.x - eps || pt.y < r.y - eps || pt.x > r.x + r.w + eps || pt.y > r.y + r.h + eps:
+        return false
+    for c in 0..<4:
+        f32 rx = q.rx[c]
+        f32 ry = q.ry[c]
+        if rx <= 0.0 || ry <= 0.0:
+            continue
+        (f32 X, f32 Y, f32 ux, f32 uy) = corner_frame(r, i32(c))
+        f32 dx = (pt.x - X) * ux
+        f32 dy = (pt.y - Y) * uy
+        if dx < rx && dy < ry:
+            f32 ex = (rx - dx) / rx
+            f32 ey = (ry - dy) / ry
+            if ex * ex + ey * ey > 1.0 + eps:
+                return false
+    return true
+
+// Whether every vertex of `p` is inside rounded rect `r` / `q` (then the
+// whole polygon is: the rounded rect is convex).
+bool poly_inside(^Poly p, base.Rect r, Radii q):
+    for k in 0..<p^.n:
+        if !rrect_contains(r, q, p^.pts[k]):
+            return false
+    return true
+
+private f32 cross(base.Point a, base.Point b, base.Point pt):
+    return (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x)
+
+// `subject` ∩ `clip` (both convex, clockwise on screen) into `out`
+// (Sutherland–Hodgman). `out` may not be `subject` or `clip`.
+void clip_convex(^Poly subject, ^Poly clip, ^Poly out):
+    Poly a = subject^
+    Poly b
+    i32 m = clip^.n
+    for e in 0..<m:
+        base.Point ca = clip^.pts[e]
+        base.Point cb = clip^.pts[(e + 1) % m]
+        if ca.x == cb.x && ca.y == cb.y:
+            continue
+        b.n = 0
+        i32 n = a.n
+        for k in 0..<n:
+            base.Point pp = a.pts[k]
+            base.Point qq = a.pts[(k + 1) % n]
+            f32 cp = cross(ca, cb, pp)
+            f32 cq = cross(ca, cb, qq)
+            if cp >= 0.0:
+                poly_add(&b, pp)
+            if (cp >= 0.0) != (cq >= 0.0):
+                f32 t = cp / (cp - cq)
+                poly_add(&b, base.Point(pp.x + (qq.x - pp.x) * t, pp.y + (qq.y - pp.y) * t))
+        a = b
+        if a.n == 0:
+            break
+    out^ = a
+    if out^.n < 3:
+        out^.n = 0
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+private void tri(^Painter p, base.Point a, base.Point b, base.Point c, base.Color col):
+    p.be.fill_quad(a, b, c, c, col)
+
+// Fills convex polygon `poly` (a fan of quads from its first vertex).
+void fill_convex(^Painter p, ^Poly poly, base.Color c):
+    i32 n = poly^.n
+    if n < 3 || base.is_transparent(c):
+        return
+    base.Point o = poly^.pts[0]
+    i32 i = 1
+    for i + 1 < n:
+        if i + 2 < n:
+            p.be.fill_quad(o, poly^.pts[i], poly^.pts[i + 1], poly^.pts[i + 2], c)
+        else:
+            tri(p, o, poly^.pts[i], poly^.pts[i + 1], c)
+        i += 2
+
+// `r` / `q` as a mask shape, relative to `origin`.
+masks.RRect mask_rrect(base.Rect r, Radii q, base.Point origin):
+    masks.RRect m
+    m.r = base.Rect(r.x - origin.x, r.y - origin.y, r.w, r.h)
+    if r.w <= 0.0 || r.h <= 0.0:
+        m.r = base.Rect(0.0, 0.0, 0.0, 0.0)
+        return m
+    for c in 0..<4:
+        m.rx[c] = q.rx[c]
+        m.ry[c] = q.ry[c]
+    return m
+
+private base.Point origin_of(base.Rect r):
+    return base.Point(r.x, r.y)
+
+// Fills rect `r` with corner radii `radii` (fitted to `r` here) in colour
+// `c`, anti-aliased; a square rect is one `fill_rect`.
+void fill_rounded_rect(^Painter p, base.Rect r, Radii radii, base.Color c):
+    if base.is_empty(r) || base.is_transparent(c):
+        return
+    Radii q = fit_radii(r, radii)
+    if is_square(q):
+        p.be.fill_rect(r, c)
+        return
+    p.be.fill_mask(r, masks.fill(mask_rrect(r, q, origin_of(r))), c)
+
+// Fills rounded rect `r` / `radii` intersected with rounded rect `clip` /
+// `clip_radii` (both fitted here).
+void fill_rounded_rect_in(^Painter p, base.Rect r, Radii radii, base.Rect clip, Radii clip_radii, base.Color c):
+    base.Rect d = base.intersect(r, clip)
+    if base.is_empty(d) || base.is_transparent(c):
+        return
+    masks.Mask m
+    m.a = mask_rrect(r, fit_radii(r, radii), origin_of(d))
+    m.b = mask_rrect(clip, fit_radii(clip, clip_radii), origin_of(d))
+    m.op = masks.Op.Intersect
+    p.be.fill_mask(d, m, c)
+
+// Fills the ring between rounded rect `r` / `radii` (fitted here) and the
+// rect inset by `w` with radii `inner_radii` (§5.3), in colour `c`.
+void fill_ring(^Painter p, base.Rect r, Radii radii, base.Edges w, base.Color c):
+    if base.is_empty(r) || base.is_transparent(c):
+        return
+    Radii q = fit_radii(r, radii)
+    base.Rect ir = base.inset(r, w)
+    if is_square(q):
+        // Four rects, no overlap.
+        f32 t = minf(maxf(w.top, 0.0), r.h)
+        f32 bt = minf(maxf(w.bottom, 0.0), r.h - t)
+        if t > 0.0:
+            p.be.fill_rect(base.Rect(r.x, r.y, r.w, t), c)
+        if bt > 0.0:
+            p.be.fill_rect(base.Rect(r.x, r.y + r.h - bt, r.w, bt), c)
+        f32 mh = r.h - t - bt
+        if mh > 0.0:
+            f32 l = minf(maxf(w.left, 0.0), r.w)
+            f32 rr = minf(maxf(w.right, 0.0), r.w - l)
+            if l > 0.0:
+                p.be.fill_rect(base.Rect(r.x, r.y + t, l, mh), c)
+            if rr > 0.0:
+                p.be.fill_rect(base.Rect(r.x + r.w - rr, r.y + t, rr, mh), c)
+        return
+    base.Point o = origin_of(r)
+    if base.is_empty(ir):
+        p.be.fill_mask(r, masks.fill(mask_rrect(r, q, o)), c)
+        return
+    Radii iq = fit_radii(ir, inner_radii(q, w))
+    p.be.fill_mask(r, masks.ring(mask_rrect(r, q, o), mask_rrect(ir, iq, o)), c)
+
+// Strokes the ring between rounded rect `r` / `radii` and the rect inset by
+// `width` (whose radii are `inner_radii`), in colour `c`: a solid border of
+// equal widths.
+void stroke_rounded_rect(^Painter p, base.Rect r, Radii radii, f32 width, base.Color c):
+    if width <= 0.0:
+        return
+    fill_ring(p, r, radii, base.Edges(width, width, width, width), c)
+
+// ---------------------------------------------------------------------------
+// Shadows
+
+// How far past its shape a shadow blurred with `sigma` is drawn (3σ: the
+// Gaussian's tail beyond is under 0.14 %).
+f32 shadow_extent(f32 sigma):
+    return 3.0 * sigma + 1.0 if sigma > 0.0 else 0.0
+
+// An outer shadow: rounded rect `r` / `radii` (the shadow shape, already
+// offset and spread) blurred by `blur` px (σ = blur / 2) in colour `c`, with
+// the box's border box `cut` / `cut_radii` cut out (an empty `cut` cuts
+// nothing).
+void fill_shadow(^Painter p, base.Rect r, Radii radii, f32 blur, base.Color c, base.Rect cut, Radii cut_radii):
+    if base.is_empty(r) || base.is_transparent(c):
+        return
+    Radii q = fit_radii(r, radii)
+    f32 sigma = blur * 0.5 if blur >= 0.5 else 0.0
+    f32 e = shadow_extent(sigma)
+    base.Rect d = base.Rect(r.x - e, r.y - e, r.w + 2.0 * e, r.h + 2.0 * e)
+    base.Point o = origin_of(d)
+    masks.RRect b = mask_rrect(cut, fit_radii(cut, cut_radii), o)
+    p.be.fill_mask(d, masks.shadow(mask_rrect(r, q, o), sigma, b), c)
+
+// An inset shadow: inside the padding box `pad` / `pad_radii`, everything
+// outside the hole `hole` / `hole_radii` (the padding box offset and shrunk
+// by the spread), the hole's edge blurred by `blur`, in colour `c`.
+void fill_inset_shadow(^Painter p, base.Rect pad, Radii pad_radii, base.Rect hole, Radii hole_radii, f32 blur, base.Color c):
+    if base.is_empty(pad) || base.is_transparent(c):
+        return
+    f32 sigma = blur * 0.5 if blur >= 0.5 else 0.0
+    base.Point o = origin_of(pad)
+    masks.RRect a = mask_rrect(pad, fit_radii(pad, pad_radii), o)
+    masks.RRect h = mask_rrect(hole, fit_radii(hole, hole_radii), o)
+    p.be.fill_mask(pad, masks.inset_shadow(a, h, sigma), c)
+
+// ---------------------------------------------------------------------------
+// Radii of a fragment
+
+// The used border radii of fragment `f` (style `s`): percentages resolved
+// against its border box, the slices of an inline box square where it is
+// broken (no FRAG_HAS_START: left corners; no FRAG_HAS_END: right ones), and
+// §5.5's scaling.
+Radii box_radii(^Painter p, i32 f, ^computed.ComputedStyle s):
+    Radii q
+    base.Rect r = p.l^.fragments[f].rect
+    [4]computed.Radius cr = [s^.border.top_left_radius, s^.border.top_right_radius, s^.border.bottom_right_radius, s^.border.bottom_left_radius]
+    bool any = false
+    for c in 0..<4:
+        if !computed.is_zero(cr[c].h) && !computed.is_zero(cr[c].v):
+            q.rx[c] = computed.resolve_in(p.ss, cr[c].h, r.w)
+            q.ry[c] = computed.resolve_in(p.ss, cr[c].v, r.h)
+            any = true
+    if !any:
+        return q
+    u16 fl = p.l^.fragments[f].flags
+    if (fl & layout.FRAG_ON_LINE) != 0 && !is_atomic(p, f):
+        if (fl & layout.FRAG_HAS_START) == 0:
+            q.rx[CORNER_TL] = 0.0
+            q.rx[CORNER_BL] = 0.0
+        if (fl & layout.FRAG_HAS_END) == 0:
+            q.rx[CORNER_TR] = 0.0
+            q.rx[CORNER_BR] = 0.0
+    return fit_radii(r, q)

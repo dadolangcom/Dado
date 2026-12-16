@@ -12,17 +12,18 @@
  * ceil trunc round hypot fma exp log log2 log10 sin cos tan atan2` and calls
  * the `isnan`/`isinf` macros; `core:linalg` declares `sqrt sin cos tan acos
  * atan2`; the programs that run on the web reach nothing else (only
- * `vectors`, which calls `sqrt`). So:
+ * `vectors`, which calls `sqrt`; `tests/cases/promise_sqrt`, which declares
+ * `sqrtf`). So:
  *
- *   * `sqrt floor ceil trunc fabs copysign` are one wasm instruction each
- *     (`f64.sqrt` `f64.floor` `f64.ceil` `f64.trunc` `f64.abs`
+ *   * `sqrt sqrtf floor ceil trunc fabs copysign` are one wasm instruction
+ *     each (`f64.sqrt` `f32.sqrt` `f64.floor` `f64.ceil` `f64.trunc` `f64.abs`
  *     `f64.copysign`): each is defined as its `__builtin_`, which clang lowers
  *     to that instruction for wasm32. They are functions, not macros, so a
  *     program may take their address and an emitted `_Generic` check of a
  *     restated prototype sees C's own. They are defined only for `__wasm__`:
  *     elsewhere a builtin such as `__builtin_floor` may be a call of `floor`,
  *     which here would be a call of itself, and a native build (the tests)
- *     takes these six from its C library.
+ *     takes these seven from its C library.
  *   * `isnan` and `isinf` are macros over `__builtin_isnan` and
  *     `__builtin_isinf_sign`, as `<math.h>` would give them.
  *   * the rest are transliterated from musl 1.2.5 `src/math` below: `exp log
@@ -81,6 +82,7 @@
 _Static_assert(FLT_EVAL_METHOD == 0, "the math library assumes double arithmetic is double");
 
 double sqrt(double x);
+float sqrtf(float x);
 double floor(double x);
 double ceil(double x);
 double trunc(double x);
@@ -108,11 +110,14 @@ double fmod(double x, double y);
 #define isinf(x) __builtin_isinf_sign(x)
 #endif
 
-/* ── the six that are one instruction on wasm32 ────────────────────────── */
+/* ── the seven that are one instruction on wasm32 ──────────────────────── */
 
 #if defined(__wasm__)
 double sqrt(double x) {
     return __builtin_sqrt(x);
+}
+float sqrtf(float x) {
+    return __builtin_sqrtf(x);
 }
 double floor(double x) {
     return __builtin_floor(x);

@@ -1,0 +1,588 @@
+// package live — the live page host (SCRIPTING.md, ROADMAP.md scripting
+// phase 1 "a live document").
+//
+// A `Page` owns one document for as long as it is shown: the lexbor DOM
+// (through `veneer.Document`, which owns it), its attachment to the shared
+// DOM layer (`dom`), the script runtimes the host app supplies (a list of
+// `script.Runtime` trait values: JavaScript, DadoScript, or none), the
+// `script.PageContext` they share, and the host-side state scripts cannot
+// see directly: hover/active/focus, the input queue, the hit-testing cache.
+//
+//     ref live.Page page = #new(live.Page)             // on the heap: live registers it
+//     defer #delete(page)
+//     try live.open_file(page, "page.html", &opts, &ts, runtimes[:], viewport)
+//     for each host frame:
+//         live.pointer_move(page, mouse)              // queued; delivered by frame
+//         if live.frame(page, &ts, now_ms) && page.needs_paint:
+//             veneer.paint_view(&page.doc, &backend)     // scrolled as the page is
+//             page.needs_paint = false
+//     live.close(page)
+//
+// `open` parses the document in pieces and runs the processing model
+// (scripts.dado: parser-blocking scripts at their place, script-inserted
+// scripts after the task that inserted them) and lays out once;
+// `frame` is SCRIPTING.md's event loop turn: input → each runtime's timers
+// and animation frames → at most one restyle + relayout (when the DOM's
+// generation or the user-action state changed). Hit-testing is hit.dado,
+// input and focus input.dado.
+//
+// Memory: the page's long-lived data (the parse, the first style pass, the
+// script tags) is in `mem`; each restyle + layout goes into one of two
+// generation arenas, alternately, the older being reset first — so a page
+// that restyles on every hover change does not grow. Nothing outside the
+// current generation points into an older one (style and layout rebuild
+// their diagnostics and fragments whole). Runtimes allocate on the host's
+// own allocator.
+package live
+
+import "core:strings"
+import "core:path"
+import "core:os/fs"
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import "vendor:veneer/text"
+import "vendor:veneer"
+import "vendor:veneer/layout"
+import "vendor:veneer/style"
+import "vendor:veneer/script"
+import "vendor:veneer/anim"
+import "vendor:veneer/dom"
+import lexbor "vendor:lexbor"
+import "vendor:veneer/source"
+
+// What `open` fails with.
+const i32 OPEN_UNREADABLE = 1
+const i32 OPEN_PARSE = 2
+
+// One live page. Make it in place (`live.Page p`), `open` it, and do not
+// move it afterwards: the runtimes keep a pointer to `ctx`, `ctx` points
+// into `doc`, and the layout provider finds the page by its address
+// (queries.dado: the page answers scripts' layout queries).
+type Page:
+    // The document (owns the lexbor DOM), its options and text system.
+    veneer.Document doc
+    veneer.Options opts
+    // (No TextSystem is kept: dadoc #43 — a binder rebound to a stored trait
+    // value dispatches to garbage — so every call that styles or lays out
+    // takes the host's `^text.TextSystem` and passes it straight through.)
+    bool is_open
+    // The DOM layer's id for this document (`dom.select`).
+    i64 dom_id
+    // The host's runtimes, then the NullRuntime (see null.dado).
+    ref []script.Runtime runtimes
+    script.PageContext ctx
+    // Every HTML <script> element the page met, in the order it met them:
+    // the parser's in document order (`open`), then each script-inserted
+    // one when it was inserted (`script_inserted`).
+    ref []script.ScriptTag tags
+    // The incremental parse (scripts.dado): the raw HTML's scan (where each
+    // `<script>` is, and where its end tag ends), which source scripts have
+    // an element, how many bytes the parser was fed, the next source script
+    // to stop after.
+    source.HtmlScan scan
+    ref []bool scan_used
+    i32 parsed
+    i32 next_script
+    // Each `<script>` element the page has seen (lexbor node address →
+    // SEEN_DONE or SEEN_PENDING), and dom.generation() when the document
+    // was last searched for script-inserted ones.
+    {u64: i32} script_seen
+    i64 walked_generation
+    // Whether scripting is on (runtimes were supplied): `<noscript>` hidden,
+    // HTM0109 not reported by style.
+    bool scripting
+    bool unrun_noted
+    // dom.generation() when the document was last styled.
+    i64 styled_generation
+    // The user-action state may have changed since the last style (style
+    // compares it with what it last used: a change no rule can see restyles
+    // nothing).
+    bool state_dirty
+    // Compute every element's style at the next frame (sheets are kept):
+    // tools and tests that measure a whole restyle set it.
+    bool force_restyle
+    // Lay out again at the next frame (invalidate.dado), and keep calling
+    // (`request_frame`).
+    bool layout_dirty
+    bool frame_requested
+    // Form-state pseudo-classes reported since the last style (invalidate.dado; heap).
+    ref []style.StateChange state_changes
+    // Set when a style/layout pass changed what is on screen; the host
+    // clears it after painting.
+    bool needs_paint
+    // How many restyles and layouts `frame`/`open`/`resize` ran (tests,
+    // statistics).
+    i32 restyles
+    i32 layouts
+    base.Size viewport
+    // Scrolling (scroll.dado): the host time of the current frame, overlay
+    // scrollbar timers, the hovered scroll container, a thumb drag. The
+    // offsets themselves are the document's (`doc.scroll`).
+    f64 now
+    ScrollUi sui
+    // Memory: see the package comment. `gen_cur` is 0 (mem), 1 or 2.
+    arena.Arena mem
+    arena.Arena gen_a
+    arena.Arena gen_b
+    i32 gen_cur
+    // Hit-testing (hit.dado).
+    HitCache hit
+    // Input and user-action state (input.dado).
+    ref []InputEvent queue
+    dom.Node hover
+    dom.Node active
+    dom.Node focus
+    bool focus_visible
+    // Chrome's :focus-visible for script focus (input.dado
+    // `script_focus_visible`): a key was pressed since the last mouse focus
+    // change, and the last user focus change was a mouse one.
+    bool had_keyboard_event
+    bool mouse_focused
+    dom.Node down_target
+    i32 down_button
+    // pointerdown was canceled: no compatibility mouse events until up.
+    bool mouse_suppressed
+    i32 buttons
+    base.Point pointer
+    bool pointer_in
+    // Pointer input (input.dado): the click count of the last press, and
+    // when, where and with which button it was (UIEvent.detail, dblclick);
+    // where the last pointer event was (movementX/Y); where the viewport's
+    // origin is on the screen (screenX/Y; `set_screen_origin`).
+    i32 click_count
+    f64 last_down_time
+    base.Point last_down_at
+    i32 last_down_button
+    base.Point last_move
+    bool has_last_move
+    base.Point screen_origin
+    // The first script diagnostic `take_new_diagnostics` has not answered.
+    i64 diag_seen
+    // Owned copies of the strings handed to the style Environment.
+    ref []char8 page_dir
+    ref []char8 page_file
+    // Layout queries (queries.dado): the host's text system, relayed while
+    // `open`/`frame` runs (`relay_live`), for the layouts a query
+    // forces; the per-layout lookup tables; how many layouts queries forced.
+    TextRelay relay
+    bool relay_live
+    QueryIndex qindex
+    i32 forced_layouts
+    // Form controls (forms.dado): the caret blink phase and when it last
+    // restarted, whether the host window has focus, macOS key bindings, and
+    // how much the pending form changes need (0 none, 1 paint, 2 controls,
+    // 3 style).
+    bool caret_on
+    f64 caret_epoch
+    bool window_focused
+    bool mac_keys
+    i32 dirty_level
+    // The rest of the form-control interaction state (forms.dado).
+    FormUi fui
+    // contenteditable (editing.dado).
+    EditUi eui
+    // Animations (animate.dado): elements to restyle for their animated
+    // values (heap), whether a visible effect is changing, the next effect
+    // change otherwise, and whether an overlay scrollbar is fading.
+    ref []lexbor.Node anim_restyle
+    bool anim_running
+    f64 anim_next
+    bool bars_live
+
+// ── opening ─────────────────────────────────────────────────────────────────
+
+// Reads `file_path` and opens it (`open`): its directory is the page
+// directory scripts resolve in. Fails OPEN_UNREADABLE, or as `open`.
+!void open_file(^Page p, []const char8 file_path, ^const veneer.Options o, ^text.TextSystem ts, []script.Runtime runtimes, base.Size viewport):
+    try ref []char8 html = fs.read_file(file_path) else:
+        fail OPEN_UNREADABLE
+    ([]const char8 dir, []const char8 file) = path.split(file_path)
+    []const char8 h = html
+    try open(p, h, dir, file, o, ts, runtimes, viewport) else code:
+        #delete(html)
+        fail code
+    #delete(html)
+    return
+
+// Opens a page from its HTML text: parses it, attaches it to the DOM layer,
+// styles it, starts the runtimes (`begin`), runs its scripts in the order
+// of SCRIPTING.md's processing model — the document is parsed in pieces,
+// each parser-blocking script running where it ends, with only what
+// precedes it in the DOM; then async, deferred and module scripts,
+// DOMContentLoaded and load — then styles again if the parse went on or the
+// scripts changed anything and lays out once for `viewport`.
+// `page_dir`/`page_file` are where the HTML came from ("" for text that
+// came from nowhere). Scripting is on when `runtimes` is not empty (then
+// `<noscript>` is hidden). Fails OPEN_PARSE when lexbor cannot parse
+// (memory). The host's `o` is copied.
+!void open(^Page p, []const char8 html, []const char8 page_dir, []const char8 page_file, ^const veneer.Options o, ^text.TextSystem ts, []script.Runtime runtimes, base.Size viewport):
+    if p^.is_open:
+        close(p)
+    Page fresh
+    p^ = fresh
+    p^.mem = arena.over(#default)
+    p^.gen_a = arena.over(#default)
+    p^.gen_b = arena.over(#default)
+    p^.gen_cur = 0
+    p^.opts = o^
+    // Images load between frames (load_images_step), not during the first layout.
+    p^.opts.defer_images = true
+    p^.viewport = viewport
+    p^.scripting = #len(runtimes) > 0
+    p^.opts.style.scripting = p^.scripting || o^.style.scripting
+    p^.opts.style.env.viewport_width = viewport.w
+    p^.opts.style.env.viewport_height = viewport.h
+    // The page tracks pointer and focus (input.dado).
+    p^.opts.style.env.host_supplies_state = true
+    using arena.allocator(&p^.mem):
+        p^.page_dir = strings.clone(page_dir)
+        p^.page_file = strings.clone(page_file)
+        // Relative URLs (images) resolve against the page's directory.
+        if #len(p^.opts.base_dir) == 0:
+            p^.opts.base_dir = p^.page_dir
+        // Where the parse stops (scripts.dado, "parsing").
+        p^.scan = source.scan_html(html)
+        p^.scan_used = #make([]bool, #len(p^.scan.scripts))
+    // Nothing runs with scripting off: one piece.
+    if !p^.scripting:
+        p^.next_script = i32(#len(p^.scan.scripts))
+    // Step 1: the first piece, up to the end of the first script (all of
+    // the document when it has none).
+    try lexbor.Document ld = lexbor.parse_begin(p^.opts.style.scripting) else:
+        fail OPEN_PARSE
+    i32 first = -1
+    try first = feed_next(p, &ld, html) else:
+        lexbor.destroy(&ld)
+        fail OPEN_PARSE
+    using arena.allocator(&p^.mem):
+        p^.dom_id = dom.attach(&ld)
+        register_queries(p)
+        forms_open(p)
+        // CSS animations and transitions run on live pages (animate.dado):
+        // the engine sees the first style pass; the document owns it.
+        ref anim.Engine eng = anim.new_engine()
+        p^.opts.style.anim = eng
+        p^.doc = veneer.load_dom(ld, html, &p^.opts, ts)
+        p^.doc.anim = eng
+        p^.styled_generation = dom.generation()
+        p^.walked_generation = dom.generation()
+        p^.runtimes = #make([]script.Runtime, 0)
+        for i in 0..<#len(runtimes):
+            p^.runtimes = #append(p^.runtimes, runtimes[i])
+        p^.runtimes = #append(p^.runtimes, null_runtime())
+    p^.is_open = true
+    p^.relay.inner = ts^
+    p^.relay_live = true
+    canvas_open(p)
+    canvas_scripts_begin(p)
+    fill_context(p)
+    for i in 0..<#len(p^.runtimes):
+        p^.runtimes[i].begin(&p^.ctx)
+    run_processing_model(p, first)
+    _ = dom.select(p^.dom_id)
+    forms_autofocus(p)
+    _ = forms_sync(p, ts)
+    // A page whose first style pass started animations or transitions is
+    // styled once more by a session (whose walks keep their values going).
+    bool animated = p^.doc.anim != nil && !anim.idle(p^.doc.anim)
+    _ = restyle(p, ts, style_pending(p) || animated)
+    _ = canvas_step(p, ts)
+    p^.relay_live = false
+    canvas_scripts_end(p)
+    return
+
+// The PageContext the runtimes share.
+private void fill_context(^Page p):
+    using arena.allocator(&p^.mem):
+        []const char8 d = p^.page_dir
+        []const char8 f = p^.page_file
+        p^.ctx.page_dir = strings.clone(d)
+        p^.ctx.page_file = strings.clone(f)
+        p^.ctx.fragment = strings.clone(p^.opts.style.env.target_fragment)
+    p^.ctx.sources = &p^.doc.script_sources
+    p^.ctx.diags = &p^.doc.script_diags
+    p^.ctx.html_source = veneer.SCRIPT_HTML_SOURCE
+    p^.ctx.task_budget_ms = script.DEFAULT_TASK_BUDGET_MS
+    p^.ctx.memory_limit = script.DEFAULT_MEMORY_LIMIT
+    p^.ctx.stack_limit = script.DEFAULT_STACK_LIMIT
+
+// Ends the page: each runtime's `end`, the DOM detached, the document and
+// every arena freed. The Page may be opened again afterwards.
+void close(^Page p):
+    if !p^.is_open:
+        return
+    _ = dom.select(p^.dom_id)
+    p^.relay_live = false
+    for i in 0..<#len(p^.runtimes):
+        p^.runtimes[i].end()
+    canvas_close(p)
+    dom.clear_listeners()
+    dom.drop_animation_frames(p^.dom_id)
+    using #heap:
+        #delete(p^.anim_restyle)
+    forms_close(p)
+    editing_close(p)
+    unregister_queries(p)
+    dom.detach()
+    veneer.destroy(&p^.doc)
+    free_scroll_ui(p)
+    for i in 0..<#len(p^.queue):
+        #delete(p^.queue[i].key)
+        #delete(p^.queue[i].text)
+    #delete(p^.queue)
+    using #heap:
+        #delete(p^.state_changes)
+    arena.destroy(&p^.gen_a)
+    arena.destroy(&p^.gen_b)
+    arena.destroy(&p^.mem)
+    p^.is_open = false
+
+// ── the event loop ──────────────────────────────────────────────────────────
+
+// One host frame at host time `now` (ms; `performance.now()`): the queued
+// input events are delivered (hit-tested against the layout on screen),
+// each runtime runs its due timers and animation frames, and then, if the
+// DOM changed (its generation) or the hover/active/focus state did, the
+// document is styled and laid out once. Answers whether the host should
+// keep calling soon: something changed on screen (`needs_paint`) or a
+// runtime has pending work.
+// `clipboard`: the host's clipboard for copy/cut/paste in text controls (nil: none).
+bool frame(^Page p, ^text.TextSystem ts, f64 now, ^ClipboardRef clipboard = nil):
+    if !p^.is_open:
+        return false
+    _ = dom.select(p^.dom_id)
+    p^.relay.inner = ts^
+    p^.relay_live = true
+    canvas_scripts_begin(p)
+    dom.set_now(now)
+    p^.now = now
+    p^.fui.clip = clipboard
+    drop_disconnected(p)
+    i64 mark = stats_mark()
+    deliver_input(p)
+    run_inserted(p)
+    bool spinning = forms_tick(p, now)
+    stats_add(Phase.Input, mark)
+    // `scroll` events: once per frame per scrolled container, before the
+    // runtimes' animation frames (HTML "update the rendering").
+    fire_scroll_events(p)
+    run_inserted(p)
+    // Animations: values, damage, events (animate.dado).
+    anim_frame(p, now)
+    run_inserted(p)
+    mark = stats_mark()
+    bool pending = false
+    for i in 0..<#len(p^.runtimes):
+        _ = dom.select(p^.dom_id)
+        if p^.runtimes[i].frame(now):
+            pending = true
+        run_inserted(p)
+    // dom's animation frames (DadoScript, Dado code).
+    _ = dom.select(p^.dom_id)
+    if dom.run_animation_frames(now) > 0:
+        run_inserted(p)
+    if dom.animation_frames_pending():
+        pending = true
+    stats_add(Phase.Scripts, mark)
+    _ = dom.select(p^.dom_id)
+    drop_disconnected(p)
+    // Form controls: queued events, changed controls' islands (forms.dado).
+    bool controls = forms_before_style(p, ts)
+    bool changed = style_pending(p)
+    if changed || p^.layout_dirty:
+        _ = restyle(p, ts, changed)
+    // Images queued by the last layout or paint (images.dado).
+    if load_images_step(p, ts):
+        pending = true
+    // Canvases drawn this frame (canvas.dado): their boxes are damaged.
+    bool drawn = canvas_step(p, ts)
+    forms_reveal(p, ts)
+    editing_after_frame(p)
+    bool blink = forms_blink(p, now)
+    p^.fui.clip = nil
+    p^.relay_live = false
+    canvas_scripts_end(p)
+    if p^.frame_requested:
+        p^.frame_requested = false
+        pending = true
+    bool bars = update_scrollbars(p)
+    p^.bars_live = bars
+    if p^.doc.scroll.serial != p^.sui.painted_serial:
+        p^.sui.painted_serial = p^.doc.scroll.serial
+        p^.needs_paint = true
+    return changed || pending || bars || controls || blink || spinning || drawn || p^.anim_running || #len(p^.queue) > 0
+
+// Lays the page out again for a new viewport (media queries and viewport
+// units depend on it, so it is styled again too).
+void resize(^Page p, ^text.TextSystem ts, base.Size viewport):
+    if !p^.is_open:
+        return
+    p^.viewport = viewport
+    p^.opts.style.env.viewport_width = viewport.w
+    p^.opts.style.env.viewport_height = viewport.h
+    _ = dom.select(p^.dom_id)
+    _ = restyle(p, ts, true)
+
+// Scrolls the viewport to `scroll` (document coordinates of its top-left
+// corner; clamped to the scroll range once laid out). The page owns the
+// viewport's offset (`doc.scroll`): wheel and keys scroll it too, and
+// `veneer.paint_view` paints it. A change fires `scroll` at the document
+// on the next frame and sets `needs_paint`.
+void set_scroll(^Page p, base.Point scroll):
+    if veneer.set_viewport_scroll(&p^.doc, scroll):
+        p^.needs_paint = true
+
+// The viewport's scroll position.
+base.Point scroll_position(^Page p):
+    return veneer.viewport_scroll(&p^.doc)
+
+// document.readyState as text: "loading", "interactive" or "complete"
+// (dom keeps it per document; this selects the page's document).
+[]const char8 ready_state_text(^Page p):
+    if !p^.is_open:
+        return "complete"
+    _ = dom.select(p^.dom_id)
+    return dom.ready_state()
+
+// Whether something style depends on may have changed since the last
+// style: the DOM (its generation), the user-action state, a form state, or
+// a forced restyle.
+bool style_pending(^Page p):
+    return dom.generation() != p^.styled_generation || p^.state_dirty || p^.force_restyle || #len(p^.state_changes) > 0 || #len(p^.anim_restyle) > 0
+
+// What changed since the last style, for style's invalidation: the DOM's
+// mutation log (drained), the form states reported, the flags. Allocated in
+// the current allocator.
+private style.Invalidation take_invalidation(^Page p):
+    style.Invalidation inv
+    inv.all = p^.force_restyle
+    // The parser added nodes (scripts.dado sets -1): collect sheets again.
+    inv.sheets = p^.styled_generation < 0
+    inv.complete = !dom.mutations_overflowed()
+    i64 n = dom.mutation_count()
+    ref []style.Change cs = #make([]style.Change, n)
+    for i in 0..<n:
+        style.Change c
+        dom.MutKind k = dom.mutation_kind(i)
+        if k == dom.MutKind.ChildList:
+            c.kind = style.ChangeKind.ChildList
+        else if k == dom.MutKind.Text:
+            c.kind = style.ChangeKind.Text
+        else:
+            c.kind = style.ChangeKind.Attribute
+        c.target = dom.mutation_target(i)
+        c.child = dom.mutation_child(i)
+        c.inserted = dom.mutation_inserted(i)
+        c.name = strings.clone(dom.mutation_name(i))
+        c.old_value = strings.clone(dom.mutation_old_value(i))
+        c.had_old = dom.mutation_had_old(i)
+        cs[i] = c
+    inv.changes = cs
+    ref []style.StateChange sc = #make([]style.StateChange, #len(p^.state_changes))
+    for i in 0..<#len(p^.state_changes):
+        sc[i] = p^.state_changes[i]
+    inv.states = sc
+    ref []lexbor.Node an = #make([]lexbor.Node, #len(p^.anim_restyle))
+    for i in 0..<#len(p^.anim_restyle):
+        an[i] = p^.anim_restyle[i]
+    inv.animated = an
+    using #heap:
+        #truncate(p^.anim_restyle, 0)
+    dom.clear_mutations()
+    using #heap:
+        #truncate(p^.state_changes, 0)
+    return inv
+
+// Styles the DOM again (when `style_again`: only what changed, style's
+// invalidation decides) and lays it out when the result needs it (or it
+// was never laid out, or `layout_dirty`), in the next generation arena. A
+// restyle that changed only paint-level values keeps the layout (its
+// fragments read the rewritten styles); one that changed nothing does
+// nothing. Hit-testing caches are dropped whenever styles changed.
+// Answers whether it restyled or laid out anything (false: a no-op).
+private bool restyle(^Page p, ^text.TextSystem ts, bool style_again):
+    // The arena two generations back holds nothing live any more.
+    ^arena.Arena next = &p^.gen_a
+    i32 which = 1
+    if p^.gen_cur == 1:
+        next = &p^.gen_b
+        which = 2
+    arena.reset(next)
+    bool relayout = !style_again || !p^.doc.laid_out || p^.layout_dirty
+    bool restyled = false
+    using arena.allocator(next):
+        if style_again:
+            veneer.Options o = p^.opts
+            StateNodes sn = state_nodes(p)
+            o.style.env.hover_node = sn.hover
+            o.style.env.active_node = sn.active
+            o.style.env.focus_node = sn.focus
+            o.style.env.focus_visible_node = sn.focus_visible
+            i64 mark = stats_mark()
+            style.Invalidation inv = take_invalidation(p)
+            o.style.env.forms = dom.form_store()
+            style.RestyleResult r = veneer.restyle_with(&p^.doc, &o, ts, &inv)
+            stats_add(Phase.Style, mark)
+            stats_style(i32(r.kind), r.recomputed)
+            if r.kind != style.RestyleKind.None:
+                p^.restyles += 1
+                restyled = true
+        if relayout || restyled:
+            i64 lmark = stats_mark()
+            if !relayout:
+                // Same tree: reuse the layout (paint-only changes re-derive
+                // style indices; layout changes relayout from boundaries).
+                ref []u8 ch = veneer.restyle_changes(&p^.doc)
+                veneer.update_layout(&p^.doc, ts, p^.viewport, ch, forms_prepare(p))
+                // `layouts` counts passes that laid boxes out.
+                if i32(p^.doc.update.mode) >= i32(layout.ReuseMode.Incremental):
+                    p^.layouts += 1
+                []const char8 why = p^.doc.update.why
+                stats_layout_mode(i32(p^.doc.update.mode), why)
+            else:
+                veneer.layout(&p^.doc, ts, p^.viewport, forms_prepare(p))
+                p^.layouts += 1
+                stats_layout_mode(3, "full: tree changed (or forced)")
+            stats_add(Phase.Layout, lmark)
+            // Layout's diagnostics are in this generation: keep them on the heap.
+            veneer.keep_diagnostics(&p^.doc)
+            relayout = true
+    if relayout:
+        p^.gen_cur = which
+        p^.qindex.valid = false
+        // The hit cache's placement was made for the old fragments (in the
+        // old generation arena), whatever `layouts` says.
+        p^.hit.pl_ok = false
+        p^.fui.islands_ok = false
+        p^.eui.index_ok = false
+    if relayout || restyled:
+        p^.hit.valid = false
+        if veneer.needs_paint(&p^.doc):
+            p^.needs_paint = true
+    p^.styled_generation = dom.generation()
+    p^.state_dirty = false
+    p^.force_restyle = false
+    p^.layout_dirty = false
+    return relayout || restyled
+
+// ── diagnostics ─────────────────────────────────────────────────────────────
+
+// The script diagnostics reported since the last call, rendered as text
+// (empty when none): what a host prints "as they arrive".
+// `least` hides the less severe (`diag.Severity.Warning`: no notes, so no
+// console output); hidden ones are taken all the same.
+ref []char8 take_new_diagnostics(^Page p, bool color, diag.Severity least = diag.Severity.Note):
+    ref []char8 out
+    if !p^.is_open:
+        return out
+    diag.Options ro = diag.default_options()
+    ro.color = color
+    ro.least = least
+    i64 n = #len(p^.doc.script_diags.items)
+    for i in p^.diag_seen..<n:
+        ref []char8 one = diag.render(&p^.doc.script_sources, p^.doc.script_diags.items[i], ro)
+        out = #append(out, ..one)
+        #delete(one)
+    p^.diag_seen = n
+    return out

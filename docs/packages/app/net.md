@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.4 -->
-<!-- commit 549ca2ce6a97 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:net
 
 app:net — the RPC-and-packets escape hatch on top of `core:net/enet`: framed
@@ -111,7 +111,7 @@ needs it.
 
 * `const i32 MAX_PEERS = 64`
 * `bool listen(u16 port, u64 max_peers)` — Become a server, bound to `port`, accepting up to `max_peers`. `false` on…
-* `i32 dial(string8 address, u16 port)` — Become a client (on first call) and connect to `address:port`. Returns the…
+* `i32 dial([]const char8 address, u16 port)` — Become a client (on first call) and connect to `address:port`. Returns the…
 * `bool disconnect_peer(i32 peer_id)` — Ask a peer to disconnect gracefully — drain `poll` for the matching…
 * `void flush()` — Push queued outgoing traffic now rather than waiting for the next `poll`.
 * `void close()` — Tear down the host (and, if this was the last one, the ENet library…

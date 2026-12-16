@@ -1,0 +1,1039 @@
+package anim
+
+import "core:math"
+import "core:strings"
+import "vendor:veneer/base"
+import "vendor:veneer/css/props"
+import "vendor:veneer/css/computed"
+
+// The engine: CSS animations and transitions of one document on its
+// timeline (the host's frame time, ms), their events, and the values they
+// give each element.
+//
+// Life of an effect:
+// - style's hook (style/anim_hook.dado) calls `begin_element`, then
+//   `sync_animation` for each animation-name with a known @keyframes (with
+//   the keyframes resolved against the element), `end_element` (which
+//   cancels the animations the element lost), `update_transitions` with the
+//   before- and after-change styles, then `apply` to put the current values
+//   into the freshly computed style;
+// - each host frame the host calls `tick(now)` (phases, events, finished
+//   effects), then for each key in `active_keys` writes the composited and
+//   paint values straight into the stored style (`apply` with a class
+//   mask), damages, and restyles the keys `needs_restyle` lists.
+//
+// Memory: the engine lives on the heap and owns everything it keeps (its
+// own `aux` StyleStore holds the list values of transitions' endpoints).
+
+// Event kinds (Transitions 1 §6, Animations 1 §4).
+enum u8 EventKind: (
+    TransitionRun = 0,
+    TransitionStart = 1,
+    TransitionEnd = 2,
+    TransitionCancel = 3,
+    AnimationStart = 4,
+    AnimationIteration = 5,
+    AnimationEnd = 6,
+    AnimationCancel = 7,
+)
+
+// One event to dispatch to `key`'s element: the animation name or the
+// property name, and the elapsed time in seconds.
+type Event:
+    u64 key
+    EventKind kind
+    ref []char8 name
+    f64 elapsed
+
+// The DOM name of an event kind.
+[]const char8 event_type(EventKind k):
+    switch k:
+        case EventKind.TransitionRun:
+            return "transitionrun"
+        case EventKind.TransitionStart:
+            return "transitionstart"
+        case EventKind.TransitionEnd:
+            return "transitionend"
+        case EventKind.TransitionCancel:
+            return "transitioncancel"
+        case EventKind.AnimationStart:
+            return "animationstart"
+        case EventKind.AnimationIteration:
+            return "animationiteration"
+        case EventKind.AnimationEnd:
+            return "animationend"
+        case EventKind.AnimationCancel:
+            return "animationcancel"
+        else:
+            return ""
+
+// An effect target: the element, or one of its pseudo-elements.
+const i32 TARGET_ELEMENT = 0
+const i32 TARGET_BEFORE = 1
+const i32 TARGET_AFTER = 2
+const i32 TARGET_MARKER = 3
+
+// The key of element `el` and target. An element's key is its node's
+// address (`lexbor.node_key`), aligned, so its low two bits hold the target.
+u64 key_of(base.ElementKey el, i32 target):
+    return u64(el) | u64(target & 3)
+
+// The element of a key made by `key_of`.
+base.ElementKey element_of_key(u64 key):
+    return base.ElementKey(key & ~u64(3))
+
+i32 target_of_key(u64 key):
+    return i32(key & u64(3))
+
+// "::before" and so on for an event's pseudoElement ("" for the element).
+[]const char8 pseudo_name(u64 key):
+    i32 t = target_of_key(key)
+    if t == TARGET_BEFORE:
+        return "::before"
+    if t == TARGET_AFTER:
+        return "::after"
+    if t == TARGET_MARKER:
+        return "::marker"
+    return ""
+
+// A set of physical longhands.
+type PropSet:
+    [4]u64 w
+
+void set_add(^PropSet s, props.PropId p):
+    i32 i = i32(p)
+    s^.w[i / 64] |= u64(1) << u64(i % 64)
+
+bool set_has(^const PropSet s, props.PropId p):
+    i32 i = i32(p)
+    return (s^.w[i / 64] & (u64(1) << u64(i % 64))) != 0
+
+// One keyframe: its offset (0..1), its timing function (the animation's
+// unless the keyframe sets `animation-timing-function`), the element's
+// style with the keyframe's declarations applied, and which properties it sets.
+type Keyframe:
+    f32 offset
+    computed.Easing easing
+    bool has_easing
+    computed.ComputedStyle style
+    PropSet props
+
+// The timing of one animation (from the element's animation-* lists).
+type Timing:
+    f64 duration
+    f64 delay
+    f64 iterations
+    u8 direction
+    u8 fill
+    u8 play
+
+// A running CSS animation.
+type Animation:
+    u64 key
+    ref []char8 name
+    i32 index
+    Timing timing
+    Ease ease
+    // Timeline time of its start (current time 0); `hold` ≥ 0 is the
+    // current time while paused.
+    f64 start
+    f64 hold
+    ref []Keyframe frames
+    ref []Ease frame_eases
+    computed.ComputedStyle base
+    PropSet props
+    // Events: the phase (-1 not yet), iteration last seen.
+    i32 phase
+    f64 iter
+    bool seen
+    // Finished and not filling: no effect any more (kept for its name until
+    // the element loses it).
+    bool done
+
+// A running CSS transition of one property.
+type Transition:
+    u64 key
+    props.PropId prop
+    computed.ComputedStyle from
+    computed.ComputedStyle to
+    computed.ComputedStyle reversing_start
+    f64 shortening
+    f64 start
+    f64 delay
+    f64 duration
+    Ease ease
+    i32 phase
+    bool done
+
+// A place in the document's store a list value is rewritten in, frame after frame.
+type Slot:
+    i32 begin
+    i32 cap
+
+type Engine:
+    f64 now
+    ref []Animation anims
+    ref []Transition trans
+    ref []Event events
+    // Elements whose effects started or ended since the host last asked
+    // (`take_restyles`): their flags change, so they are restyled.
+    ref []u64 restyles
+    // List values of transitions' endpoints.
+    computed.StyleStore aux
+    // List slots in the document's store: by (key, property), valid for
+    // store epoch `epoch` (the style session's full walks).
+    {u64: Slot} slots
+    i64 epoch
+    // While a hook runs for `cur_key`: the animations it saw.
+    u64 cur_key
+    // The first tick happened: until then the timeline is at 0 (effects
+    // made by the first style pass start at the first frame's time).
+    bool started
+
+// A new engine on the heap (free with `free_engine`).
+ref Engine new_engine():
+    using #heap:
+        ref Engine e = #new(Engine, #heap)
+        e^.aux = computed.new_store()
+        return e
+
+void free_engine(ref Engine e):
+    using #heap:
+        for i in 0..<#len(e^.anims):
+            free_animation(&e^.anims[i])
+        #delete(e^.anims)
+        for i in 0..<#len(e^.trans):
+            free_ease(&e^.trans[i].ease)
+        #delete(e^.trans)
+        clear_events(e)
+        #delete(e^.events)
+        #delete(e^.restyles)
+        #delete(e)
+
+private void free_animation(^Animation a):
+    using #heap:
+        #delete(a^.name)
+        free_ease(&a^.ease)
+        for i in 0..<#len(a^.frame_eases):
+            free_ease(&a^.frame_eases[i])
+        #delete(a^.frame_eases)
+        #delete(a^.frames)
+
+// Forgets the events taken.
+void clear_events(^Engine e):
+    using #heap:
+        for i in 0..<#len(e^.events):
+            #delete(e^.events[i].name)
+        #truncate(e^.events, 0)
+
+private void push_event(^Engine e, u64 key, EventKind k, []const char8 name, f64 elapsed_ms):
+    using #heap:
+        e^.events = #append(e^.events, Event(key, k, strings.clone(name), elapsed_ms / 1000.0))
+
+private void mark_restyle(^Engine e, u64 key):
+    for k in e^.restyles:
+        if k == key:
+            return
+    using #heap:
+        e^.restyles = #append(e^.restyles, key)
+
+// Whether `key` has an animation or transition (running or not).
+bool has_effects(^Engine e, u64 key):
+    for a in e^.anims:
+        if a.key == key:
+            return true
+    for t in e^.trans:
+        if t.key == key:
+            return true
+    return false
+
+// Whether anything runs at all.
+bool idle(^Engine e):
+    return #len(e^.anims) == 0 && #len(e^.trans) == 0
+
+// ── timing (Web Animations §4.8, as CSS animations use it) ─────────────────
+
+// What timing gives at one moment.
+type Progress:
+    // 0 before, 1 active, 2 after.
+    i32 phase
+    // Whether the effect has a value now (in its active phase, or filling).
+    bool in_effect
+    // The directed progress (0..1) and the current iteration.
+    f64 progress
+    f64 iteration
+    // The before flag of steps().
+    bool before_flag
+
+private f64 active_duration(Timing t):
+    if t.iterations >= 1.0e29:
+        return 1.0e300 if t.duration > 0.0 else 0.0
+    return t.duration * t.iterations
+
+Progress progress_at(Timing t, f64 local):
+    Progress r
+    f64 ad = active_duration(t)
+    f64 end = math.max(t.delay + ad, 0.0)
+    f64 b0 = math.max(math.min(t.delay, end), 0.0)
+    f64 b1 = math.max(math.min(t.delay + ad, end), 0.0)
+    f64 active = 0.0
+    if local < b0:
+        r.phase = 0
+        r.in_effect = t.fill == computed.FILL_BACKWARDS || t.fill == computed.FILL_BOTH
+        active = math.max(local - t.delay, 0.0)
+    else if local >= b1:
+        r.phase = 2
+        r.in_effect = t.fill == computed.FILL_FORWARDS || t.fill == computed.FILL_BOTH
+        active = math.max(math.min(local - t.delay, ad), 0.0)
+    else:
+        r.phase = 1
+        r.in_effect = true
+        active = local - t.delay
+    f64 overall = 0.0
+    if t.duration <= 0.0:
+        overall = 0.0 if r.phase == 0 else t.iterations
+    else:
+        overall = active / t.duration
+    if overall >= 1.0e29:
+        overall = 1.0e29
+    f64 sip = overall - math.down(overall)
+    if sip == 0.0 && r.phase != 0 && (active >= ad || t.duration <= 0.0) && t.iterations != 0.0:
+        sip = 1.0
+    f64 iter = math.down(overall)
+    if r.phase == 2 && t.iterations >= 1.0e29:
+        iter = 1.0e29
+    else if sip == 1.0:
+        iter = math.down(overall) - 1.0
+    if iter < 0.0:
+        iter = 0.0
+    bool odd = math.remainder(iter, 2.0) != 0.0
+    bool forwards = true
+    if t.direction == computed.DIR_REVERSE:
+        forwards = false
+    else if t.direction == computed.DIR_ALTERNATE:
+        forwards = !odd
+    else if t.direction == computed.DIR_ALTERNATE_REVERSE:
+        forwards = odd
+    r.progress = sip if forwards else 1.0 - sip
+    r.iteration = iter
+    r.before_flag = (r.phase == 0 && forwards) || (r.phase == 2 && !forwards)
+    return r
+
+// The current time of animation `a` at timeline time `now`.
+private f64 local_time(^const Animation a, f64 now):
+    if a^.hold >= 0.0:
+        return a^.hold
+    return now - a^.start
+
+// ── animations (called by style's hook) ─────────────────────────────────────
+
+// Starts a restyle of `key`: its animations are unseen until synced.
+void begin_element(^Engine e, u64 key):
+    e^.cur_key = key
+    for i in 0..<#len(e^.anims):
+        if e^.anims[i].key == key:
+            e^.anims[i].seen = false
+
+// The animation `name` at position `index` of `key`'s animation-name list,
+// created (starting now) when the element did not have it; its timing,
+// timing function and base style updated. Answers its index for `set_frames`.
+i32 sync_animation(^Engine e, u64 key, []const char8 name, i32 index, Timing t, ^const computed.StyleStore st, computed.Easing ease, ^const computed.ComputedStyle base):
+    i32 found = -1
+    for i in 0..<#len(e^.anims):
+        ^Animation a = &e^.anims[i]
+        []const char8 an = a^.name
+        if a^.key == key && !a^.seen && an == name:
+            found = i32(i)
+            break
+    using #heap:
+        if found < 0:
+            Animation a
+            a.key = key
+            a.name = strings.clone(name)
+            a.start = e^.now
+            a.hold = -1.0
+            a.phase = -1
+            a.iter = 0.0
+            e^.anims = #append(e^.anims, a)
+            found = i32(#len(e^.anims) - 1)
+            mark_restyle(e, key)
+        ^Animation a = &e^.anims[found]
+        a^.seen = true
+        a^.index = index
+        // Play state (Animations 1 §3.11): pausing holds the current time.
+        if t.play == computed.PLAY_PAUSED && a^.hold < 0.0:
+            a^.hold = e^.now - a^.start
+        else if t.play == computed.PLAY_RUNNING && a^.hold >= 0.0:
+            a^.start = e^.now - a^.hold
+            a^.hold = -1.0
+        bool ended = a^.done
+        a^.timing = t
+        free_ease(&a^.ease)
+        a^.ease = ease_of(st, ease)
+        a^.base = base^
+        if ended:
+            // A changed timing may bring a finished animation back.
+            Progress pr = progress_at(t, local_time(a, e^.now))
+            a^.done = !pr.in_effect && pr.phase == 2
+    return found
+
+// Replaces animation `i`'s keyframes (sorted by offset; their styles' lists
+// are in the document's store).
+void set_frames(^Engine e, i32 i, []const Keyframe frames, ^const computed.StyleStore st):
+    ^Animation a = &e^.anims[i]
+    using #heap:
+        for k in 0..<#len(a^.frame_eases):
+            free_ease(&a^.frame_eases[k])
+        #truncate(a^.frame_eases, 0)
+        #truncate(a^.frames, 0)
+        PropSet all
+        for f in frames:
+            a^.frames = #append(a^.frames, f)
+            a^.frame_eases = #append(a^.frame_eases, ease_of(st, f.easing))
+            for w in 0..<4:
+                all.w[w] |= f.props.w[w]
+        a^.props = all
+
+// Ends a restyle of `key`: animations it no longer has are cancelled.
+void end_element(^Engine e, u64 key):
+    i64 i = 0
+    for i < #len(e^.anims):
+        ^Animation a = &e^.anims[i]
+        if a^.key != key || a^.seen:
+            i += 1
+            continue
+        if a^.phase == 0 || a^.phase == 1:
+            push_event(e, key, EventKind.AnimationCancel, a^.name, 0.0)
+        mark_restyle(e, key)
+        remove_animation(e, i)
+
+private void remove_animation(^Engine e, i64 i):
+    free_animation(&e^.anims[i])
+    i64 n = #len(e^.anims)
+    for j in i..<n - 1:
+        e^.anims[j] = e^.anims[j + 1]
+    #truncate(e^.anims, n - 1)
+
+private void remove_transition(^Engine e, i64 i):
+    free_ease(&e^.trans[i].ease)
+    i64 n = #len(e^.trans)
+    for j in i..<n - 1:
+        e^.trans[j] = e^.trans[j + 1]
+    #truncate(e^.trans, n - 1)
+
+// Drops every effect of `key` (the element left the document, or got display: none).
+void drop_element(^Engine e, u64 key):
+    i64 i = 0
+    for i < #len(e^.anims):
+        if (e^.anims[i].key & ~u64(3)) == (key & ~u64(3)):
+            ^Animation a = &e^.anims[i]
+            if a^.phase == 0 || a^.phase == 1:
+                push_event(e, a^.key, EventKind.AnimationCancel, a^.name, 0.0)
+            remove_animation(e, i)
+        else:
+            i += 1
+    i = 0
+    for i < #len(e^.trans):
+        if (e^.trans[i].key & ~u64(3)) == (key & ~u64(3)):
+            if !e^.trans[i].done:
+                push_event(e, e^.trans[i].key, EventKind.TransitionCancel, props.name_of(e^.trans[i].prop), 0.0)
+            remove_transition(e, i)
+        else:
+            i += 1
+
+// ── transitions (Transitions 1 §3) ──────────────────────────────────────────
+
+// The transition-* entry that names property `p` in style `s` (the last
+// matching item of transition-property: `all`, the name, or a shorthand
+// containing it), or -1.
+private i32 matching_entry(^const computed.StyleStore st, ^const computed.ComputedStyle s, props.PropId p):
+    computed.ListRef l = s^.fx.transition_property
+    if l.count == 0:
+        return 0
+    i32 found = -1
+    for k in 0..<l.count:
+        []const char8 n = computed.text_of(st, st^.strings[l.begin + k])
+        if n == "none":
+            return -1
+        if n == "all":
+            found = k
+            continue
+        props.Lookup lk = props.lookup(n)
+        if lk.kind == props.Kind.Longhand:
+            if props.physical_of(lk.id) == p:
+                found = k
+        else if lk.kind == props.Kind.Shorthand:
+            for lh in props.longhands_of(lk.id):
+                if props.physical_of(lh) == p:
+                    found = k
+    return found
+
+// Whether `p` has the same value in `a` (store `sa`) and `b` (store `sb`).
+bool same_value(props.PropId p, ^const computed.StyleStore sa, ^const computed.ComputedStyle a, ^const computed.StyleStore sb, ^const computed.ComputedStyle b):
+    if p == props.PropId.Transform:
+        computed.ListRef la = a^.fx.transform
+        computed.ListRef lb = b^.fx.transform
+        if la.count != lb.count:
+            return false
+        for k in 0..<la.count:
+            if sa^.transforms[la.begin + k] != sb^.transforms[lb.begin + k]:
+                return false
+        return true
+    if p == props.PropId.BackgroundPositionX || p == props.PropId.BackgroundPositionY:
+        computed.ListRef la = a^.paint.bg_pos_x if p == props.PropId.BackgroundPositionX else a^.paint.bg_pos_y
+        computed.ListRef lb = b^.paint.bg_pos_x if p == props.PropId.BackgroundPositionX else b^.paint.bg_pos_y
+        if la.count != lb.count:
+            return false
+        for k in 0..<la.count:
+            if sa^.positions[la.begin + k] != sb^.positions[lb.begin + k]:
+                return false
+        return true
+    if p == props.PropId.BoxShadow:
+        computed.ListRef la = a^.paint.box_shadow
+        computed.ListRef lb = b^.paint.box_shadow
+        if la.count != lb.count:
+            return false
+        for k in 0..<la.count:
+            if sa^.shadows[la.begin + k] != sb^.shadows[lb.begin + k]:
+                return false
+        return true
+    computed.ComputedStyle x = computed.INITIAL_VALUES
+    computed.ComputedStyle y = computed.INITIAL_VALUES
+    if !computed.copy_property(p, &x, a):
+        return true
+    _ = computed.copy_property(p, &y, b)
+    return x == y
+
+// Whether style `s` has a list value for `p` that cannot be copied between
+// stores (a calc() tree in a length): such a change does not transition.
+private bool has_calc(props.PropId p, ^const computed.ComputedStyle s):
+    computed.ComputedStyle x = computed.INITIAL_VALUES
+    if !computed.copy_property(p, &x, s):
+        return false
+    computed.ComputedStyle y = computed.INITIAL_VALUES
+    // Cheap check of the common LP fields.
+    if x.box.width.lp.calc >= 0 || x.box.height.lp.calc >= 0 || x.box.margin_top.lp.calc >= 0 || x.box.margin_left.lp.calc >= 0 || x.box.left.lp.calc >= 0 || x.box.top.lp.calc >= 0 || x.box.padding_top.calc >= 0 || x.box.padding_left.calc >= 0:
+        return true
+    if x.box.margin_right.lp.calc >= 0 || x.box.margin_bottom.lp.calc >= 0 || x.box.right.lp.calc >= 0 || x.box.bottom.lp.calc >= 0 || x.box.padding_right.calc >= 0 || x.box.padding_bottom.calc >= 0:
+        return true
+    if x.fx.translate.x.calc >= 0 || x.fx.translate.y.calc >= 0 || x.fx.origin.x.calc >= 0 || x.fx.origin.y.calc >= 0:
+        return true
+    _ = y
+    return false
+
+// `s` with its transform and box-shadow lists copied into the engine's
+// own store (so they outlive the document's store).
+private computed.ComputedStyle own(^Engine e, ^const computed.StyleStore st, ^const computed.ComputedStyle s):
+    computed.ComputedStyle r = s^
+    using #heap:
+        computed.ListRef t = s^.fx.transform
+        r.fx.transform = computed.add_transforms(&e^.aux, st^.transforms[t.begin..<t.begin + t.count])
+        computed.ListRef sh = s^.paint.box_shadow
+        r.paint.box_shadow = computed.add_shadows(&e^.aux, st^.shadows[sh.begin..<sh.begin + sh.count])
+        computed.ListRef px = s^.paint.bg_pos_x
+        r.paint.bg_pos_x = computed.ListRef(i32(#len(e^.aux.positions)), px.count)
+        for i in 0..<px.count:
+            e^.aux.positions = #append(e^.aux.positions, st^.positions[px.begin + i])
+        computed.ListRef py = s^.paint.bg_pos_y
+        r.paint.bg_pos_y = computed.ListRef(i32(#len(e^.aux.positions)), py.count)
+        for i in 0..<py.count:
+            e^.aux.positions = #append(e^.aux.positions, st^.positions[py.begin + i])
+    return r
+
+// Whether a transition is running on `key`'s `p`; its index or -1.
+private i32 find_transition(^Engine e, u64 key, props.PropId p):
+    for i in 0..<#len(e^.trans):
+        if e^.trans[i].key == key && e^.trans[i].prop == p && !e^.trans[i].done:
+            return i32(i)
+    return -1
+
+// The output progress of transition `t` at `now` (its eased progress, 0
+// before it starts).
+private f64 transition_progress(^const Transition t, f64 now):
+    f64 local = now - t^.start - t^.delay
+    if local <= 0.0:
+        return ease(&t^.ease, 0.0, true)
+    if t^.duration <= 0.0 || local >= t^.duration:
+        return 1.0
+    return ease(&t^.ease, local / t^.duration, false)
+
+// Starts, reverses or cancels transitions of `key` for a style change from
+// `before` (the previous computed style, current animated values included;
+// store `st`) to `after` (the newly computed one, same store). Properties
+// animated by a CSS animation of `key` are left alone.
+void update_transitions(^Engine e, u64 key, ^const computed.StyleStore st, ^const computed.ComputedStyle before, ^const computed.ComputedStyle after):
+    computed.ListRef dl = after^.fx.transition_duration
+    computed.ListRef yl = after^.fx.transition_delay
+    bool any_time = false
+    for k in 0..<dl.count:
+        if st^.times[dl.begin + k] > 0.0:
+            any_time = true
+    for k in 0..<yl.count:
+        if st^.times[yl.begin + k] > 0.0:
+            any_time = true
+    bool running = false
+    for t in e^.trans:
+        if t.key == key && !t.done:
+            running = true
+    if !any_time && !running:
+        drop_completed(e, key)
+        return
+    PropSet animated
+    for a in e^.anims:
+        if a.key == key && !a.done:
+            for w in 0..<4:
+                animated.w[w] |= a.props.w[w]
+    // Whether any entry allows discrete transitions (else only interpolable
+    // properties are looked at).
+    bool any_discrete = false
+    computed.ListRef bl = after^.fx.transition_behavior
+    for k in 0..<bl.count:
+        if st^.small[bl.begin + k] == computed.BEHAVIOR_ALLOW_DISCRETE:
+            any_discrete = true
+    // Scratch styles: one field at a time is copied in and compared.
+    computed.ComputedStyle xa = computed.INITIAL_VALUES
+    computed.ComputedStyle xb = computed.INITIAL_VALUES
+    for pi in 0..<props.LONGHAND_COUNT:
+        props.PropId p = props.PropId(pi)
+        if props.is_logical(p) || class_of(p) == PropClass.None || is_list_prop(p):
+            continue
+        if !any_discrete && !interpolable(p):
+            continue
+        if set_has(&animated, p):
+            continue
+        i32 run = find_transition(e, key, p)
+        if run < 0 && completed_to(e, key, p, st, after):
+            // It just reached this value: nothing to transition.
+            continue
+        bool differs = false
+        if p == props.PropId.Transform || p == props.PropId.BoxShadow || p == props.PropId.BackgroundPositionX || p == props.PropId.BackgroundPositionY:
+            differs = !same_value(p, st, before, st, after)
+        else if computed.copy_property(p, &xa, before):
+            _ = computed.copy_property(p, &xb, after)
+            differs = xa != xb
+            _ = computed.copy_initial(p, &xa)
+            _ = computed.copy_initial(p, &xb)
+        if run < 0 && !differs:
+            continue
+        i32 entry = matching_entry(st, after, p)
+        f64 dur = 0.0
+        f64 dly = 0.0
+        bool discrete_ok = false
+        computed.Easing ez = computed.EASING_EASE
+        if entry >= 0:
+            dur = f64(computed.time_at(st, after^.fx.transition_duration, entry, 0.0))
+            dly = f64(computed.time_at(st, after^.fx.transition_delay, entry, 0.0))
+            ez = computed.easing_at(st, after^.fx.transition_timing, entry)
+            discrete_ok = computed.small_at(st, after^.fx.transition_behavior, entry, 0) == computed.BEHAVIOR_ALLOW_DISCRETE
+        bool can = entry >= 0 && math.max(dur, 0.0) + dly > 0.0 && (interpolable(p) || discrete_ok) && !has_calc(p, before) && !has_calc(p, after)
+        if run >= 0:
+            ^Transition t = &e^.trans[run]
+            if same_value(p, &e^.aux, &t^.to, st, after):
+                continue
+            // Reversing (Transitions 1 §3, step 4.3): back to where the
+            // running one started.
+            if can && same_value(p, &e^.aux, &t^.reversing_start, st, after):
+                f64 out = transition_progress(t, e^.now)
+                f64 factor = math.abs(out * t^.shortening + (1.0 - t^.shortening))
+                if factor > 1.0:
+                    factor = 1.0
+                computed.ComputedStyle from = own(e, st, before)
+                computed.ComputedStyle rs = t^.to
+                free_ease(&t^.ease)
+                t^.reversing_start = rs
+                t^.from = from
+                t^.to = own(e, st, after)
+                t^.shortening = factor
+                t^.start = e^.now
+                t^.delay = dly * factor if dly < 0.0 else dly
+                t^.duration = dur * factor
+                t^.ease = ease_of(st, ez)
+                t^.phase = -1
+                push_event(e, key, EventKind.TransitionRun, props.name_of(p), 0.0)
+                mark_restyle(e, key)
+                continue
+            // Otherwise the running one is cancelled.
+            push_event(e, key, EventKind.TransitionCancel, props.name_of(p), 0.0)
+            remove_transition(e, i64(run))
+            mark_restyle(e, key)
+        if !can || !differs:
+            continue
+        Transition t
+        t.key = key
+        t.prop = p
+        t.from = own(e, st, before)
+        t.to = own(e, st, after)
+        t.reversing_start = t.from
+        t.shortening = 1.0
+        t.start = e^.now
+        t.delay = dly
+        t.duration = dur if dur > 0.0 else 0.0
+        t.ease = ease_of(st, ez)
+        t.phase = -1
+        using #heap:
+            e^.trans = #append(e^.trans, t)
+        push_event(e, key, EventKind.TransitionRun, props.name_of(p), 0.0)
+        mark_restyle(e, key)
+    drop_completed(e, key)
+
+// Whether a completed transition of `key`'s `p` ended on `after`'s value.
+private bool completed_to(^Engine e, u64 key, props.PropId p, ^const computed.StyleStore st, ^const computed.ComputedStyle after):
+    for t in e^.trans:
+        if t.key == key && t.prop == p && t.done && same_value(p, &e^.aux, &t.to, st, after):
+            return true
+    return false
+
+// Forgets `key`'s completed transitions (its style change has seen them).
+private void drop_completed(^Engine e, u64 key):
+    i64 i = 0
+    for i < #len(e^.trans):
+        if e^.trans[i].key == key && e^.trans[i].done:
+            remove_transition(e, i)
+        else:
+            i += 1
+
+// ── values ──────────────────────────────────────────────────────────────────
+
+// What `apply` touched, by class: Composited, Paint, Restyle bits (1 << class).
+const u8 TOUCH_COMPOSITED = 2
+const u8 TOUCH_PAINT = 4
+const u8 TOUCH_RESTYLE = 8
+
+private u64 slot_key(u64 key, props.PropId p):
+    return (key << u64(8)) ~ u64(i32(p))
+
+// Places transform functions `ops` for (key, p) in store `st`, rewriting
+// the same slot frame after frame.
+private computed.ListRef place_ops(^Engine e, ^computed.StyleStore st, u64 key, props.PropId p, []computed.TransformOp ops):
+    u64 sk = slot_key(key, p)
+    Slot s = Slot(-1, 0)
+    try s = e^.slots[sk] else:
+        s = Slot(-1, 0)
+    bool have = s.begin >= 0
+    i32 n = i32(#len(ops))
+    if have && n <= s.cap && s.begin + s.cap <= i32(#len(st^.transforms)):
+        for i in 0..<n:
+            st^.transforms[s.begin + i] = ops[i]
+        return computed.ListRef(s.begin, n)
+    computed.ListRef r = computed.add_transforms(st, ops)
+    e^.slots[sk] = Slot(r.begin, n)
+    return r
+
+private computed.ListRef place_shadows(^Engine e, ^computed.StyleStore st, u64 key, props.PropId p, []computed.Shadow items):
+    u64 sk = slot_key(key, p) ~ (u64(1) << u64(62))
+    Slot s = Slot(-1, 0)
+    try s = e^.slots[sk] else:
+        s = Slot(-1, 0)
+    bool have = s.begin >= 0
+    i32 n = i32(#len(items))
+    if have && n <= s.cap && s.begin + s.cap <= i32(#len(st^.shadows)):
+        for i in 0..<n:
+            st^.shadows[s.begin + i] = items[i]
+        return computed.ListRef(s.begin, n)
+    computed.ListRef r = computed.add_shadows(st, items)
+    e^.slots[sk] = Slot(r.begin, n)
+    return r
+
+private computed.ListRef place_positions(^Engine e, ^computed.StyleStore st, u64 key, props.PropId p, []computed.BgPos items):
+    u64 sk = slot_key(key, p) ~ (u64(1) << u64(61))
+    Slot s = Slot(-1, 0)
+    try s = e^.slots[sk] else:
+        s = Slot(-1, 0)
+    bool have = s.begin >= 0
+    i32 n = i32(#len(items))
+    if have && n <= s.cap && s.begin + s.cap <= i32(#len(st^.positions)):
+        for i in 0..<n:
+            st^.positions[s.begin + i] = items[i]
+        return computed.ListRef(s.begin, n)
+    i32 begin = i32(#len(st^.positions))
+    for it in items:
+        st^.positions = #append(st^.positions, it)
+    e^.slots[sk] = Slot(begin, n)
+    return computed.ListRef(begin, n)
+
+// Tells the engine the document's store was replaced (`epoch` changes with
+// each full style walk): list slots start again.
+void set_epoch(^Engine e, i64 epoch):
+    if epoch != e^.epoch:
+        e^.epoch = epoch
+        {u64: Slot} fresh
+        e^.slots = fresh
+
+// Interpolates `p` into `out` and places list results in `st`.
+private void put(^Engine e, u64 key, props.PropId p, ^computed.StyleStore st, ^const computed.StyleStore sa, ^const computed.ComputedStyle a, ^const computed.StyleStore sb, ^const computed.ComputedStyle b, f64 t, ^computed.ComputedStyle out, ^Ictx k):
+    k^.has_ops = false
+    k^.has_shadows = false
+    k^.has_pos_x = false
+    k^.has_pos_y = false
+    k^.color_a = a^.text.color
+    k^.color_b = b^.text.color
+    interpolate(p, sa, a, sb, b, t, out, k)
+    if k^.has_ops:
+        out^.fx.transform = place_ops(e, st, key, p, k^.ops)
+    if k^.has_shadows:
+        out^.paint.box_shadow = place_shadows(e, st, key, p, k^.shadows)
+    if k^.has_pos_x:
+        out^.paint.bg_pos_x = place_positions(e, st, key, p, k^.positions)
+    if k^.has_pos_y:
+        out^.paint.bg_pos_y = place_positions(e, st, key, p, k^.positions)
+
+// The value of `p` for animation `a` at directed progress `pr` into `out`.
+private void animation_value(^Engine e, ^Animation a, props.PropId p, Progress pr, ^computed.StyleStore st, ^computed.ComputedStyle out, ^Ictx k):
+    // The keyframes that set p, with the base value at 0 and 1 when missing.
+    i32 n = i32(#len(a^.frames))
+    i32 lo = -1
+    i32 hi = -1
+    f64 x = pr.progress
+    for i in 0..<n:
+        if !set_has(&a^.frames[i].props, p):
+            continue
+        f64 off = f64(a^.frames[i].offset)
+        if off <= x:
+            if lo < 0 || f64(a^.frames[lo].offset) <= off:
+                lo = i32(i)
+        if off >= x && hi < 0:
+            hi = i32(i)
+        else if off >= x && hi >= 0 && off < f64(a^.frames[hi].offset):
+            hi = i32(i)
+    // Offsets and styles of the interval ends (-1: the base style).
+    f64 o0 = 0.0
+    f64 o1 = 1.0
+    ^computed.ComputedStyle s0 = &a^.base
+    ^computed.ComputedStyle s1 = &a^.base
+    i32 ease_from = -1
+    if lo >= 0:
+        o0 = f64(a^.frames[lo].offset)
+        s0 = &a^.frames[lo].style
+        ease_from = lo
+    if hi >= 0:
+        o1 = f64(a^.frames[hi].offset)
+        s1 = &a^.frames[hi].style
+    if lo >= 0 && hi == lo:
+        // Exactly on a keyframe (or past the last one that sets p).
+        if x >= o0 && (x == o0 || hi < 0):
+            put(e, a^.key, p, st, st, s0, st, s0, 0.0, out, k)
+            return
+    if lo < 0 && hi < 0:
+        return
+    f64 span = o1 - o0
+    f64 local = 0.0
+    if span > 0.0:
+        local = (x - o0) / span
+    ^Ease ez = &a^.ease
+    if ease_from >= 0 && a^.frames[ease_from].has_easing:
+        ez = &a^.frame_eases[ease_from]
+    f64 t = ease(ez, local, pr.before_flag)
+    put(e, a^.key, p, st, st, s0, st, s1, t, out, k)
+
+// Writes the current values of `key`'s effects into `s` (lists into store
+// `st`), only for the properties whose class is in `mask` (TOUCH_* bits;
+// 0xff: all), and sets `s.fx.anim`. `ref_w`/`ref_h`: the transform
+// reference box (0 when unknown). Answers the classes touched.
+u8 apply(^Engine e, u64 key, ^computed.StyleStore st, ^computed.ComputedStyle s, u8 mask, f32 ref_w, f32 ref_h):
+    u8 touched = 0
+    u8 flags = 0
+    Ictx k
+    k.ref_w = ref_w
+    k.ref_h = ref_h
+    for i in 0..<#len(e^.anims):
+        ^Animation a = &e^.anims[i]
+        if a^.key != key || a^.done:
+            continue
+        Progress pr = progress_at(a^.timing, local_time(a, e^.now))
+        for w in 0..<4:
+            u64 bits = a^.props.w[w]
+            for bits != 0:
+                i32 b = 0
+                for (bits & (u64(1) << u64(b))) == 0:
+                    b += 1
+                bits &= ~(u64(1) << u64(b))
+                props.PropId p = props.PropId(w * 64 + b)
+                PropClass c = class_of(p)
+                if c == PropClass.Composited:
+                    flags |= computed.ANIM_OPACITY if p == props.PropId.Opacity else computed.ANIM_TRANSFORM
+                if p == props.PropId.BackgroundPositionX || p == props.PropId.BackgroundPositionY:
+                    flags |= computed.ANIM_BACKGROUND
+                if !pr.in_effect:
+                    continue
+                u8 bit = u8(1) << u8(c)
+                if (mask & bit) == 0:
+                    continue
+                animation_value(e, a, p, pr, st, s, &k)
+                touched |= bit
+    for i in 0..<#len(e^.trans):
+        ^Transition t = &e^.trans[i]
+        if t^.key != key || t^.done:
+            continue
+        PropClass c = class_of(t^.prop)
+        if c == PropClass.Composited:
+            flags |= computed.ANIM_OPACITY if t^.prop == props.PropId.Opacity else computed.ANIM_TRANSFORM
+        if t^.prop == props.PropId.BackgroundPositionX || t^.prop == props.PropId.BackgroundPositionY:
+            flags |= computed.ANIM_BACKGROUND
+        u8 bit = u8(1) << u8(c)
+        if (mask & bit) == 0:
+            continue
+        f64 x = transition_progress(t, e^.now)
+        put(e, key, t^.prop, st, &e^.aux, &t^.from, &e^.aux, &t^.to, x, s, &k)
+        touched |= bit
+    s^.fx.anim = flags
+    using #heap:
+        #delete(k.ops)
+        #delete(k.shadows)
+        #delete(k.positions)
+    return touched
+
+// ── the frame ───────────────────────────────────────────────────────────────
+
+// Advances the timeline to `now` (ms): events for every phase and
+// iteration change, finished animations and transitions retired (their
+// elements listed for a restyle). Values are not written (`apply`).
+void tick(^Engine e, f64 now):
+    if !e^.started:
+        e^.started = true
+        for i in 0..<#len(e^.anims):
+            e^.anims[i].start += now - e^.now
+        for i in 0..<#len(e^.trans):
+            e^.trans[i].start += now - e^.now
+    e^.now = now
+    for i in 0..<#len(e^.anims):
+        ^Animation a = &e^.anims[i]
+        if a^.done:
+            continue
+        Progress pr = progress_at(a^.timing, local_time(a, now))
+        f64 ad = active_duration(a^.timing)
+        if pr.phase != a^.phase:
+            // Values step at a phase change (an end held by fill-forwards,
+            // a start after a delay): the element is styled again once.
+            mark_restyle(e, a^.key)
+            if (a^.phase < 1) && pr.phase >= 1:
+                f64 el = math.max(math.min(0.0 - a^.timing.delay, ad), 0.0)
+                push_event(e, a^.key, EventKind.AnimationStart, a^.name, el)
+            if pr.phase == 2 && a^.phase != 2:
+                push_event(e, a^.key, EventKind.AnimationEnd, a^.name, ad if ad < 1.0e299 else 0.0)
+            a^.phase = pr.phase
+            a^.iter = pr.iteration
+        else if pr.phase == 1 && pr.iteration != a^.iter:
+            push_event(e, a^.key, EventKind.AnimationIteration, a^.name, pr.iteration * a^.timing.duration)
+            a^.iter = pr.iteration
+        if pr.phase == 2 && !pr.in_effect:
+            a^.done = true
+            mark_restyle(e, a^.key)
+    i64 j = 0
+    for j < #len(e^.trans):
+        ^Transition t = &e^.trans[j]
+        f64 local = now - t^.start
+        i32 ph = 0
+        if local >= t^.delay + t^.duration:
+            ph = 2
+        else if local >= t^.delay:
+            ph = 1
+        if ph != t^.phase:
+            if t^.phase < 1 && ph >= 1:
+                push_event(e, t^.key, EventKind.TransitionStart, props.name_of(t^.prop), math.max(0.0 - t^.delay, 0.0))
+            if ph == 2:
+                push_event(e, t^.key, EventKind.TransitionEnd, props.name_of(t^.prop), t^.duration)
+            t^.phase = ph
+        if ph == 2 && !t^.done:
+            // Completed (Transitions 1 §3 "completed transitions"): no value
+            // any more; kept, done, until the element's next style change,
+            // which must not start a transition from the last animated value
+            // to the end value it reached (update_transitions).
+            t^.done = true
+            mark_restyle(e, t^.key)
+        j += 1
+    if #len(e^.trans) == 0 && #len(e^.aux.transforms) + #len(e^.aux.shadows) + #len(e^.aux.positions) > 4096:
+        using #heap:
+            #truncate(e^.aux.transforms, 0)
+            #truncate(e^.aux.shadows, 0)
+            #truncate(e^.aux.positions, 0)
+
+// The keys of every element with an effect that has a value now.
+ref []u64 active_keys(^Engine e):
+    ref []u64 out
+    for a in e^.anims:
+        if !a.done && !has_key(out, a.key):
+            out = #append(out, a.key)
+    for t in e^.trans:
+        if !t.done && !has_key(out, t.key):
+            out = #append(out, t.key)
+    return out
+
+private bool has_key([]u64 xs, u64 k):
+    for x in xs:
+        if x == k:
+            return true
+    return false
+
+// Takes the keys whose effects started or ended (their flags change: restyle them).
+ref []u64 take_restyles(^Engine e):
+    ref []u64 out
+    for k in e^.restyles:
+        out = #append(out, k)
+    using #heap:
+        #truncate(e^.restyles, 0)
+    return out
+
+// The classes of the properties `key`'s running effects animate (TOUCH_* bits).
+u8 classes_of(^Engine e, u64 key):
+    u8 m = 0
+    for a in e^.anims:
+        if a.key == key && !a.done:
+            for pi in 0..<props.LONGHAND_COUNT:
+                if set_has(&a.props, props.PropId(pi)):
+                    m |= u8(1) << u8(class_of(props.PropId(pi)))
+    for t in e^.trans:
+        if t.key == key && !t.done:
+            m |= u8(1) << u8(class_of(t.prop))
+    return m
+
+// The next timeline time after `now` at which an effect changes phase or
+// iteration (an event, or a value that starts or stops changing): +inf when none.
+f64 next_change(^Engine e, f64 now):
+    f64 best = math.infinity()
+    for a in e^.anims:
+        if a.done || a.hold >= 0.0:
+            continue
+        f64 local = now - a.start
+        Timing t = a.timing
+        f64 ad = active_duration(t)
+        f64 cands0 = t.delay
+        f64 cands1 = t.delay + ad
+        if cands0 > local:
+            best = math.min(best, a.start + cands0)
+        else if cands1 > local && ad < 1.0e299:
+            if t.duration > 0.0:
+                f64 next_iter = t.delay + (math.down((local - t.delay) / t.duration) + 1.0) * t.duration
+                best = math.min(best, a.start + math.min(next_iter, cands1))
+            else:
+                best = math.min(best, a.start + cands1)
+        else if cands1 > local && t.duration > 0.0:
+            f64 next_iter = t.delay + (math.down((local - t.delay) / t.duration) + 1.0) * t.duration
+            best = math.min(best, a.start + next_iter)
+    for t in e^.trans:
+        if t.done:
+            continue
+        f64 local = now - t.start
+        if t.delay > local:
+            best = math.min(best, t.start + t.delay)
+        else:
+            best = math.min(best, t.start + t.delay + t.duration)
+    return best
+
+// Whether `key` has an effect that is changing its value at `now` (in its
+// active phase and running): it needs frames while visible.
+bool changing(^Engine e, u64 key):
+    for a in e^.anims:
+        if a.key == key && !a.done && a.hold < 0.0:
+            Progress pr = progress_at(a.timing, e^.now - a.start)
+            if pr.phase == 1:
+                return true
+    for t in e^.trans:
+        if t.key == key && !t.done:
+            f64 local = e^.now - t.start
+            if local >= t.delay:
+                return true
+    return false
+
+// A copy of the base colour used where currentcolor needs one.
+base.Color text_color(^const computed.ComputedStyle s):
+    return s^.text.color

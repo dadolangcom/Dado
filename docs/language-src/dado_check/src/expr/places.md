@@ -1,16 +1,13 @@
 //@ types/tuples 11
-//@ **A name written `[1]T` still windows as a run of one.** By the
-//@ collapse a `[1]u32` is a `u32`, so handed where a `[]u32` is wanted
-//@ it is one `u32`, and refused (`ERR0504`). But the `[1]` a local or a
-//@ parameter was declared with asks for a run of one, and that is all a
-//@ window needs: `one[:]` over `[1]u32 one` is a `[]u32` one long over
-//@ the binding's own storage, with no heap. It is so for every `T`, so
-//@ `[1]string8 s` windows to a `[]string8` holding one string, never to
-//@ the string's characters. The run being one long, its bounds are
-//@ **constants**, written or named: `one[0..<1]`, or the empty
-//@ `one[1..<1]`; a bound computed at run time is refused (`ERR0504`),
-//@ its help naming `one[:]`. The window is a view of the frame's
-//@ storage, so it does not outlive the frame (`ERR0826`).
+//@ **A written `[1]T` is an array of one, and does not collapse.** A type
+//@ spelled `[1]u32` is one `u32` slot held as an array, so it is
+//@ subscripted `one[0]`, windowed `one[:]`, walked and passed where a
+//@ `[1]u32` is wanted, as `[2]u32` is, and it is not a `u32`: a `u32` is
+//@ not a `[1]u32`, nor the reverse. It is so for every `T`, so `[1][]const char8
+//@ s` is an array holding one string. The one-slot collapse stays for what
+//@ is *made* a one-slot tuple: a declaration of one position, a literal of
+//@ one element — `["a"]` is the string — and a name whose type is inferred
+//@ from either, which are still their element.
 //@
 //@ ```dado
 //@ package doc_sample
@@ -19,6 +16,6 @@
 //@     return #len(xs)
 //@
 //@ public i64 counted():
-//@     [1]u32 one = [4]
-//@     return count(one[:]) + count(one[1..<1])
+//@     [1]u32 one
+//@     return count(one[:])
 //@ ```

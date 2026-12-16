@@ -21,9 +21,25 @@
 //@ through the trait wherever the trait is visible, a `private` type's
 //@ among them, and the type's other methods stay as private as it is.
 //@
+//@ **Another package cannot write a `private` type's name**, in a type
+//@ position as anywhere: `pkg.Name` of a `private` type is refused
+//@ (`ERR0413`), and the shape it stands for is what the other package may
+//@ write instead. A `foreign` type is the exception. Its identity is C's,
+//@ which is public, so a package that names the C type names the one
+//@ everyone does.
+//@
 //@ The file-scoped form narrows a name to one file of a package and is
 //@ otherwise `private`: both emit the same C linkage, and the whole
 //@ difference is which Dado file may write the name.
+//@
+//@ **`private` is per package, not per file.** Two declarations of one
+//@ name in one package collide (`ERR0406`) whatever either is marked, the
+//@ file-scoped form included, so a `private` helper in one file takes the
+//@ name from every other file of its package. A `@test` file sees the
+//@ package's other files and not another test file: a helper it declares
+//@ collides with a declaration of the package that has its name, and is
+//@ unknown to every other test file. Two test files may therefore each
+//@ declare a helper of one name.
 //@
 //@ `export` is `public` plus a promise outside Dado: the symbol is emitted
 //@ under the name as written, unmangled, for something that is not this

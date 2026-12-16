@@ -1,0 +1,380 @@
+// package canvas — the `<canvas>` element's 2D context
+// (CanvasRenderingContext2D, HTML §4.12.5), drawn in software on raster/.
+//
+// Immediate mode over a retained bitmap, as on the web: every drawing call
+// rasterizes at once into the context's premultiplied RGBA8 `Surface` (the
+// layout of images.Image) and bumps the context's `generation`. The page
+// host copies a context whose generation moved into the document's
+// images.Store entry for the element once per frame (the root package's canvas.dado),
+// so the backend uploads the texture at most once a frame and only when the
+// canvas was drawn to; the element's box alone is damaged.
+//
+// Contexts live in this package's table (package storage, like dom/'s
+// documents), addressed by a 1-based handle (0 = none) that both script
+// runtimes hold; each is bound to one canvas element (its lexbor node
+// address) of one dom/ document. `context_of` makes it on first use
+// (getContext('2d')), `find` answers it for the host. The table also holds
+// the objects scripts make apart from a context — gradients, patterns,
+// Path2D paths (paint.dado, path.dado) — by handle; the JavaScript runtime
+// frees them when their wrappers are collected.
+//
+// Coordinates: paths are kept in bitmap pixels (each point transformed by
+// the current transform when it is added, as the spec says); Path2D objects
+// and gradients keep user space and are transformed when they are used.
+//
+// Two things come from the host, registered while scripts run: the text
+// system (fillText, measureText; `set_text_system`, as live/queries.dado's
+// relay) and the pixels of `<img>` elements for drawImage/createPattern
+// (`set_host`, a `Host` implementer the page keeps where it is).
+package canvas
+
+import "core:math"
+import "vendor:veneer/text"
+import "vendor:veneer/images"
+import "vendor:veneer/raster"
+import lexbor "vendor:lexbor"
+
+// The pixels of an `<img>` (or another image source) the host answers for
+// drawImage: premultiplied RGBA8 `img` (a view, valid during the call) and
+// its natural size in CSS px; `ok` false when it has no decoded image
+// (drawImage then draws nothing, as for an image that is not "fully
+// decodable").
+type ElementImage:
+    images.Image img
+    f32 width
+    f32 height
+    bool ok
+
+// What the page host answers to the canvas package.
+trait Host:
+    // The decoded image of element `el` (a lexbor node address) when it is
+    // an `<img>` with one.
+    ElementImage element_image(^self, lexbor.Node el)
+    // window.devicePixelRatio of the page.
+    f64 device_pixel_ratio(^self)
+
+// The host when none is registered: no image is available.
+type NoHost using Host:
+    i32 unused
+
+    ElementImage element_image(^self, lexbor.Node el):
+        ElementImage e
+        return e
+
+    f64 device_pixel_ratio(^self):
+        return 1.0
+
+private NoHost g_no_host
+private Host g_host
+private bool g_has_host
+
+// Registers the page host's answers (an implementer that stays where it is
+// while registered).
+void set_host(^Host h):
+    g_host = h
+    g_has_host = true
+
+// Forgets the host.
+void clear_host():
+    g_has_host = false
+
+private Host host():
+    if g_has_host:
+        return g_host
+    Host none = g_no_host
+    return none
+
+// The host's device pixel ratio (1 without a host).
+f64 device_pixel_ratio():
+    Host h = host()
+    f64 r = h.device_pixel_ratio()
+    return r if r > 0.0 else 1.0
+
+// The text system when none is set: no faces (also the TextSystem
+// implementer every program that links canvas/ has: a trait with no
+// implementer emits a dispatcher with unused parameters, which -Werror refuses).
+type NoText using text.TextSystem:
+    i32 unused
+
+    i32 font(^self, []const []const char8 families, text.FontRequest req):
+        return -1 if #len(families) >= 0 && req.size >= 0.0 else -1
+
+    text.FontMetrics metrics(^self, i32 font):
+        text.FontMetrics m
+        m.ascent = f32(font) * 0.0
+        return m
+
+    bool has_small_caps(^self, i32 font):
+        return font < -1
+
+    void shape(^self, i32 font, []const char8 s, text.ShapeOptions o, ^text.GlyphRun out):
+        out^.width = 0.0 * f32(font) * f32(#len(s)) * (1.0 if o.small_caps else 0.0)
+
+    text.GlyphImage rasterize(^self, i32 font, u32 glyph, f32 scale, f32 subpixel_x):
+        text.GlyphImage g
+        g.left = f32(font) * 0.0 + f32(glyph) * 0.0 + scale * 0.0 + subpixel_x * 0.0
+        return g
+
+    text.MaskGamma mask_gamma(^self):
+        text.MaskGamma g
+        return g
+
+    !i32 add_font_data(^self, []u8 data, text.FontFaceDesc desc):
+        if #len(data) >= 0 || #len(desc.family) >= 0:
+            fail 2
+        return 0
+
+    bool has_glyph(^self, i32 font, u32 cp):
+        return font >= 0 && cp > 0
+
+private NoText g_no_text
+private text.TextSystem g_ts
+private bool g_ts_live
+
+// The text system fillText and measureText use, for the duration of a
+// script call (the page sets it when it runs scripts and clears it after).
+void set_text_system(^text.TextSystem ts):
+    g_ts = ts^
+    g_ts_live = true
+
+void clear_text_system():
+    g_ts = g_no_text
+    g_ts_live = false
+
+bool has_text_system():
+    return g_ts_live
+
+// The default bitmap size of a canvas (HTML: width 300, height 150).
+const i32 DEFAULT_WIDTH = 300
+const i32 DEFAULT_HEIGHT = 150
+
+// The largest bitmap side and area a context allocates (Chrome's limits are
+// 32767 and 268M px; a smaller cap keeps a hostile page from taking the host
+// down: a bigger canvas gets a 0 × 0 bitmap and draws nothing).
+const i32 MAX_SIDE = 16384
+const i64 MAX_AREA = 67108864
+
+// One 2D context: its element, its bitmap, its drawing state stack and the
+// scratch buffers that make a steady state allocate nothing.
+type Ctx2D:
+    bool live
+    // The dom/ document and element (lexbor node address) it belongs to.
+    i64 doc
+    lexbor.Node el
+    // getContext('2d', {alpha: false}): the bitmap is opaque black.
+    bool opaque
+    // The bitmap (premultiplied RGBA8), `generation` moved by every change.
+    raster.Surface surf
+    i64 generation
+    // The bitmap region changed since the host last took it (`take_dirty`).
+    raster.IRect dirty
+    // The current state and the saved ones (state.dado).
+    State st
+    ref []State stack
+    // The current default path, in bitmap pixels (path.dado).
+    raster.Path path
+    // Scratch: a path in user space, flattened contours, masks.
+    raster.Path upath
+    raster.Polylines poly
+    raster.Rasterizer r
+    raster.Compositor cp
+    raster.Mask mask
+    raster.Mask mask2
+    raster.Mask shadow
+    ref []f32 blur_tmp
+    // Clip masks: the current state's is `clips[st.clip]` (state.dado).
+    ref []raster.Mask clips
+    // What gradients, patterns and drawImage sample (paint.dado).
+    Shader sh
+    // Text scratch (text.dado); a copy of the bitmap for drawing a canvas
+    // onto itself (image.dado).
+    text.GlyphRun run
+    ref []u8 row
+
+// The context table (index = handle - 1).
+private ref []ref Ctx2D g_ctx
+// Element (lexbor node address) → handle.
+private {u64: i64} g_by_el
+
+private u64 key_of(lexbor.Node el):
+    return lexbor.node_key(el)
+
+// The context of handle `h`, or nil.
+^Ctx2D get(i64 h):
+    if h < 1 || h > i64(#len(g_ctx)):
+        return nil
+    ^Ctx2D c = g_ctx[h - 1]
+    if c == nil || !c^.live:
+        return nil
+    return c
+
+// The handle of element `el`'s context, or 0 when it has none.
+i64 find(lexbor.Node el):
+    if el == nil:
+        return 0
+    i64 h = 0
+    try h = g_by_el[key_of(el)] else:
+        return 0
+    ^Ctx2D c = get(h)
+    if c == nil || c^.el != el:
+        return 0
+    return h
+
+// The context of canvas element `el` of document `doc`, made with a bitmap
+// of `w` × `h` (the element's width/height attributes) when it has none.
+i64 context_of(i64 doc, lexbor.Node el, i32 w, i32 h, bool opaque = false):
+    i64 found = find(el)
+    if found != 0:
+        return found
+    ref Ctx2D c = #new(Ctx2D, #heap)
+    c^.live = true
+    c^.doc = doc
+    c^.el = el
+    c^.opaque = opaque
+    using #heap:
+        c^.r = raster.create()
+        c^.cp = raster.compositor()
+        c^.stack = #make([]State, 0)
+        c^.clips = #make([]raster.Mask, 0)
+    c^.st = default_state()
+    alloc_bitmap(c, w, h)
+    i64 handle = 0
+    using #heap:
+        // reuse a free slot
+        for i in 0..<#len(g_ctx):
+            if g_ctx[i] == nil:
+                g_ctx[i] = c
+                handle = i64(i) + 1
+                break
+        if handle == 0:
+            g_ctx = #append(g_ctx, c)
+            handle = i64(#len(g_ctx))
+        g_by_el[key_of(el)] = handle
+    return handle
+
+private bool size_ok(i32 w, i32 h):
+    return w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && i64(w) * i64(h) <= MAX_AREA
+
+// A fresh bitmap of `w` × `h` (transparent, or opaque black).
+private void alloc_bitmap(^Ctx2D c, i32 w, i32 h):
+    i32 bw = w
+    i32 bh = h
+    if !size_ok(bw, bh):
+        bw = 0
+        bh = 0
+    if c^.surf.w == bw && c^.surf.h == bh && c^.surf.px != nil:
+        raster.surface_clear(&c^.surf)
+    else:
+        using #heap:
+            raster.surface_free(&c^.surf)
+        c^.surf = raster.surface_create(bw, bh)
+    if c^.opaque:
+        fill_black(c)
+    c^.dirty = raster.surface_rect(&c^.surf)
+    c^.generation += 1
+
+private void fill_black(^Ctx2D c):
+    int n = int(c^.surf.w) * int(c^.surf.h)
+    for i in 0..<n:
+        c^.surf.px[#no_bounds i * 4 + 3] = 255
+
+// Sets the bitmap size (the element's width or height attribute was set):
+// the bitmap is cleared and every state reset, even when the size is the
+// same (HTML "set bitmap dimensions").
+void set_size(i64 h, i32 w, i32 hh):
+    ^Ctx2D c = get(h)
+    if c == nil:
+        return
+    alloc_bitmap(c, w, hh)
+    reset_state(c)
+
+// The bitmap's size (0 × 0 for a handle that names no context).
+(i32 w, i32 h) size(i64 h):
+    ^Ctx2D c = get(h)
+    if c == nil:
+        return (0, 0)
+    return (c^.surf.w, c^.surf.h)
+
+// The generation of the bitmap (moves with every change; 0: no context).
+i64 generation(i64 h):
+    ^Ctx2D c = get(h)
+    if c == nil:
+        return 0
+    return c^.generation
+
+// The bitmap's pixels (premultiplied RGBA8, a view valid until the next
+// drawing call or resize; empty for no context).
+[]u8 pixels(i64 h):
+    ^Ctx2D c = get(h)
+    if c == nil || c^.surf.px == nil:
+        []u8 none
+        return none
+    []u8 all = c^.surf.px
+    return all[0..<int(c^.surf.w) * int(c^.surf.h) * 4]
+
+// The region drawn since the last call (empty when none), and forgets it:
+// the host copies only it into its image.
+raster.IRect take_dirty(i64 h):
+    ^Ctx2D c = get(h)
+    if c == nil:
+        return raster.IRect(0, 0, 0, 0)
+    raster.IRect r = c^.dirty
+    c^.dirty = raster.IRect(0, 0, 0, 0)
+    return r
+
+// The element context `h` belongs to.
+lexbor.Node element_of(i64 h):
+    ^Ctx2D c = get(h)
+    if c == nil:
+        return nil
+    return c^.el
+
+// Marks the bitmap changed.
+void touch(^Ctx2D c):
+    c^.generation += 1
+
+// Frees context `h` (its element went away with its document).
+void free_context(i64 h):
+    ^Ctx2D c = get(h)
+    if c == nil:
+        return
+    using #heap:
+        g_by_el[key_of(c^.el)] = 0
+        raster.surface_free(&c^.surf)
+        raster.destroy(&c^.r)
+        raster.compositor_free(&c^.cp)
+        raster.free_path(&c^.path)
+        raster.free_path(&c^.upath)
+        raster.free_polylines(&c^.poly)
+        raster.free_mask(&c^.mask)
+        raster.free_mask(&c^.mask2)
+        raster.free_mask(&c^.shadow)
+        for i in 0..<#len(c^.clips):
+            raster.free_mask(&c^.clips[i])
+        #delete(c^.clips)
+        #delete(c^.stack)
+        #delete(c^.blur_tmp)
+        #delete(c^.run.glyphs)
+        #delete(c^.row)
+        ref Ctx2D owned = g_ctx[h - 1]
+        g_ctx[h - 1] = nil
+        #delete(owned)
+
+// Frees every context of dom/ document `doc` (the page closed), and the
+// gradients, patterns and paths its scripts left.
+void close_document(i64 doc):
+    for i in 0..<#len(g_ctx):
+        ^Ctx2D c = g_ctx[i]
+        if c != nil && c^.live && c^.doc == doc:
+            free_context(i64(i) + 1)
+    free_objects_of(doc)
+    // a next page may come with another text system: its font handles differ
+    forget_fonts()
+
+// Number of live contexts (tests, stats).
+i32 context_count():
+    i32 n = 0
+    for c in g_ctx:
+        if c != nil && c^.live:
+            n += 1
+    return n

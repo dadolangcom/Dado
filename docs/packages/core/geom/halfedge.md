@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit e4c631696a09 (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:geom/halfedge
 
 A half-edge polygon mesh: a box and a prism (a planar contour extruded along its own normal),
@@ -36,7 +36,7 @@ C library's `sqrt` wherever there is one: correctly rounded, so it raises.
 * `void destroy_baked(^Baked b)` — Frees a bake's runs and leaves it empty.
 * `Error!Baked bake_geometry(^const Mesh m)` — The mesh as indexed triangles: each face triangulated (faces may be concave; past four corners…
 * `distinct enum i32 Error` — Why a builder, a query or the bake failed. The numbers are this package's, 1700 to 1799,…
-* `string8 message(Error why)` — A sentence for this package's code, and one for any other value.
+* `[]const char8 message(Error why)` — A sentence for this package's code, and one for any other value.
 * `type Vertex` — A mesh vertex. UVs are per corner, on the half-edge (`HalfEdge.uv`), so a vertex shared by…
 * `type Surface` — A plane (nx, ny, nz, d) with dot(n, p) == d, and the faces it covers.
 * `type Face` — A face: its surface, and one of its half-edges; the rest of its loop follows by `next`.

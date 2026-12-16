@@ -1,0 +1,417 @@
+package live
+
+// Hit-testing: the topmost element under a point, in paint order.
+//
+// paint (paint/paint.dado) paints a layer tree in CSS 2.1 Appendix E order.
+// Its preparation is private, so `prepare_layers` below is the same
+// computation (layers, owners, stack levels, lines, markers) written into a
+// `paint.Painter`, after which paint's own public helpers order the walk
+// (`child_layers`: stack level then tree order; `children_of`: box order,
+// flex `order`) and compute clips (`own_clip`, `inner_clip`). The walk
+// (`emit_layer`, mirroring `paint_layer`) records, in painting order, every
+// box fragment and text fragment paint would draw, whether or not it has a
+// visible background: an element is hit by its border box. The hit is the
+// last recorded item containing the point, skipping items whose style is
+// `visibility: hidden|collapse` or `pointer-events: none` (each fragment
+// checked with its own style, so a visible child of a hidden or
+// pointer-events:none box is still hit) and items outside their clip chain
+// (`overflow` clips along the containing-block chain, as paint clips).
+// A text fragment hits the element whose text it is (the nearest element
+// ancestor of its text node; generated content hits its originating
+// element). The order list is built once per layout and kept until the
+// next restyle.
+//
+// Points are viewport coordinates (CSS px). Each item is placed where it
+// is painted: layout's rect moved by its scroll translation (paint/scroll.dado
+// `box_offset`: the viewport's and every enclosing scroll container's
+// offset, none for fixed boxes, the sticky shift), and each clip of its
+// chain by the clipping fragment's own translation, so a point over a
+// clipped-out part of a scrolled container hits nothing inside it. The
+// placement (`placement_now`) is cached per layout and refilled when the
+// document's scroll state changes (`ScrollState.serial`).
+
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/layout"
+import "vendor:veneer/paint"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/dom"
+import "vendor:veneer"
+import lexbor "vendor:lexbor"
+
+// One thing paint draws: a BoxFragment (`text` false) or a TextFragment,
+// with the clipping fragment that applies to it (-1 none).
+type HitItem:
+    bool text
+    i32 index
+    i32 clip
+
+// The paint-order list of the layout on screen.
+type HitCache:
+    bool valid
+    paint.Painter pp
+    ref []HitItem items
+    // The scroll placement of the layout on screen: made for layout number
+    // `pl_layout` (Page.layouts), filled for scroll serial `pl_serial`.
+    paint.Placement pl
+    bool pl_ok
+    i32 pl_layout
+    i64 pl_serial
+
+// The arena of the current generation.
+private ^arena.Arena current_arena(^Page p):
+    if p^.gen_cur == 1:
+        return &p^.gen_a
+    if p^.gen_cur == 2:
+        return &p^.gen_b
+    return &p^.mem
+
+// The placement of the layout on screen with the current scroll offsets.
+^paint.Placement placement_now(^Page p):
+    ^HitCache h = &p^.hit
+    if !h^.pl_ok || h^.pl_layout != p^.layouts:
+        using arena.allocator(current_arena(p)):
+            h^.pl = paint.new_placement(&p^.doc.frags)
+        h^.pl_ok = true
+        h^.pl_layout = p^.layouts
+        h^.pl_serial = -1
+    if h^.pl_serial != p^.doc.scroll.serial:
+        veneer.fill_placement(&p^.doc, &h^.pl)
+        h^.pl_serial = p^.doc.scroll.serial
+    return &h^.pl
+
+// The index in the hit cache of the topmost item at viewport point `pt`, or -1.
+private i64 top_item(^Page p, base.Point pt):
+    if !p^.is_open || !p^.doc.laid_out:
+        return -1
+    _ = dom.select(p^.dom_id)
+    if !p^.hit.valid:
+        using arena.allocator(current_arena(p)):
+            build_hit_cache(p)
+    ^paint.Placement pl = placement_now(p)
+    ^HitCache h = &p^.hit
+    ^layout.Layout l = &p^.doc.frags
+    i64 k = #len(h^.items) - 1
+    for k >= 0:
+        HitItem it = h^.items[k]
+        computed.ComputedStyle s
+        base.Rect r
+        base.Point o
+        // The fragment whose transforms apply (a text's container).
+        i32 tf = it.index
+        if it.text:
+            layout.TextFragment t = l^.texts[it.index]
+            if t.text_len <= 0:
+                k -= 1
+                continue
+            s = p^.doc.styled.store.styles[t.style]
+            r = base.Rect(t.origin.x, t.origin.y - t.ascent, t.width, t.ascent + t.descent)
+            o = paint.text_offset(pl, it.index)
+            tf = t.parent
+        else:
+            layout.BoxFragment f = l^.fragments[it.index]
+            s = p^.doc.styled.store.styles[f.style]
+            r = f.rect
+            o = paint.box_offset(pl, it.index)
+        if s.text.visibility != computed.Visibility.Visible || s.ui.pointer_events == computed.PointerEvents.None:
+            k -= 1
+            continue
+        // Through transforms (paint/transform.dado): the point in the item's space.
+        (base.Point q, bool qok) = paint.local_point(pl, &p^.doc.styled.store, tf, pt)
+        if !qok || !contains(base.translate(r, o.x, o.y), q) || !inside_clips(h, pl, l, it.clip, pt, &p^.doc.styled.store):
+            k -= 1
+            continue
+        if element_of(p, it) != nil:
+            return k
+        k -= 1
+    return -1
+
+// The topmost element at viewport point `pt`, or Node(0) when the point
+// hits no box or text (outside every element's border box).
+dom.Node hit_element(^Page p, base.Point pt):
+    i64 k = top_item(p, pt)
+    if k < 0:
+        return dom.Node(0)
+    lexbor.Node el = element_of(p, p^.hit.items[k])
+    if el == nil:
+        return dom.Node(0)
+    return dom.node_of(el)
+
+// The box fragment of the topmost item at viewport point `pt` (a text's
+// containing fragment), or -1.
+i32 hit_fragment(^Page p, base.Point pt):
+    i64 k = top_item(p, pt)
+    if k < 0:
+        return -1
+    HitItem it = p^.hit.items[k]
+    if it.text:
+        return p^.doc.frags.texts[it.index].parent
+    return it.index
+
+// The topmost element at viewport point `pt`; where no box is hit,
+// the root element (the canvas belongs to it, as browsers answer
+// `elementFromPoint` over the empty viewport). Node(0) before layout.
+dom.Node hit_test(^Page p, base.Point pt):
+    dom.Node n = hit_element(p, pt)
+    if i64(n) != 0 || !p^.is_open:
+        return n
+    try dom.Node r = dom.document_element() else:
+        return dom.Node(0)
+    return r
+
+private bool contains(base.Rect r, base.Point pt):
+    return pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h
+
+// Whether viewport point `pt` is inside clipping fragment `c`'s clip and
+// every clip on its chain, each where it is painted.
+private bool inside_clips(^HitCache h, ^paint.Placement pl, ^layout.Layout l, i32 clip, base.Point pt, ^computed.StyleStore ss):
+    i32 c = clip
+    for c >= 0:
+        base.Point o = paint.box_offset(pl, c)
+        (base.Point q, bool qok) = paint.local_point(pl, ss, c, pt)
+        if !qok || !contains(base.translate(l^.fragments[c].clip, o.x, o.y), q):
+            return false
+        c = paint.own_clip(&h^.pp, c)
+    return true
+
+// The element an item belongs to: its styletree node's nearest element
+// (Text, ::before/::after/::marker → the originating element).
+private lexbor.Node element_of(^Page p, HitItem it):
+    ^layout.Layout l = &p^.doc.frags
+    i32 n = -1
+    if it.text:
+        layout.TextFragment t = l^.texts[it.index]
+        if t.box >= 0:
+            n = l^.boxes[t.box].node
+        if n < 0 && t.parent >= 0:
+            n = paint.frag_node(&p^.hit.pp, t.parent)
+    else:
+        n = paint.frag_node(&p^.hit.pp, it.index)
+    ^styletree.Tree tr = &p^.doc.styled.tree
+    for n >= 0:
+        styletree.Node sn = tr^.nodes[n]
+        if sn.kind == styletree.NodeKind.Element && sn.dom != nil:
+            return lexbor.Node(sn.dom)
+        n = sn.parent
+    return nil
+
+// ── the paint-order list ────────────────────────────────────────────────────
+
+private void build_hit_cache(^Page p):
+    ^HitCache h = &p^.hit
+    paint.Painter fresh
+    h^.pp = fresh
+    h^.pp.l = &p^.doc.frags
+    h^.pp.ss = &p^.doc.styled.store
+    h^.pp.t = &p^.doc.styled.tree
+    h^.items = #make([]HitItem, 0)
+    prepare_layers(&h^.pp)
+    if #len(h^.pp.layers) > 0:
+        emit_layer(h, 0)
+    h^.valid = true
+
+private void push_box(^HitCache h, i32 f):
+    h^.items = #append(h^.items, HitItem(false, f, paint.own_clip(&h^.pp, f)))
+
+private void push_text(^HitCache h, i32 t, i32 clip_from):
+    h^.items = #append(h^.items, HitItem(true, t, paint.inner_clip(&h^.pp, clip_from)))
+
+// paint_layer's order (paint.dado), recording instead of drawing.
+private void emit_layer(^HitCache h, i32 li):
+    ^paint.Painter pp = &h^.pp
+    paint.Layer ly = pp^.layers[li]
+    if !ly.inline:
+        push_box(h, ly.walk)
+    ref []i32 kids = paint.child_layers(pp, li)
+    for k in kids:
+        if pp^.layers[k].z < 0:
+            emit_layer(h, k)
+    emit_blocks(h, ly.walk, li)
+    emit_inline(h, ly.walk, li)
+    for k in kids:
+        if pp^.layers[k].z == 0:
+            emit_layer(h, k)
+    for k in kids:
+        if pp^.layers[k].z > 0:
+            emit_layer(h, k)
+
+private bool is_layer_root(^paint.Painter pp, i32 f):
+    i32 n = pp^.l^.fragments[f].node
+    return n >= 0 && pp^.node_layer[n] >= 0
+
+private void emit_blocks(^HitCache h, i32 f, i32 owner):
+    ^paint.Painter pp = &h^.pp
+    ref []i32 kids = paint.children_of(pp, f)
+    for c in kids:
+        if is_layer_root(pp, c) || paint.is_flex_item(pp, c):
+            continue
+        if pp^.frag_owner[c] == owner:
+            push_box(h, c)
+        emit_blocks(h, c, owner)
+
+private void emit_inline(^HitCache h, i32 f, i32 owner):
+    ^paint.Painter pp = &h^.pp
+    emit_lines(h, f, owner)
+    ref []i32 kids = paint.children_of(pp, f)
+    for c in kids:
+        if is_layer_root(pp, c):
+            continue
+        if paint.is_flex_item(pp, c):
+            if pp^.frag_owner[c] == owner:
+                emit_atomic(h, c, owner)
+            continue
+        emit_inline(h, c, owner)
+
+private void emit_lines(^HitCache h, i32 f, i32 owner):
+    ^paint.Painter pp = &h^.pp
+    ^layout.Layout l = pp^.l
+    i32 mi = pp^.frag_marker[f]
+    if mi >= 0:
+        i32 tx = l^.markers[mi].text
+        if tx >= 0 && pp^.text_owner[tx] == owner:
+            push_text(h, tx, l^.markers[mi].parent)
+    layout.BoxFragment bf = l^.fragments[f]
+    for li in bf.line_begin..<bf.line_begin + bf.line_count:
+        layout.LineFragment ln = l^.lines[li]
+        for k in ln.item_begin..<ln.item_begin + ln.item_count:
+            layout.LineItem it = l^.line_items[k]
+            if it.kind == layout.LineItemKind.Text:
+                if pp^.text_owner[it.index] == owner:
+                    push_text(h, it.index, l^.texts[it.index].parent)
+            else if pp^.frag_owner[it.index] == owner:
+                if paint.is_atomic(pp, it.index):
+                    emit_atomic(h, it.index, owner)
+                else:
+                    push_box(h, it.index)
+
+private void emit_atomic(^HitCache h, i32 f, i32 owner):
+    push_box(h, f)
+    emit_blocks(h, f, owner)
+    emit_inline(h, f, owner)
+
+// paint's `prepare` (private there), without what only drawing needs
+// (fonts, the canvas source): layers, owners, lines and markers.
+private void prepare_layers(^paint.Painter p):
+    i32 nn = i32(#len(p^.t^.nodes))
+    i32 nf = i32(#len(p^.l^.fragments))
+    i32 nt = i32(#len(p^.l^.texts))
+    p^.node_layer = #make([]i32, nn)
+    p^.node_owner = #make([]i32, nn)
+    ref []u16 node_flags = #make([]u16, nn)
+    ref []i32 node_first = #make([]i32, nn)
+    for i in 0..<nn:
+        p^.node_layer[i] = -1
+        p^.node_owner[i] = -1
+        node_first[i] = -1
+    for i in 0..<nf:
+        layout.BoxFragment f = p^.l^.fragments[i]
+        if f.node >= 0 && f.node < nn:
+            node_flags[f.node] |= f.flags
+            if node_first[f.node] < 0:
+                node_first[f.node] = i32(i)
+    p^.frag_line = #make([]i32, nf)
+    p^.frag_marker = #make([]i32, nf)
+    p^.frag_clip = #make([]i32, nf)
+    p^.frag_owner = #make([]i32, nf)
+    for i in 0..<nf:
+        p^.frag_line[i] = -1
+        p^.frag_marker[i] = -1
+        p^.frag_clip[i] = -2
+    for li in 0..<#len(p^.l^.lines):
+        layout.LineFragment ln = p^.l^.lines[li]
+        for k in ln.item_begin..<ln.item_begin + ln.item_count:
+            layout.LineItem it = p^.l^.line_items[k]
+            if it.kind == layout.LineItemKind.Box:
+                p^.frag_line[it.index] = i32(li)
+    for mi in 0..<#len(p^.l^.markers):
+        i32 par = p^.l^.markers[mi].parent
+        if par >= 0:
+            p^.frag_marker[par] = i32(mi)
+    u16 lflags = layout.FRAG_POSITIONED | layout.FRAG_STACKING_CONTEXT
+    i32 root_node = -1
+    if p^.l^.root_fragment >= 0:
+        root_node = p^.l^.fragments[p^.l^.root_fragment].node
+    for n in 0..<nn:
+        bool is_root = i32(n) == root_node
+        if node_first[n] >= 0 && ((node_flags[n] & lflags) != 0 || is_root):
+            paint.Layer ly
+            ly.node = i32(n)
+            ly.frag = node_first[n]
+            if is_root:
+                ly.frag = p^.l^.root_fragment
+            ly.sc = (node_flags[n] & layout.FRAG_STACKING_CONTEXT) != 0 || is_root
+            ly.parent = -1
+            ly.walk = ly.frag
+            layout.BoxFragment f = p^.l^.fragments[ly.frag]
+            computed.ComputedStyle s = p^.ss^.styles[f.style]
+            ly.opacity = s.paint.opacity
+            ly.z = 0
+            bool z_applies = (f.flags & layout.FRAG_POSITIONED) != 0 || paint.is_flex_item(p, ly.frag)
+            if z_applies && !f.z_index.auto:
+                ly.z = f.z_index.value
+            ly.inline = (f.flags & layout.FRAG_ON_LINE) != 0 && p^.l^.boxes[f.box].kind == layout.BoxKind.Inline
+            p^.node_layer[n] = i32(#len(p^.layers))
+            p^.layers = #append(p^.layers, ly)
+    for n in 0..<nn:
+        if p^.node_layer[n] >= 0:
+            p^.node_owner[n] = p^.node_layer[n]
+        else:
+            i32 par = p^.t^.nodes[n].parent
+            if par >= 0:
+                p^.node_owner[n] = p^.node_owner[par]
+    for i in 0..<nf:
+        i32 n = paint.frag_node(p, i32(i))
+        p^.frag_owner[i] = p^.node_owner[n] if n >= 0 else 0
+    p^.text_owner = #make([]i32, nt)
+    for i in 0..<nt:
+        layout.TextFragment tf = p^.l^.texts[i]
+        i32 o = -1
+        if tf.box >= 0 && p^.l^.boxes[tf.box].node >= 0:
+            o = p^.node_owner[p^.l^.boxes[tf.box].node]
+        else if tf.parent >= 0:
+            o = p^.frag_owner[tf.parent]
+        p^.text_owner[i] = o if o >= 0 else 0
+    for li in 0..<#len(p^.layers):
+        paint.Layer ly = p^.layers[li]
+        i32 par = p^.t^.nodes[ly.node].parent
+        i32 o = -1
+        for par >= 0:
+            o = p^.node_owner[par]
+            if o < 0 || p^.layers[o].sc:
+                break
+            par = p^.t^.nodes[p^.layers[o].node].parent
+            o = -1
+        p^.layers[li].parent = o
+        if ly.inline:
+            p^.layers[li].walk = inline_walk_root(p, ly.node)
+
+private i32 inline_walk_root(^paint.Painter p, i32 node):
+    i32 w = -1
+    for i in 0..<#len(p^.l^.fragments):
+        if p^.l^.fragments[i].node == node:
+            i32 c = p^.l^.fragments[i].parent
+            if p^.frag_line[i] >= 0:
+                c = p^.l^.lines[p^.frag_line[i]].parent
+            w = lca(p, w, c)
+    return w
+
+private bool is_ancestor_or_self(^paint.Painter p, i32 a, i32 b):
+    i32 y = b
+    for y >= 0:
+        if y == a:
+            return true
+        y = p^.l^.fragments[y].parent
+    return false
+
+private i32 lca(^paint.Painter p, i32 a, i32 b):
+    if a < 0:
+        return b
+    if b < 0:
+        return a
+    i32 x = a
+    for x >= 0:
+        if is_ancestor_or_self(p, x, b):
+            return x
+        x = p^.l^.fragments[x].parent
+    return a

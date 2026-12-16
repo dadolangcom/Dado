@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.9 -->
-<!-- commit 925bfab21e40 (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # vendor:enet
 
 vendor:enet — Dado bindings for the zpl-c/enet single-header fork of ENet
@@ -17,23 +17,16 @@ vendor:enet — Dado bindings for the zpl-c/enet single-header fork of ENet
     ^enet.ENetHost host = enet.enet_host_create(addr, 32, 2, 0, 0)
     defer enet.enet_host_destroy(host)
 
-**Vendored IPv4-only — a deliberate choice, not upstream's default.**
-zpl-c/enet defaults to dual-stack IPv6 (`in6_addr` throughout); `enet.c`
-`#define`s `ENET_IPV4_ONLY` before including the header and the `foreign`
-block below asks for the same mode with `define "ENET_IPV4_ONLY=1"` (see
-`enet.c`'s own doc comment for the full reasoning — verified directly
-against raw BSD sockets that this project's own sandbox has no IPv6 at all,
-`EAFNOSUPPORT` on `socket(AF_INET6, …)`, which is common for minimal
-containers generally, not a one-off). `address_set_host` resolves IPv4
-literals and DNS names that resolve to one; an IPv6 literal (`"::1"`) will
-not resolve under this build. One macro, flipped in both places together,
-reverts to dual-stack if that is ever needed.
+**IPv4-only, not upstream's dual-stack default.** `enet.c` `#define`s
+`ENET_IPV4_ONLY` before including the header, and each `foreign "enet.h"`
+block below says `define "ENET_IPV4_ONLY=1"`. The two must agree:
+`ENetAddress` is 8 bytes in this mode and 20 dual-stack. `address_set_host`
+resolves IPv4 literals and names that resolve to one; `"::1"` does not.
 
-**A `define` clause is program-global**: it is emitted above every
-`#include` in every C file of a Dado program, so linking this
-package defines `ENET_IPV4_ONLY` for every package beside it. Nothing
-outside this directory names that macro, so it costs nothing today — but it
-is the property to check before adding a second `define` here.
+**Where a `define` clause reaches**: the program's generated C, written above
+every `#include` of each unit once a block carrying it is reached, so every
+package's generated C sees `ENET_IPV4_ONLY`. A package's `.c` files are
+compiled as they are and do not see it, hence `enet.c`'s own `#define`.
 
 **Head start, hand-finished — not a raw binding-generator dump.** A first
 pass ran Dado's binding generator against the vendored `enet.h` (package
@@ -84,12 +77,6 @@ written, and neither stands now:
     own `ENET_IPV4_ONLY` mode, `InAddr` restates it above the generated
     region, and the dual-stack `struct in6_addr` whose `s6_addr` glibc
     `#define`s away is not the arm this package compiles.
-
-**`enet_shim.h`/`.c` are gone.** Fifteen hand-written C functions gave
-`ENetAddress` and `ENetEvent` a heap constructor and one accessor per member
-because neither could be restated; both are restated now, so the accessors
-are Dado one-liners over a member read. The accounting is in the block below
-the generated region.
 
 **What raises into a script: nothing.** Every declaration here is ENet's C,
 or a wrapper that passes a pointer to it, and the web's Dado stubs take and

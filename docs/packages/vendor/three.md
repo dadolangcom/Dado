@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # vendor:three
 
 DadoScript classes over three.js r184, the JavaScript 3D library.
@@ -821,7 +821,7 @@ and `THREE_PIN` records its version and hashes.
 * `void WebGLRenderer.resetState()`
 * `i64 PCFShadowMap()` — dtsgen:begin consts — regenerated; edits between the markers are lost…
 * `i64 PCFSoftShadowMap()`
-* `string8 SRGBColorSpace()`
+* `[]const char8 SRGBColorSpace()`
 * `i64 FrontSide()`
 * `i64 BackSide()`
 * `i64 DoubleSide()`

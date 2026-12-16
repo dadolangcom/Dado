@@ -1,0 +1,344 @@
+// Regions a handle's block lies in, past the arenas `body.dado` follows:
+// `core:runtime`'s scratch frames (`runtime.enter_temp`/`temp_open`, closed by
+// `close_temp`/`temp_close`; `close_temp_keep`, `close_temp_hoisting` and an
+// escaping frame take nothing back), an arena over the scratch, an arena's
+// mark (`arena.begin`/`arena.end`), and the calls that open or close a frame
+// for their caller, grow a caller's handle inside a frame they roll back, or
+// mint their result inside one. A rollback is an `O_MOVE MV_RESET` on each
+// handle it takes back, its `c` the `Roll` that says how (WRN0803, a0.13c row
+// 1.10, rc.9's).
+package check
+
+import "language:index"
+import "language:ir"
+import "language:syntax"
+import "language:types"
+
+const u8 RL_FRAME = 0         // a frame this body closes
+const u8 RL_HELPER = 1        // a frame a call closes for its caller
+const u8 RL_MARK = 2          // an arena's mark ended
+const u8 RL_OVER = 3          // an arena over a frame, the frame closed
+const u8 RL_GROW = 4          // a call growing the handle in a frame it rolls back
+const u8 RL_RESULT = 5        // a call's result minted in a frame it rolls back
+const u8 RL_ARENA = 6         // `arena.reset`/`arena.destroy` (`what`) of the arena that minted it
+
+type Roll:
+    u8 kind
+    // `open`: the node that opened the frame, in the body's file.
+    u32 open
+    // `grew`, `shut`: a callee's growth and close, in file `cfile`.
+    u32 cfile
+    u32 grew
+    u32 shut
+    []const char8 who
+    []const char8 what
+
+// What a call does to its caller's frames, read off its body.
+type RSum:
+    i64 opens
+    i64 closes
+    u32 gparam
+    u32 grew
+    u32 gshut
+    u32 rshut
+
+private type RWalk:
+    ref []u32 stack
+    ref []bool ret
+    ref []u32 gparam
+    ref []u32 grew
+    ref []u32 shut
+    i64 closes
+    bool unsure
+    bool keep
+    RSum out
+
+// `pkg.name(…)` with `pkg` the import of `key` in file `f`: `name`, else "".
+[]const char8 pkg_call(^World w, u32 f, u32 e, []const char8 key):
+    syntax.Ast a = w.p.files[f].a
+    if e == NONE || a.tag[e] != syntax.E_CALL: return ""
+    []u32 ks = a.list(a.b[e])
+    if #len(ks) < 2 || ks[0] == NONE || a.tag[ks[0]] != syntax.E_FIELD: return ""
+    u32 base = a.a[ks[0]]
+    if base == NONE || a.tag[base] != syntax.E_NAME: return ""
+    for im in w.p.pkgs[w.p.files[f].pkg].imports:
+        if im.file == f && im.name == w.p.sym(f, base) && w.p.pkgs[im.pkg].key == key: return w.p.spell(f, ks[0])
+    return ""
+
+private u32 unarg(^const syntax.Ast a, u32 g):
+    if g != NONE && a.tag[g] == syntax.E_ARG: return a.a[g]
+    return g
+
+// The function a plain call names, or NONE.
+private u32 callee(^World w, u32 f, u32 e):
+    syntax.Ast a = w.p.files[f].a
+    if e == NONE || a.tag[e] != syntax.E_CALL: return NONE
+    u32 c = a.list(a.b[e])[0]
+    if c == NONE || a.tag[c] != syntax.E_NAME || w.p.spell(f, c)[0] == '#': return NONE
+    u32 d = lookup(w, w.p.files[f].pkg, w.p.sym(f, c))
+    if d == NONE || w.decls[d].kind != K_FN: return NONE
+    return d
+
+// A `#make`/`#new` taking the ambient allocator.
+private bool fresh_mint(^World w, ^Body b, u32 e):
+    syntax.Ast a = tree(w, b)
+    []u32 ks = a.list(a.b[e])
+    if ks[0] == NONE || a.tag[ks[0]] != syntax.E_NAME: return false
+    []const char8 v = spell(w, b, ks[0])
+    return v == "#make" && #len(ks) <= 4 || v == "#new" && #len(ks) == 3
+
+// `#make(…, #return)`, `#new(T, #return)`.
+private bool mints_return(^World w, u32 f, u32 e):
+    syntax.Ast a = w.p.files[f].a
+    []u32 ks = a.list(a.b[e])
+    if ks[0] == NONE || a.tag[ks[0]] != syntax.E_NAME: return false
+    []const char8 v = w.p.spell(f, ks[0])
+    if v != "#make" && v != "#new": return false
+    for g in ks[2..<#len(ks)]:
+        u32 x = unarg(&a, g)
+        if x != NONE && a.tag[x] == syntax.E_NAME && w.p.spell(f, x) == "#return": return true
+    return false
+
+private void rw_pop(^RWalk r, u32 at):
+    if #len(r.stack) == 0:
+        r.closes += 1
+        return
+    i64 t = #len(r.stack) - 1
+    if r.gparam[t] != NONE && r.out.gparam == NONE:
+        r.out.gparam = r.gparam[t]
+        r.out.grew = r.grew[t]
+        r.out.gshut = at
+    if r.ret[t] && r.out.rshut == NONE: r.out.rshut = at
+    #truncate(r.stack, t)
+    #truncate(r.ret, t)
+    #truncate(r.gparam, t)
+    #truncate(r.grew, t)
+
+// A deferred statement that closes the temp region.
+private void rw_deferred(^World w, u32 f, ^const syntax.Ast a, u32 s, bool cond, ^RWalk r):
+    if a.tag[s] != syntax.S_EXPR: return
+    []const char8 rn = pkg_call(w, f, a.a[s], "core:runtime")
+    if rn == "close_temp" || rn == "temp_close":
+        if cond: r.unsure = true
+        r.shut = #append(r.shut, a.a[s])
+
+private void rw_walk(^World w, u32 f, []u32 ps, u32 n, bool cond, ^RWalk r):
+    syntax.Ast a = w.p.files[f].a
+    u8 g = a.tag[n]
+    if g == syntax.S_DEFER:
+        u32 s = a.a[n]
+        if s != NONE && a.tag[s] == syntax.S_BLOCK:
+            for k in a.list(a.b[s]):
+                if k != NONE: rw_deferred(w, f, &a, k, cond, r)
+        else if s != NONE: rw_deferred(w, f, &a, s, cond, r)
+        return
+    if g == syntax.E_CALL:
+        []const char8 rn = pkg_call(w, f, n, "core:runtime")
+        if rn == "enter_temp" || rn == "temp_open":
+            if cond: r.unsure = true
+            r.stack = #append(r.stack, n)
+            r.ret = #append(r.ret, false)
+            r.gparam = #append(r.gparam, NONE)
+            r.grew = #append(r.grew, NONE)
+        else if rn == "close_temp" || rn == "temp_close":
+            if cond: r.unsure = true
+            rw_pop(r, n)
+        else if rn == "close_temp_keep" || rn == "close_temp_hoisting" || rn == "temp_allocs":
+            r.keep = true
+        else if #len(r.stack) > 0 && mints_return(w, f, n): r.ret[#len(r.ret) - 1] = true
+    if g == syntax.S_ASSIGN && #len(r.stack) > 0:
+        []u32 ks = a.list(a.b[n])
+        u32 pn = ks[0]
+        u32 v = ks[1]
+        if pn != NONE && a.tag[pn] == syntax.E_DEREF && a.tag[a.a[pn]] == syntax.E_NAME && v != NONE && a.tag[v] == syntax.E_CALL:
+            []u32 cs = a.list(a.b[v])
+            if cs[0] != NONE && a.tag[cs[0]] == syntax.E_NAME && w.p.spell(f, cs[0]) == "#append" && #len(cs) > 2:
+                for k in 0..<#len(ps):
+                    if ps[k] != NONE && w.p.sym(f, ps[k]) == w.p.sym(f, a.a[pn]) && r.gparam[#len(r.gparam) - 1] == NONE:
+                        r.gparam[#len(r.gparam) - 1] = u32(k)
+                        r.grew[#len(r.grew) - 1] = unarg(&a, cs[2])
+    bool c2 = cond || g == syntax.S_IF || g == syntax.S_SWITCH || g == syntax.S_WHEN || g == syntax.S_FOR || g == syntax.S_TRY || g == syntax.E_LAMBDA
+    ref []u32 kids
+    a.kids(n, &kids)
+    for k in kids:
+        rw_walk(w, f, ps, k, c2, r)
+    #delete(kids)
+
+// Function `d`'s summary (computed once).
+RSum rsum(^World w, u32 d):
+    if d in w.rsum_of:
+        try u32 i = w.rsum_of[d] else: return RSum(0, 0, NONE, NONE, NONE, NONE)
+        return w.rsums[i]
+    u32 slot = u32(#len(w.rsums))
+    w.rsum_of[d] = slot
+    w.rsums = #append(w.rsums, RSum(0, 0, NONE, NONE, NONE, NONE))
+    u32 f = w.decls[d].file
+    syntax.Ast a = w.p.files[f].a
+    []u32 ks = a.list(a.b[w.decls[d].node])
+    if #len(ks) < 6 || ks[5] == NONE: return RSum(0, 0, NONE, NONE, NONE, NONE)
+    RWalk r
+    r.out = RSum(0, 0, NONE, NONE, NONE, NONE)
+    rw_walk(w, f, ks[6..<#len(ks)], ks[5], false, &r)
+    i64 i = #len(r.shut)
+    for i > 0:
+        i -= 1
+        rw_pop(&r, r.shut[i])
+    r.out.opens = #len(r.stack)
+    r.out.closes = r.closes
+    RSum s = r.out
+    if r.unsure || r.keep: s = RSum(0, 0, NONE, NONE, NONE, NONE)
+    #delete(r.stack)
+    #delete(r.ret)
+    #delete(r.gparam)
+    #delete(r.grew)
+    #delete(r.shut)
+    w.rsums[slot] = s
+    return s
+
+// `arena.reset(&a)`/`arena.destroy(&a)` written as a statement: what `a` minted.
+void arena_rolled(^World w, ^Body b, u32 e):
+    u32 ar = arena_call(w, b, e, "reset")
+    []const char8 v = "reset"
+    if ar == NONE:
+        ar = arena_call(w, b, e, "destroy")
+        v = "destroy"
+    if ar == NONE: return
+    for x in b.minted:
+        if u32(x >> 32) == ar: roll(w, b, e, u32(x & 0xFFFFFFFF), Roll(RL_ARENA, NONE, b.file, NONE, NONE, name_of(w, ar), v))
+
+// A rollback of the block under local slot `root`, at node `e`.
+private void roll(^World w, ^Body b, u32 e, u32 root, Roll r):
+    u32 i = u32(#len(w.rolls))
+    w.rolls = #append(w.rolls, r)
+    _ = ir.op(&b.f, ir.O_MOVE, ir.MV_RESET, NONE, e, NONE, ir.at(&b.f, root), e, i)
+
+private void frame_push(^World w, ^Body b, u32 e):
+    syntax.Ast a = tree(w, b)
+    bool esc = false
+    []u32 ks = a.list(a.b[e])
+    if #len(ks) > 2:
+        u32 x = unarg(&a, ks[2])
+        esc = x != NONE && spell(w, b, x) == "true"
+    b.fr_node = #append(b.fr_node, e)
+    b.fr_esc = #append(b.fr_esc, esc)
+    b.fr_live = #append(b.fr_live, u32(#len(b.fr_node) - 1))
+
+// The innermost open frame, or NONE.
+private u32 frame_top(^Body b):
+    if #len(b.fr_live) == 0: return NONE
+    return b.fr_live[#len(b.fr_live) - 1]
+
+// The frame a handle's block is in (its latest), or NONE.
+private u32 frame_of(^Body b, u32 root):
+    i64 i = #len(b.fr_mint)
+    for i > 0:
+        i -= 1
+        if u32(b.fr_mint[i] & 0xFFFFFFFF) == root: return u32(b.fr_mint[i] >> 32)
+    return NONE
+
+// The innermost frame closed at `e`: what it minted rolled back, unless it escapes.
+private void frame_close(^World w, ^Body b, u32 e, u8 kind, []const char8 who):
+    u32 fr = frame_top(b)
+    if fr == NONE: return
+    if b.deferred == NONE: #truncate(b.fr_live, #len(b.fr_live) - 1)
+    if b.fr_esc[fr]: return
+    for x in b.fr_mint:
+        u32 root = u32(x & 0xFFFFFFFF)
+        if u32(x >> 32) == fr && frame_of(b, root) == fr: roll(w, b, e, root, Roll(kind, b.fr_node[fr], b.file, NONE, NONE, who, ""))
+    for o in b.fr_over:
+        if u32(o & 0xFFFFFFFF) != fr: continue
+        u32 ar = u32(o >> 32)
+        for x in b.minted:
+            if u32(x >> 32) == ar: roll(w, b, e, u32(x & 0xFFFFFFFF), Roll(RL_OVER, b.fr_node[fr], b.file, NONE, NONE, name_of(w, ar), ""))
+
+// A call written as a statement: a frame opened or closed, a mark ended, or
+// a call that does one of those for its caller.
+void region_call(^World w, ^Body b, u32 e):
+    syntax.Ast a = tree(w, b)
+    if e == NONE || a.tag[e] != syntax.E_CALL: return
+    []u32 ks = a.list(a.b[e])
+    []const char8 rn = pkg_call(w, b.file, e, "core:runtime")
+    if rn == "enter_temp" || rn == "temp_open":
+        frame_push(w, b, e)
+        return
+    if rn == "close_temp" || rn == "temp_close":
+        frame_close(w, b, e, RL_FRAME, "")
+        return
+    if rn == "close_temp_keep" || rn == "close_temp_hoisting":
+        if b.deferred == NONE && #len(b.fr_live) > 0: #truncate(b.fr_live, #len(b.fr_live) - 1)
+        return
+    if rn != "": return
+    if pkg_call(w, b.file, e, "core:mem/arena") == "end" && #len(ks) == 3:
+        u32 m = unarg(&a, ks[2])
+        if m == NONE || a.tag[m] != syntax.E_NAME: return
+        u32 ms = w.p.sym(b.file, m)
+        for i in 0..<#len(b.marks):
+            if u32(b.marks[i] >> 32) != ms: continue
+            u32 ar = u32(b.marks[i] & 0xFFFFFFFF)
+            for j in i64(b.mark_at[i])..<#len(b.minted):
+                if u32(b.minted[j] >> 32) == ar: roll(w, b, e, u32(b.minted[j] & 0xFFFFFFFF), Roll(RL_MARK, NONE, b.file, NONE, NONE, name_of(w, ar), name_of(w, ms)))
+        return
+    u32 d = callee(w, b.file, e)
+    if d == NONE: return
+    RSum s = rsum(w, d)
+    for k in 0..<s.opens:
+        frame_push(w, b, e)
+    if s.closes > 0: frame_close(w, b, e, RL_HELPER, name_of(w, w.decls[d].name))
+    if s.gparam != NONE && i64(s.gparam) + 2 < #len(ks):
+        u32 x = unarg(&a, ks[2 + i64(s.gparam)])
+        if x == NONE || a.tag[x] != syntax.E_UNARY || spell(w, b, x) != "&" || a.tag[a.a[x]] != syntax.E_NAME: return
+        u32 sl = find_local(w, b, w.p.sym(b.file, a.a[x]), false)
+        if sl == NONE || frame_of(b, sl) == NONE: return
+        u32 cf = w.decls[d].file
+        []u32 cps = w.p.files[cf].a.list(w.p.files[cf].a.b[w.decls[d].node])
+        roll(w, b, e, sl, Roll(RL_GROW, NONE, cf, s.grew, s.gshut, name_of(w, w.decls[d].name), w.p.spell(cf, cps[6 + i64(s.gparam)])))
+
+// The open `using` a suite head `h` makes the ambient: a scratch frame (one
+// `runtime.enter_temp` opens, or the innermost for `runtime.temp()`), or NONE.
+u32 using_frame(^World w, ^Body b, u32 h):
+    []const char8 rn = pkg_call(w, b.file, h, "core:runtime")
+    if rn == "enter_temp":
+        frame_push(w, b, h)
+        return frame_top(b)
+    if rn == "temp": return frame_top(b)
+    return NONE
+
+// `p` stored from `at` (statement `n`): a frame opened, a mark begun, an
+// arena over the scratch, or a handle minted in a frame.
+void region_store(^World w, ^Body b, u32 p, u32 ty, u32 at, u32 n):
+    syntax.Ast a = tree(w, b)
+    if at == NONE || a.tag[at] != syntax.E_CALL: return
+    []u32 ks = a.list(a.b[at])
+    u32 nsym = w.p.sym(b.file, n) if a.tag[n] == syntax.S_LET && a.main[n] != NONE else NONE
+    []const char8 rn = pkg_call(w, b.file, at, "core:runtime")
+    if rn != "":
+        region_call(w, b, at)
+        return
+    []const char8 an = pkg_call(w, b.file, at, "core:mem/arena")
+    if an == "over" && nsym != NONE && #len(ks) == 3 && pkg_call(w, b.file, unarg(&a, ks[2]), "core:runtime") == "temp" && frame_top(b) != NONE:
+        b.fr_over = #append(b.fr_over, (u64(nsym) << 32) | u64(frame_top(b)))
+        return
+    if an == "begin" && nsym != NONE:
+        u32 ar = arena_call(w, b, at, "begin")
+        if ar != NONE:
+            b.marks = #append(b.marks, (u64(nsym) << 32) | u64(ar))
+            b.mark_at = #append(b.mark_at, u32(#len(b.minted)))
+        return
+    if b.f.plo[p] != b.f.phi[p] || (b.f.root[p] & ir.ROOT_GLOBAL) != 0: return
+    u32 fr = NONE
+    if ks[1] != NONE:
+        u32 al = a.list(a.b[ks[1]])[0] if a.tag[ks[1]] == syntax.E_USING else NONE
+        if pkg_call(w, b.file, al, "core:runtime") == "temp": fr = frame_top(b)
+    else if #len(b.ascratch) > 0: fr = b.ascratch[#len(b.ascratch) - 1]
+    if fr == NONE: return
+    u32 rt = w.t.resolve(ty) if ty != NONE else NONE
+    u32 cn = ks[0]
+    bool verb = cn != NONE && a.tag[cn] == syntax.E_NAME && spell(w, b, cn)[0] == '#'
+    if verb && !fresh_mint(w, b, at) && spell(w, b, cn) != "#append": return
+    if !verb && !(rt != NONE && w.t.tag[rt] == types.T_REF): return
+    u32 root = b.f.root[p]
+    b.fr_mint = #append(b.fr_mint, (u64(fr) << 32) | u64(root))
+    u32 d = callee(w, b.file, at)
+    if d == NONE: return
+    RSum s = rsum(w, d)
+    if s.rshut != NONE: roll(w, b, at, root, Roll(RL_RESULT, NONE, w.decls[d].file, NONE, s.rshut, name_of(w, w.decls[d].name), ""))

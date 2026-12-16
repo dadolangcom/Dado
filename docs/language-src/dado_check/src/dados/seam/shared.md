@@ -31,7 +31,7 @@
 //@
 //@ **A Dado union is a script's union**, the pair `[member, payload]`, its
 //@ members the types Dado's cross as, in Dado's order: `union Value: (i32,
-//@ f64, string8)` is the script's union of `int`, `float` and `string`, read
+//@ f64, []const char8)` is the script's union of `int`, `float` and `string`, read
 //@ with Dado's narrowing `switch` — `case int n:` — and made with
 //@ `Value(x)`, which picks the member by the value's type. A union two of
 //@ whose members a script holds as one type, which no `case` could tell
@@ -52,19 +52,19 @@
 //@
 //@ **A Dado map is a script's map**, a JavaScript `Map`, copied entry by
 //@ entry, each key and each value crossing as it would alone — a
-//@ `{string8: i64}` is a script's `{string: int}`, and a value may be an
+//@ `{[]const char8: i64}` is a script's `{string: int}`, and a value may be an
 //@ array or another map. A map crosses keyed by an integer, a `bool`, a
 //@ string or, where a Dado function's signature names one, a Dado enum: a
 //@ float keys no Dado map, so a script's map keyed by one has none to arrive
 //@ as. Dado's map is copied into a new script map — and when the script
 //@ wrote it, Dado's map is cleared and rebuilt with the script's entries as
 //@ the call returns (or calls back into Dado), on its own allocator; one a
-//@ Dado function answers is ended once it is copied, as a `ref([]T)`
+//@ Dado function answers is ended once it is copied, as a `ref []T`
 //@ answered is, and a new array answered holds no map — and a script's map
 //@ is read into a new Dado map: the one a Dado function takes
 //@ is Dado's for the call, and the one a script's method answers is Dado's
 //@ own on the ambient allocator, its string keys the map's copies, ended
-//@ with `#delete`, its `ref([]char8)` values each ended by themselves. A
+//@ with `#delete`, its `ref []charN` values each ended by themselves. A
 //@ value of the wrong kind raises where it crosses, naming the entry by its
 //@ place in the map's order and its key or value: `at [1][1]`. Dado promises
 //@ no order: the script's map has its own. The rebuilt map keeps its table
@@ -74,22 +74,35 @@
 //@ another holding the old block, so pass a map a script may grow as the
 //@ variable that owns it. A map inside a tuple or an array passed by value
 //@ is rebuilt only in its own table, and a map whose values are views or
-//@ own storage — a `string8`, a slice, a map, a `ref` — is not rebuilt: a
+//@ own storage — a `[]const char8`, a slice, a map, a `ref` — is not rebuilt: a
 //@ script's writes that cannot be taken fail the run with `script.TYPE`. A
 //@ Dado map lent to a script is locked for the run, as an array is: a Dado
 //@ function the script calls that writes it fails the run with
 //@ `script.LENT`.
 //@
-//@ **A `string16`, a `string32` and a `cstring` are a script's `string`**,
-//@ transcoded each way, as parameters, answers and elements. A `string16`
-//@ is UTF-16, JavaScript's own, so its units cross as they are, an unpaired
-//@ surrogate included. A `string32` is read through the UTF-8 a `string8`
-//@ is read as, so it keeps an unpaired surrogate as a `string8` keeps it,
-//@ and a code point past U+10FFFF is written as U+FFFD. A `cstring` is
-//@ UTF-8 up to its NUL, so a script's string holding a NUL character raises
-//@ where it crosses into one. A script's method answers Dado its `string`
-//@ as Dado's own new `ref([]char8)`, whatever width Dado gave it; a field
-//@ and a script's package function take a `string8` only.
+//@ **Text of every width is a script's `string`**, which is JavaScript's:
+//@ UTF-16 units, an unpaired surrogate allowed. Each width crosses by one
+//@ rule, as a parameter, an answer and an element, each way, natively and on
+//@ the web alike, and `core:chars` decodes wherever one width becomes
+//@ another:
+//@
+//@ | Dado | ↔ a script's `string` |
+//@ |---|---|
+//@ | `[]const char16`, `ref []char16` | unit for unit, an unpaired surrogate included |
+//@ | `[]const char8`, `ref []char8` | transcoded: into Dado an unpaired surrogate is U+FFFD; into the script UTF-8 that is ill-formed is U+FFFD, a piece at a time, as `TextDecoder` reads it |
+//@ | `[]const char32`, `ref []char32` | transcoded through code points: into Dado an unpaired surrogate is U+FFFD; into the script a surrogate or a value past U+10FFFF is |
+//@ | `cstring` | UTF-8 up to its NUL, as a `[]const char8`; a script's string holding a NUL character raises where it crosses into one |
+//@ | `char8`; `char16`; `char32` | an `int`; a string of one UTF-16 unit; a string of one code point |
+//@
+//@ **A script's answer arrives at the width Dado receives it in.** A
+//@ script's method, a field read through a handle and every string inside an
+//@ answered array, tuple or map are Dado's own new run, on the ambient
+//@ allocator, at the width of the run that receives it: `ref []char16 s =
+//@ held.name()` takes the units as they are, `ref []char32` the code points,
+//@ and `ref []char8`, or a place that names no width — `auto`, an argument
+//@ of `fmt.println` — UTF-8. An answer is never a view: one bound to
+//@ `[]const char16` is a new `ref []char16` lent as it. A field and a
+//@ script's package function take a `[]const char8` only.
 //@
 //@ **A matrix and a `#soa` array are the arrays they are.** A matrix
 //@ `[R,C]T` is the shape it tags, `[C][R]T` — its columns, each of its rows,

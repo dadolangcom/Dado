@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.9 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:syntax
 
@@ -7,12 +7,12 @@ script's classes.
 
 ## Declarations
 
-738 declarations, 451 public.
+743 declarations, 451 public.
 
 * `u32 package_decl(^Parser p)`
 * `u32 import_decl(^Parser p)`
 * `u32 visibility(^Parser p)`
-* `string8 vis_spelling(u32 v)`
+* `[]const char8 vis_spelling(u32 v)`
 * `u32 take_visibility_word(^Parser p, u32 word)`
 * `u32 visibility_word(^Parser p)`
 * `u32 item(^Parser p)`
@@ -39,7 +39,7 @@ script's classes.
 * `u32 cunion_decl(^Parser p, u32 vis, bool fgn)`
 * `bool at_member_comma(^Parser p)`
 * `void member_comma(^Parser p)`
-* `string8 failure_stored()`
+* `[]const char8 failure_stored()`
 * `u32 fn_or_var_decl(^Parser p, u32 vis)`
 * `u32 const_decl(^Parser p, u32 vis, u32 sigil)`
 * `u32 enum_decl(^Parser p, u32 vis, u32 dist)`
@@ -75,13 +75,13 @@ script's classes.
 * `type Place` — A line and a column (in characters), from 1.
 * `type Liner` — Walks a text forward to answer places; moving back starts it over.
 * `Place Liner.place(^self, i64 at)`
-* `void put(^ref []char8 out, string8 s)`
+* `void put(^ref []char8 out, []const char8 s)`
 * `void put_num(^ref []char8 out, i64 n)`
-* `void put_debug(^ref []char8 out, string8 s)` — `s` as Rust's `{:?}` quotes a `str`.
-* `void dump_tokens(^ref []char8 out, string8 name, string8 src, ^Tokens t, i64 base = 0, bool followed = false)` — One file's `--emit=tokens` block, `name` in its header. `base` is where the…
-* `void render_diags(^ref []char8 out, string8 name, string8 src, ^Tokens t, bool followed = false)` — The diagnostics in dadoc's human form: header, excerpt, caret, help.
-* `void render_parse_diags(^ref []char8 out, string8 name, string8 src, ^Ast a, bool followed = false)`
-* `void render_list(^ref []char8 out, string8 name, string8 src, []Diag diags, []char8 text, bool followed)`
+* `void put_debug(^ref []char8 out, []const char8 s)` — `s` as Rust's `{:?}` quotes a `str`.
+* `void dump_tokens(^ref []char8 out, []const char8 name, []const char8 src, ^Tokens t, i64 base = 0, bool followed = false)` — One file's `--emit=tokens` block, `name` in its header. `base` is where the…
+* `void render_diags(^ref []char8 out, []const char8 name, []const char8 src, ^Tokens t, bool followed = false)` — The diagnostics in dadoc's human form: header, excerpt, caret, help.
+* `void render_parse_diags(^ref []char8 out, []const char8 name, []const char8 src, ^Ast a, bool followed = false)`
+* `void render_list(^ref []char8 out, []const char8 name, []const char8 src, []Diag diags, []char8 text, bool followed)`
 * `u8 binary_power(u8 k)`
 * `bool is_range(u8 k)`
 * `bool is_assign(u8 k)`
@@ -98,12 +98,12 @@ script's classes.
 * `u32 postfix(^Parser p, u32 e)`
 * `u32 arg_list(^Parser p)` — Pushes the arguments (E_ARG); BAD on failure.
 * `u32 head_expr(^Parser p)`
-* `u32 keyword_name(^Parser p, string8 what, u8 e1, u8 e2, u8 e3, u8 e4)` — A keyword written as a name, when the next token is one of `e1`..`e4`:
+* `u32 keyword_name(^Parser p, []const char8 what, u8 e1, u8 e2, u8 e3, u8 e4)` — A keyword written as a name, when the next token is one of `e1`..`e4`:
 * `u32 keyword_use(^Parser p)`
-* `void string_body(string8 w, ^ref []char8 out)` — dado_ast's string_body: a literal's text between its quotes, a…
+* `void string_body([]const char8 w, ^ref []char8 out)` — dado_ast's string_body: a literal's text between its quotes, a…
 * `void check_string(^Parser p, u32 t)` — dado_ast's literal_faults (ERR0112) and, for a multi-line literal,…
-* `bool c_identifier(string8 s)`
-* `bool c_type_name(string8 s)`
+* `bool c_identifier([]const char8 s)`
+* `bool c_type_name([]const char8 s)`
 * `u32 c_name_attr(^Parser p, u32 kind, bool allowed)` — A slot's `@c("…")` (kind 0), a type's (1), an enumerator's (2), a function's (3).
 * `u32 slot_c_name(^Parser p, bool fgn)`
 * `u32 foreign_type_c_name(^Parser p)`
@@ -116,10 +116,10 @@ script's classes.
 * `bool at_channel_head(^Parser p)`
 * `u32 channel_item(^Parser p, u32 vis)`
 * `u32 channel_member(^Parser p)`
-* `void channel_misplaced(^Parser p, string8 what)`
+* `void channel_misplaced(^Parser p, []const char8 what)`
 * `u32 foreign_block(^Parser p, u32 vis, u32 free)`
-* `void item_hashes(^Ast a, string8 src, ^Tokens t)`
-* `const [53]string8 WORDS = ("public", "private", "export", "switch", "case", "defer", "pass", "fallthrough", "quit", "union", "contract", "test", "when", "cunion", "where", "is", "has", "c", "incomplete", "align", "symbol", "macro", "freestanding", "thread_local", "c_body", "shapeof", "typeof", "ref", "trait", "extends", "using", "class", "assert", "self", "fail", "try", "latest", "out", "err", "volatile", "restrict", "_Atomic", "noinline", "no_sanitize_address", "define", "flags", "link", "#static_assert", "#assert_raises", "#channel", "#signal", "const", "file")`
+* `void item_hashes(^Ast a, []const char8 src, ^Tokens t)`
+* `const [53][]const char8 WORDS = ("public", "private", "export", "switch", "case", "defer", "pass", "fallthrough", "quit", "union", "contract", "test", "when", "cunion", "where", "is", "has", "c", "incomplete", "align", "symbol", "macro", "freestanding", "thread_local", "c_body", "shapeof", "typeof", "ref", "trait", "extends", "using", "class", "assert", "self", "fail", "try", "latest", "out", "err", "volatile", "restrict", "_Atomic", "noinline", "no_sanitize_address", "define", "flags", "link", "#static_assert", "#assert_raises", "#channel", "#signal", "const", "file")`
 * `const u32 W_PUBLIC = 0`
 * `const u32 W_PRIVATE = 1`
 * `const u32 W_EXPORT = 2`
@@ -173,40 +173,40 @@ script's classes.
 * `const u32 H_SIGNAL = 50`
 * `const u32 W_WORDS = 53`
 * `types.Interner names()` — The one string interner (`types.Interner`), holding the positional words…
-* `void intern(^Tokens t, string8 src, ^types.Interner n)` — Fills `t.sym` with the id of each IDENT and HASH_NAME token.
+* `void intern(^Tokens t, []const char8 src, ^types.Interner n)` — Fills `t.sym` with the id of each IDENT and HASH_NAME token.
 * `type Diag` — A diagnostic. Its message is `text[msg..<mend]`, its help `text[help..<stop]`.
 * `type Tokens` — One file's tokens (struct of arrays) and lex diagnostics.
 * `void Tokens.free(^self)`
 * `i64 Tokens.count(^self)`
-* `string8 Tokens.message(^self, Diag d)`
-* `string8 Tokens.help(^self, Diag d)`
-* `Tokens lex(string8 src)` — Lexes `src`, answering its tokens and diagnostics. The caller frees them.
-* `u32 token_end(string8 src, u8 t, u32 start)` — Where the token at `start` with tag `t` ends.
+* `[]const char8 Tokens.message(^self, Diag d)`
+* `[]const char8 Tokens.help(^self, Diag d)`
+* `Tokens lex([]const char8 src)` — Lexes `src`, answering its tokens and diagnostics. The caller frees them.
+* `u32 token_end([]const char8 src, u8 t, u32 start)` — Where the token at `start` with tag `t` ends.
 * `i64 token_at(^Tokens t, u32 at)` — The token at byte `at`: the first whose end is past it, so the one holding…
-* `string8 describe(u8 t)` — How a tag is written in prose: "`(`".
+* `[]const char8 describe(u8 t)` — How a tag is written in prose: "`(`".
 * `i64 matching_close([]u8 t, i64 open)`
 * `bool declares_a_parameter([]u8 t, i64 open)` — Whether the parameter list opened at `open` declares a first parameter:
-* `(u64 value, bool ok) int_value(string8 text)` — An integer literal's value; `ok` is false past u64's range. A malformed…
-* `u32 char_value(string8 text)` — A character literal's code point; 0 for one the lexer refused.
-* `void string_value(string8 written, ^ref []char8 out)` — Appends a string literal's text to `out`: quotes off, a multi-line one's…
-* `void unescape(string8 body, ^ref []char8 out)` — `body` with its escapes resolved, appended to `out`; a bad escape is kept.
-* `(u64 value, bool ok) int_literal(string8 text)` — dado_parse's parse_int: the value of an integer literal read as Rust's…
+* `(u64 value, bool ok) int_value([]const char8 text)` — An integer literal's value; `ok` is false past u64's range. A malformed…
+* `u32 char_value([]const char8 text)` — A character literal's code point; 0 for one the lexer refused.
+* `void string_value([]const char8 written, ^ref []char8 out)` — Appends a string literal's text to `out`: quotes off, a multi-line one's…
+* `void unescape([]const char8 body, ^ref []char8 out)` — `body` with its escapes resolved, appended to `out`; a bad escape is kept.
+* `(u64 value, bool ok) int_literal([]const char8 text)` — dado_parse's parse_int: the value of an integer literal read as Rust's…
 * `bool at_misplaced_try(^Parser p)`
 * `u32 misplaced_try(^Parser p)`
 * `bool misplaced_try_since(^Parser p, i64 before)`
 * `u32 tried_as_meant(^Parser p, u32 s, i64 before)`
 * `bool recover_statement(^Parser p, i64 before)`
 * `u32 type_or_misread_conversion(^Parser p)` — A type, or a refused `[]f64(d)`; NONE when neither reads.
-* `void suggested_name(string8 named, ^ref []char8 out)` — A name for written type `named`, for the misread conversion's repair.
+* `void suggested_name([]const char8 named, ^ref []char8 out)` — A name for written type `named`, for the misread conversion's repair.
 * `u32 script_header(^Parser p)`
 * `u32 class_decl(^Parser p, u32 vis)`
 * `void unparse_type(^Parser p, u32 t, ^ref []char8 out)` — dado_parse's unparse_type, an expression written as its source text.
 * `const u32 BAD = 0xFFFFFFFE`
-* `` const [12]string8 LAYOUT_WORDS = ("end of line", "an indented block", "the end of an indented block", "end of file", "an identifier", "a `#` compiler definition", "an integer literal", "a float literal", "a string literal", "a character literal", "", "") ``
-* `string8 describe_tag(u8 t, ^ref []char8 out)` — How the grammar names a token kind in a message: "`(`", "an identifier".
-* `Ast parse(string8 src, ^Tokens t, bool dados = false)` — Parses one file's tokens (interned: `intern`); `dados` is a `.dados` file.
-* `bool test_header(string8 src)` — dado_span's test_header: whether the first line is `@test`, optionally a status.
-* `string8 trim(string8 s)`
+* `` const [12][]const char8 LAYOUT_WORDS = ("end of line", "an indented block", "the end of an indented block", "end of file", "an identifier", "a `#` compiler definition", "an integer literal", "a float literal", "a string literal", "a character literal", "", "") ``
+* `[]const char8 describe_tag(u8 t, ^ref []char8 out)` — How the grammar names a token kind in a message: "`(`", "an identifier".
+* `Ast parse([]const char8 src, ^Tokens t, bool dados = false)` — Parses one file's tokens (interned: `intern`); `dados` is a `.dados` file.
+* `bool test_header([]const char8 src)` — dado_span's test_header: whether the first line is `@test`, optionally a status.
+* `[]const char8 trim([]const char8 s)`
 * `u32 block(^Parser p)`
 * `u32 stmt(^Parser p)`
 * `u32 if_stmt(^Parser p)`
@@ -293,16 +293,16 @@ script's classes.
 * `const u8 CARET = 75`
 * `const u8 DOLLAR = 76`
 * `const u8 TAG_COUNT = 77`
-* `const [77]string8 TAG_NAMES = ("NEWLINE", "INDENT", "DEDENT", "EOF", "IDENT", "HASH_NAME", "INT", "FLOAT", "STRING", "CHAR", "KW_PACKAGE", "KW_IMPORT", "KW_TYPE", "KW_DISTINCT", "KW_CONST", "KW_ENUM", "KW_FOREIGN", "KW_VIEW", "KW_FOR", "KW_IN", "KW_IF", "KW_ELSE", "KW_RETURN", "KW_BREAK", "KW_CONTINUE", "KW_ASYNC", "KW_AWAIT", "KW_SUPER", "LPAREN", "RPAREN", "LBRACKET", "RBRACKET", "LBRACE", "RBRACE", "COMMA", "COLON", "DOT", "AT", "QUESTION", "DOTDOT", "DOTDOT_LESS", "DOTDOT_EQ", "ASSIGN", "PLUS_EQ", "MINUS_EQ", "STAR_EQ", "SLASH_EQ", "PERCENT_EQ", "AMP_EQ", "PIPE_EQ", "TILDE_EQ", "AMP_TILDE_EQ", "SHL_EQ", "SHR_EQ", "PLUS", "MINUS", "STAR", "SLASH", "PERCENT", "PLUS_PLUS", "EQ_EQ", "BANG_EQ", "LT", "LT_EQ", "GT", "GT_EQ", "AMP_AMP", "PIPE_PIPE", "BANG", "AMP", "PIPE", "TILDE", "AMP_TILDE", "SHL", "SHR", "CARET", "DOLLAR")` — Dump names (`--emit=tokens`), by tag.
-* `const [77]string8 SPELLINGS = ("", "", "", "", "", "", "", "", "", "", "package", "import", "type", "distinct", "const", "enum", "foreign", "view", "for", "in", "if", "else", "return", "break", "continue", "async", "await", "super", "(", ")", "[", "]", "{", "}", ",", ":", ".", "@", "?", "..", "..<", "..=", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "~=", "&~=", "<<=", ">>=", "+", "-", "*", "/", "%", "++", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", "&", "|", "~", "&~", "<<", ">>", "^", "$")` — Fixed spellings, by tag; "" where the text varies or there is none.
-* `string8 tag_name(u8 t)`
-* `string8 spelling(u8 t)` — The fixed text of tag `t`, or "".
+* `const [77][]const char8 TAG_NAMES = ("NEWLINE", "INDENT", "DEDENT", "EOF", "IDENT", "HASH_NAME", "INT", "FLOAT", "STRING", "CHAR", "KW_PACKAGE", "KW_IMPORT", "KW_TYPE", "KW_DISTINCT", "KW_CONST", "KW_ENUM", "KW_FOREIGN", "KW_VIEW", "KW_FOR", "KW_IN", "KW_IF", "KW_ELSE", "KW_RETURN", "KW_BREAK", "KW_CONTINUE", "KW_ASYNC", "KW_AWAIT", "KW_SUPER", "LPAREN", "RPAREN", "LBRACKET", "RBRACKET", "LBRACE", "RBRACE", "COMMA", "COLON", "DOT", "AT", "QUESTION", "DOTDOT", "DOTDOT_LESS", "DOTDOT_EQ", "ASSIGN", "PLUS_EQ", "MINUS_EQ", "STAR_EQ", "SLASH_EQ", "PERCENT_EQ", "AMP_EQ", "PIPE_EQ", "TILDE_EQ", "AMP_TILDE_EQ", "SHL_EQ", "SHR_EQ", "PLUS", "MINUS", "STAR", "SLASH", "PERCENT", "PLUS_PLUS", "EQ_EQ", "BANG_EQ", "LT", "LT_EQ", "GT", "GT_EQ", "AMP_AMP", "PIPE_PIPE", "BANG", "AMP", "PIPE", "TILDE", "AMP_TILDE", "SHL", "SHR", "CARET", "DOLLAR")` — Dump names (`--emit=tokens`), by tag.
+* `const [77][]const char8 SPELLINGS = ("", "", "", "", "", "", "", "", "", "", "package", "import", "type", "distinct", "const", "enum", "foreign", "view", "for", "in", "if", "else", "return", "break", "continue", "async", "await", "super", "(", ")", "[", "]", "{", "}", ",", ":", ".", "@", "?", "..", "..<", "..=", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "~=", "&~=", "<<=", ">>=", "+", "-", "*", "/", "%", "++", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", "&", "|", "~", "&~", "<<", ">>", "^", "$")` — Fixed spellings, by tag; "" where the text varies or there is none.
+* `[]const char8 tag_name(u8 t)`
+* `[]const char8 spelling(u8 t)` — The fixed text of tag `t`, or "".
 * `bool is_layout(u8 t)`
 * `bool is_keyword(u8 t)`
 * `bool has_text(u8 t)` — Whether a token of this tag carries text worth printing (names, literals).
 * `bool opens(u8 t)`
 * `bool closes(u8 t)`
-* `u8 keyword(string8 w)` — The keyword spelled by `w`, or IDENT.
+* `u8 keyword([]const char8 w)` — The keyword spelled by `w`, or IDENT.
 * `const u32 NONE = 0xFFFFFFFF`
 * `const u8 S_LEAF = 0` — Shapes: what `a` and `b` hold.
 * `const u8 S_A = 1`
@@ -450,11 +450,11 @@ script's classes.
 * `type Ast` — One file's tree.
 * `void Ast.free(^self)`
 * `i64 Ast.count(^self)`
-* `string8 Ast.message(^self, Diag d)`
-* `string8 Ast.help(^self, Diag d)`
+* `[]const char8 Ast.message(^self, Diag d)`
+* `[]const char8 Ast.help(^self, Diag d)`
 * `[]u32 Ast.list(^self, u32 x)` — The entries of list `x` (an index into extra).
 * `void Ast.kids(^self, u32 n, ^ref []u32 out)` — Node `n`'s children, absent ones skipped, appended to `out`.
-* `void dump_tree(^ref []char8 out, string8 src, ^Tokens t, ^Ast a)` — Appends the dump of `a` to `out`.
+* `void dump_tree(^ref []char8 out, []const char8 src, ^Tokens t, ^Ast a)` — Appends the dump of `a` to `out`.
 * `u32 type_expr(^Parser p)`
 * `u32 async_value(^Parser p, u32 mark, u32 ty)`
 * `void async_misplaced(^Parser p, u32 mark)`

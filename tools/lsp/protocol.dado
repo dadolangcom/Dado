@@ -1,0 +1,469 @@
+// The protocol's own business, beside the features: unknown requests and
+// cancelled ones answered as errors, settings taken at `initialized` and on
+// each change, watched files, and progress for a slow check.
+//
+// The server is one thread, and a question to the compiler is a child
+// process (`ask`). While one runs, the editor's input is read ahead, without
+// taking a message, every `POLL` ms (`waiting`): a `$/cancelRequest` for the
+// request in flight, or an edit or a close of the document being checked,
+// kills the child, and the request answers `RequestCancelled` (the check
+// publishes nothing: an edit owes it again). A cancel read ahead for a request
+// not yet reached answers it the same way when it is reached. Any other
+// message waits for the run to end: one question runs at a time.
+package main
+
+import "core:json"
+import "core:strings"
+import "core:time"
+import "language:syntax"
+
+// JSON-RPC's error codes, as the protocol names them.
+private const i64 METHOD_NOT_FOUND = 0 - 32601
+private const i64 REQUEST_CANCELLED = 0 - 32800
+
+// A check that has run this many milliseconds shows its progress, when the
+// editor can show one.
+private const i64 SLOW = 200
+
+// What the server asks to be told of when it changes on the disk.
+private const [4][]const char8 WATCHED = ("**/*.dado", "**/*.dados", "**/dado.json", "**/.dadofmt")
+
+// The frame at the head of `have`: true, with its body's offset and length,
+// when it is whole. A head with no `Content-Length` sets `skip` to its length
+// (the caller drops it); false with `skip` 0 is a frame not yet whole.
+private bool framed([]const char8 have, ^i64 body_at, ^i64 body_n, ^i64 skip):
+    skip^ = 0
+    i64 h = 0
+    for h + 3 < #len(have) && have[h..<h + 4] != "\r\n\r\n": h += 1
+    if h + 3 >= #len(have): return false
+    i64 n = -1
+    []const char8 head = have[0..<h]
+    i64 k = 0
+    for k < #len(head):
+        i64 e = k
+        for e < #len(head) && head[e] != '\n': e += 1
+        []const char8 l = head[k..<e]
+        if #len(l) > 15 && l[0..<15] == "Content-Length:":
+            n = 0
+            for c in l[15..<#len(l)]:
+                if c >= '0' && c <= '9': n = n * 10 + i64(u8(c) - u8('0'))
+        k = e + 1
+    if n < 0:
+        skip^ = h + 4
+        return false
+    if h + 4 + n > #len(have): return false
+    body_at^ = h + 4
+    body_n^ = n
+    return true
+
+// Whether a message is waiting: a whole one read ahead, or bytes on stdin.
+private bool pending(^Server s):
+    []const char8 all = s.input.buf
+    i64 at = 0
+    i64 n = 0
+    i64 skip = 0
+    if framed(all[s.input.at..<#len(all)], &at, &n, &skip): return true
+    return !s.eof && lsp_wait(0) != 0
+
+// Whatever stdin has now, appended to the input without taking a message;
+// true when there was any.
+private bool read_ahead(^Server s):
+    if s.eof || lsp_wait(0) == 0: return false
+    [65536]char8 chunk
+    i64 got = lsp_read(rawptr(&chunk[0]), 65536)
+    if got <= 0:
+        s.eof = true
+        return false
+    s.input.buf = #append(s.input.buf, ..chunk[0..<got])
+    return true
+
+// Every whole message read ahead and not yet taken, looked at for a cancel
+// or for an edit or close of the document being checked (`noted`).
+private void scan(^Server s):
+    []const char8 all = s.input.buf
+    i64 k = s.input.at
+    for k < #len(all):
+        i64 at = 0
+        i64 n = 0
+        i64 skip = 0
+        []const char8 have = all[k..<#len(all)]
+        if !framed(have, &at, &n, &skip):
+            if skip == 0: return
+            k += skip
+            continue
+        []const char8 body = have[at..<at + n]
+        k += at + n
+        if strings.contains(body, "$/cancelRequest") || strings.contains(body, "textDocument/didC") || strings.contains(body, "textDocument/didSave"):
+            noted(s, body)
+
+private void noted(^Server s, []const char8 body):
+    try json.Document doc = json.parse_text(body) else: return
+    json.Value root = doc.root()
+    []const char8 method = text_at(root, "method", "", "")
+    json.Value params = member(root, "params")
+    if method == "$/cancelRequest" && params.has("id"):
+        ref []char8 k = key_of(member(params, "id"))
+        []const char8 ks = k
+        []const char8 run = s.run_id
+        if #len(run) > 0 && ks == run: s.stopped = true
+        if listed(s, ks) < 0: s.cancelled = #append(s.cancelled, k)
+        else: #delete(k)
+    else if method == "textDocument/didChange" || method == "textDocument/didClose" || method == "textDocument/didSave":
+        // An edit, a close or a newer save of the document being checked
+        // makes the check's answer out of date.
+        []const char8 u = text_at(params, "textDocument", "uri", "")
+        []const char8 run = s.run_uri
+        if #len(run) > 0 && u == run: s.stopped = true
+    doc.destroy()
+
+// An id as a key: `n:7` for a number, `s:abc` for a string, "" for neither.
+private ref []char8 key_of(json.Value id):
+    ref []char8 k
+    try i64 n = id.int() else:
+        try []const char8 t = id.text() else: return k
+        syntax.put(&k, "s:")
+        syntax.put(&k, t)
+        return k
+    syntax.put(&k, "n:")
+    syntax.put_num(&k, n)
+    return k
+
+private i64 listed(^Server s, []const char8 key):
+    for i in 0..<#len(s.cancelled):
+        []const char8 c = s.cancelled[i]
+        if c == key: return i
+    return -1
+
+// A `$/cancelRequest` taken: its request was answered before it (messages
+// are taken in order), so all that is left is to drop its id.
+private void forget(^Server s, json.Value id):
+    ref []char8 k = key_of(id)
+    []const char8 ks = k
+    i64 i = listed(s, ks)
+    #delete(k)
+    if i < 0: return
+    #delete(s.cancelled[i])
+    i64 last = #len(s.cancelled) - 1
+    s.cancelled[i] = s.cancelled[last]
+    #truncate(s.cancelled, last)
+
+// Whether a cancel for request `id` is already in, read ahead.
+private bool cancelled(^Server s, json.Value id):
+    _ = read_ahead(s)
+    scan(s)
+    ref []char8 k = key_of(id)
+    []const char8 ks = k
+    bool gone = listed(s, ks) >= 0
+    #delete(k)
+    return gone
+
+// The requests answered past `initialize` and `shutdown`; any other is
+// `MethodNotFound`.
+private bool serves([]const char8 method):
+    return method == "textDocument/formatting" || method == "textDocument/documentSymbol" || method == "textDocument/foldingRange" || method == "textDocument/hover" || method == "textDocument/definition" || method == "textDocument/completion" || method == "textDocument/references" || method == "textDocument/documentHighlight" || method == "textDocument/rename" || method == "textDocument/prepareRename" || method == "textDocument/signatureHelp" || method == "workspace/symbol" || method == "textDocument/codeAction" || method == "dado/page" || method == "dado/declarations" || method == "dado/collections" || method == "dado/stats"
+
+private void unknown(json.Value id, []const char8 method):
+    ref []char8 why = #format("dado-lsp does not answer ", method)
+    []const char8 ws = why
+    refuse(id, METHOD_NOT_FOUND, ws)
+    #delete(why)
+
+// An error reply.
+private void refuse(json.Value id, i64 code, []const char8 message):
+    json.Writer w = json.writer()
+    w.object()
+    w.key("jsonrpc")
+    w.text("2.0")
+    w.key("id")
+    w.value(id)
+    w.key("error")
+    w.object()
+    w.key("code")
+    w.int(code)
+    w.key("message")
+    w.text(message)
+    w.end_object()
+    done(&w)
+
+// ── a run ──
+
+// A check of `uri`'s diagnostics begins: stopped at once if an edit or a
+// close of it is already read ahead.
+private void begin_check(^Server s, []const char8 uri):
+    #delete(s.run_uri)
+    s.run_uri = copy(uri)
+    s.stopped = false
+    s.checks += 1
+    s.run_began = time.instant()
+    _ = read_ahead(s)
+    scan(s)
+
+// The check ends: true when it was stopped. Its progress, if it showed one,
+// ends with it.
+private bool end_check(^Server s):
+    bool gone = s.stopped
+    if s.progress_on: progress(s, false)
+    #delete(s.run_uri)
+    s.stopped = false
+    return gone
+
+// Whether `ask` waits on: false once the run is stopped, or the compiler has
+// said nothing for `STALL` ms since `quiet`. A check past `SLOW` shows its
+// progress.
+bool waiting(^Server s, time.Instant quiet):
+    if read_ahead(s): scan(s)
+    serve_ahead(s)
+    if s.stopped: return false
+    if #len(s.run_uri) > 0 && s.can_progress && !s.progress_on && time.as_milliseconds(time.elapsed(s.run_began)) >= SLOW:
+        progress(s, true)
+    return time.as_milliseconds(time.elapsed(quiet)) < STALL
+
+// While a check runs, the messages at the head of the input that need no
+// compiler are taken and answered in order: the requests the server answers
+// itself (outline, folding, formatting, workspace symbols, stats), those the
+// last finished check can answer (`ide_ready`), and the edits of other
+// documents. The first message that needs the compiler, or touches the
+// document being checked, ends it: it and all after it wait for the run.
+private void serve_ahead(^Server s):
+    if #len(s.run_uri) == 0 || s.serving: return
+    s.serving = true
+    for !s.stopped:
+        []const char8 all = s.input.buf
+        []const char8 have = all[s.input.at..<#len(all)]
+        i64 at = 0
+        i64 n = 0
+        i64 skip = 0
+        if !framed(have, &at, &n, &skip):
+            if skip > 0:
+                s.input.at += skip
+                continue
+            break
+        []const char8 body = have[at..<at + n]
+        if !answerable_now(s, body): break
+        // A copy: answering may read more input, which moves the buffer.
+        ref []char8 mine
+        mine = #append(mine, ..body)
+        s.input.at += at + n
+        bool was = s.stopped
+        []const char8 mb = mine
+        handle(s, mb)
+        s.stopped = was
+        #delete(mine)
+    s.serving = false
+
+private bool answerable_now(^Server s, []const char8 body):
+    try json.Document doc = json.parse_text(body) else: return false
+    json.Value root = doc.root()
+    []const char8 method = text_at(root, "method", "", "")
+    json.Value params = member(root, "params")
+    []const char8 u = text_at(params, "textDocument", "uri", "")
+    bool yes = false
+    if root.has("id"):
+        yes = method == "dado/stats"
+        // The rest only once a check has ended for the file: the first one is
+        // answered before anything else, as it always was.
+        if method == "textDocument/documentSymbol" || method == "textDocument/foldingRange" || method == "textDocument/formatting": yes = ide_kept(s, u)
+        if method == "workspace/symbol": yes = #len(s.ides) > 0
+        if !yes: yes = ide_ready(s, method, u)
+    else if method == "textDocument/didChange":
+        []const char8 run = s.run_uri
+        yes = u != run
+    doc.destroy()
+    return yes
+
+// `$/progress` for the check in flight: a token made for it and `begin`, or
+// `end`.
+private void progress(^Server s, bool begin):
+    if begin:
+        s.progress_n += 1
+        s.progress_on = true
+        json.Writer c = outgoing(s, "window/workDoneProgress/create")
+        c.object()
+        c.key("token")
+        progress_token(&c, s.progress_n)
+        c.end_object()
+        done(&c)
+    else: s.progress_on = false
+    json.Writer w = notice("$/progress")
+    w.object()
+    w.key("token")
+    progress_token(&w, s.progress_n)
+    w.key("value")
+    w.object()
+    w.key("kind")
+    w.text("begin" if begin else "end")
+    if begin:
+        []const char8 u = s.run_uri
+        w.key("title")
+        w.text("Checking")
+        w.key("message")
+        w.text(u[strings.last_index_of(u, '/') + 1..<#len(u)])
+    w.end_object()
+    w.end_object()
+    done(&w)
+
+private void progress_token(^json.Writer w, i64 n):
+    ref []char8 t
+    syntax.put(&t, "dado/check/")
+    syntax.put_num(&t, n)
+    w.text(t)
+    #delete(t)
+
+// ── the server's own messages ──
+
+// A request of the server's own, `{"jsonrpc":"2.0","id":"dado/N","method":…,
+// "params":` left open; `s.out_n` is its N.
+private json.Writer outgoing(^Server s, []const char8 method):
+    s.out_n += 1
+    ref []char8 id
+    syntax.put(&id, "dado/")
+    syntax.put_num(&id, s.out_n)
+    json.Writer w = json.writer()
+    w.object()
+    w.key("jsonrpc")
+    w.text("2.0")
+    w.key("id")
+    w.text(id)
+    w.key("method")
+    w.text(method)
+    w.key("params")
+    #delete(id)
+    return w
+
+// A notification's head, `params` left open.
+private json.Writer notice([]const char8 method):
+    json.Writer w = json.writer()
+    w.object()
+    w.key("jsonrpc")
+    w.text("2.0")
+    w.key("method")
+    w.text(method)
+    w.key("params")
+    return w
+
+// What `initialize`'s capabilities say the client can do.
+private void capable(^Server s, json.Value caps):
+    json.Value ws = member(caps, "workspace")
+    if caps.has("workspace"):
+        s.can_pull = flag_on(member(ws, "configuration"))
+        if ws.has("didChangeWatchedFiles"):
+            s.can_watch = flag_on(member(member(ws, "didChangeWatchedFiles"), "dynamicRegistration"))
+    if caps.has("window"):
+        s.can_progress = flag_on(member(member(caps, "window"), "workDoneProgress"))
+
+// `initialized`: the file watchers registered, and the settings asked for,
+// when the client can do each.
+private void started(^Server s):
+    if s.can_watch:
+        json.Writer w = outgoing(s, "client/registerCapability")
+        w.object()
+        w.key("registrations")
+        w.array()
+        w.object()
+        w.key("id")
+        w.text("dado/watch")
+        w.key("method")
+        w.text("workspace/didChangeWatchedFiles")
+        w.key("registerOptions")
+        w.object()
+        w.key("watchers")
+        w.array()
+        for g in WATCHED:
+            w.object()
+            w.key("globPattern")
+            w.text(g)
+            w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        done(&w)
+    if s.can_pull: pull(s)
+
+// `workspace/configuration` for the `dado` section; `answered` takes it.
+private void pull(^Server s):
+    json.Writer w = outgoing(s, "workspace/configuration")
+    w.object()
+    w.key("items")
+    w.array()
+    w.object()
+    w.key("section")
+    w.text("dado")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    done(&w)
+    #delete(s.config_pending)
+    syntax.put(&s.config_pending, "s:dado/")
+    syntax.put_num(&s.config_pending, s.out_n)
+
+// `workspace/didChangeConfiguration`: the settings asked for again when the
+// client answers that, else taken from the notification (`{"dado": {…}}`).
+private void reconfigure(^Server s, json.Value params):
+    if s.can_pull:
+        pull(s)
+        return
+    json.Value set = member(params, "settings")
+    if set.has("dado"): set = member(set, "dado")
+    settle(s, set)
+
+// An answer to one of the server's requests: only the configuration's is
+// read (a registration or a progress token answers nothing to act on).
+private void answered(^Server s, json.Value root):
+    ref []char8 k = key_of(id_of(root))
+    []const char8 ks = k
+    []const char8 want = s.config_pending
+    bool ours = #len(want) > 0 && ks == want
+    #delete(k)
+    if !ours: return
+    #delete(s.config_pending)
+    try json.Value items = root.get("result") else: return
+    try json.Value first = items.at(0) else: return
+    settle(s, first)
+
+// The settings `v` holds, taken (`showWarnings`; `compilerPath` when it names
+// one); every open document checked again when one changed what a check says.
+private void settle(^Server s, json.Value v):
+    bool again = false
+    i64 idle = 0
+    if idle_setting(v, &idle): s.idle_ms = idle_clamp(idle)
+    if v.has("showWarnings"):
+        bool on = flag_on(member(v, "showWarnings"))
+        if on != s.show_warnings:
+            s.show_warnings = on
+            again = true
+    []const char8 c = text_at(v, "compilerPath", "", "")
+    []const char8 was = s.configured
+    if #len(c) > 0 && c != was:
+        #delete(s.configured)
+        s.configured = copy(c)
+        #delete(s.comp.path)
+        #delete(s.comp.collections)
+        s.comp.found = false
+        again = true
+    if !again: return
+    owe_all(s)
+    for i in 0..<#len(s.dirty): s.edit_at[i] = now_ms(s) - s.idle_ms
+    pay(s)
+
+// `dado.lsp.idleDelayMs` as the section `v` holds it, nested (`lsp` →
+// `idleDelayMs`), dotted or bare; false when it says nothing of it.
+private bool idle_setting(json.Value v, ^i64 ms):
+    if v.has("lsp") && member(v, "lsp").has("idleDelayMs"):
+        ms^ = number(member(member(v, "lsp"), "idleDelayMs"))
+        return true
+    if v.has("lsp.idleDelayMs"):
+        ms^ = number(member(v, "lsp.idleDelayMs"))
+        return true
+    if v.has("idleDelayMs"):
+        ms^ = number(member(v, "idleDelayMs"))
+        return true
+    return false
+
+// Every open document owes a check, a quiet period from now (its buffer still
+// stands in for its file).
+private void owe_all(^Server s):
+    for i in 0..<#len(s.dirty):
+        s.dirty[i] = true
+        s.edit_at[i] = now_ms(s)

@@ -1,0 +1,1038 @@
+// Path offsetting: upstream's `ClipperOffset` (clipper.offset.h/.cpp at the baseline),
+// with `InflatePaths(PathsD, …)` (clipper.h) as its D form.
+//
+// The shape (it may differ from upstream's; the behaviour may not):
+//
+//   * `Offsetter` is the state of one `ClipperOffset` run, in scratch: the group's paths
+//     after `StripDuplicates`, the normals, the member variables upstream's methods share
+//     (`group_delta_`, `steps_per_rad_`, `end_type_`, …; they are **stateful** across the
+//     paths of a group, and some of that state is behaviour: Q-1 and Q-2 below), and the
+//     raw solution, one flat run of points and ends.
+//   * Upstream's `path_out` is not a separate run: each join writes straight into the
+//     raw solution, and `solution->emplace_back(path_out)` is `close_path`.
+//   * The raw solution is then unioned through the engine (`offset_union_into`), exactly
+//     as upstream's `ExecuteInternal` does with a `Clipper64`.
+//
+// Every floating-point expression keeps upstream's operation order:
+// `pt.x + norm.x * delta` is `f64(pt.x) + (norm.x * delta)`, `2 * PI / steps` is
+// `(2.0 * PI) / steps`, and so on. Point64 built from doubles rounds half away from zero
+// (`round_to_i64`, upstream's `Point64(double, double)`).
+//
+// Upstream quirks that are behaviour, and are kept (UPSTREAM):
+//   Q-1  `end_type_` is set once per group; a two-point path in a Joined group sets it to
+//        Round or Square and nothing restores it, so every later path of that group is
+//        offset as an open path.
+//   Q-2  a single point under a round join, with per-vertex deltas, uses `steps_per_rad_`
+//        as it stands (computed for the internal delta 1.0, or by the last round join),
+//        not one computed for its own delta.
+// Upstream's defect U-1 (an empty path with a non-polygon end type reads `path[0]` or
+// `norms[0]` of an empty vector) is not reproduced: an empty path offsets to nothing, for
+// every end type, as it already does for Polygon (UPSTREAM).
+package clipper2
+
+import "core:math"
+import "core:runtime"
+
+// ── the public types ────────────────────────────────────────────────────────
+
+// `OffsetOptions`: `ClipperOffset`'s constructor parameters, with upstream's defaults
+// in `OFFSET_DEFAULTS`: `miter_limit` 2.0 (a miter join longer than `miter_limit ×
+// delta` is squared off), `arc_tolerance` 0.0 (the largest distance a round join's
+// chords may stray from the true arc; 0 means `|delta| / 500`), `preserve_collinear`
+// false and `reverse_solution` false (as `boolean`'s, for the union that cleans the
+// offset up).
+type OffsetOptions: (f64 miter_limit, f64 arc_tolerance, bool preserve_collinear, bool reverse_solution)
+
+// `OFFSET_DEFAULTS`: upstream's defaults, `(2.0, 0.0, false, false)`.
+const OffsetOptions OFFSET_DEFAULTS = (2.0, 0.0, false, false)
+
+// `VertexDeltas`: one delta per **input** vertex, laid out as the input view's `pts`
+// (so `deltas[i]` belongs to `paths.pts[i]`). The delta used at a vertex is its own
+// entry, whatever pass upstream's algorithm visits it in (a joined path's reverse pass
+// included). Where the input repeats a vertex, the run's first vertex is the one kept,
+// and its entry is the one used.
+distinct type VertexDeltas: []f64
+
+// `[]f64`, named so that a `VertexDeltas` can be converted to it (`[]f64(t)` does not
+// parse as a conversion).
+private type F64Run: []f64
+
+// `DeltaFn`: upstream's `DeltaCallback64` as a `(proc, data)` pair. It is called as
+// `proc(data, path, norms, curr_idx, prev_idx)` wherever upstream calls its callback,
+// with upstream's arguments: `path` is the path being offset (after duplicates are
+// stripped; on a joined path's second pass, its reverse), `norms[i]` the unit normal of
+// edge i → i+1, and `curr_idx` / `prev_idx` the vertex and the one before it (equal at
+// an open path's end caps and at a single point). It answers the delta there. The
+// indices are into that stripped (or reversed) path, not the caller's view: a caller
+// who wants "the delta of my vertex i" passes a `VertexDeltas` table, whose entries are
+// found through the stripping and the reversal. At a single point, `norms` is what the
+// previous path left (empty for the first path), as upstream's. `path` and `norms`
+// point into the offsetter's scratch and are valid only during the call.
+type DeltaFn: (f64(rawptr, []Point64, []PointD, i64, i64) proc, rawptr data)
+
+// `Delta`: how far to offset. An `f64` is one delta for everything (upstream's
+// `Execute(delta, …)`); `VertexDeltas` and `DeltaFn` vary it per vertex (upstream's
+// `Execute(DeltaCallback64, …)`, run with its internal delta of 1.0, so the sign rules
+// for reversed polygons and the round-join step count follow upstream's callback path).
+// `EdgeDeltas` gives each **edge** its own delta, moving it parallel to itself (a
+// port-only extension; see `EdgeDeltas` and offset_edges.dado).
+union Delta: (f64, VertexDeltas, DeltaFn, EdgeDeltas)
+
+// ── the offsetter's state ───────────────────────────────────────────────────
+
+// `floating_point_tolerance` and `arc_const` (clipper.offset.cpp).
+private const f64 FLOATING_POINT_TOLERANCE = 1e-12
+private const f64 ARC_CONST = 0.002
+
+// How the delta is found: one value, a per-vertex table, or a callback (and a per-edge
+// table: DM_EDGE, offset_edges.dado).
+private const u8 DM_CONST = 0
+private const u8 DM_TABLE = 1
+private const u8 DM_FN = 2
+
+// A `ClipperOffset::Group`: its paths are paths [first, last) of the offsetter's `in`
+// set, already stripped of duplicates. `has_lowest` is `lowest_path_idx.has_value()`.
+private type OffGroup: (i64 first, i64 last, JoinType join_type, EndType end_type, bool has_lowest, bool is_reversed)
+
+// One ClipperOffset run. Everything lives in the ambient (scratch) allocator.
+private type Offsetter: (
+    PathSet64 input,          // the groups' paths, stripped (upstream's `paths_in`)
+    ref []i64 src,            // per vertex of `input`: its index in the caller's view
+    ref []OffGroup groups,
+    ref []PointD norms,       // `norms`; the first `n_norms` are live
+    i64 n_norms,
+    ref []Point64 rev,        // OffsetOpenJoined's `reverse_path`; the first `n_rev` live
+    i64 n_rev,
+    PathSet64 sol,            // `*solution`, before the union
+    f64 delta,                // `delta_`
+    f64 group_delta,          // `group_delta_`
+    f64 temp_lim,             // `temp_lim_`
+    f64 steps_per_rad,        // `steps_per_rad_`
+    f64 step_sin,             // `step_sin_`
+    f64 step_cos,             // `step_cos_`
+    JoinType join_type,       // `join_type_`
+    EndType end_type,         // `end_type_`
+    f64 miter_limit,
+    f64 arc_tolerance,
+    u8 mode,                  // DM_*: `deltaCallback64_` is set when not DM_CONST
+    []f64 table,              // DM_TABLE
+    DeltaFn fn,               // DM_FN
+    []i64 cur_src,            // `src` of the path being offset
+    bool cur_rev,             // the path being offset is `rev` (a joined path's 2nd pass)
+    bool oom,
+    // the Z lane (zlane.dado's `offset_z`): with `zl` on, each join records a mark, the
+    // index of its first raw point and its z (`cur_z`, the z of the input vertex whose
+    // join it is; `zin` is the caller's z run, by the caller's vertex index, and empty is
+    // all 0); `off_expand_z` then writes `sol_z` beside `sol.pts`. So the points are
+    // written as ever: a plain offset pays one untaken branch per join, none per point
+    bool zl,
+    []i64 zin,
+    ref []i64 zmarks,
+    ref []i64 sol_z,
+    i64 cur_z,
+    // per-edge deltas of both signs (offset_edges.dado): the shrinking edges' cuts,
+    // as pieces the union takes away from `sol` (empty otherwise)
+    PathSet64 cuts,
+)
+
+// A fresh offsetter in the ambient allocator, its runs reserved for an input of `n`
+// vertices in `m` paths and a raw solution of about `raw_pts` points in `raw_paths`
+// paths (they grow past that if they must; reserving them up front spares an arena
+// the copies of growth by doubling). `false` when out of memory.
+private bool off_init(^Offsetter o, f64 miter_limit, f64 arc_tolerance, i64 n, i64 m, i64 raw_pts, i64 raw_paths):
+    o.miter_limit = miter_limit
+    o.arc_tolerance = arc_tolerance
+    o.join_type = JoinType.Bevel
+    o.end_type = EndType.Polygon
+    // each run made and reserved in turn, so that in an arena the reservation grows the
+    // arena's last allocation in place rather than copying it
+    o.input.pts = #make([]Point64, 0)
+    if o.input.pts == nil:
+        return false
+    o.input.pts = #reserve(o.input.pts, n)
+    o.input.ends = #make([]i64, 0)
+    if o.input.ends == nil:
+        return false
+    o.input.ends = #reserve(o.input.ends, m)
+    o.src = #make([]i64, 0)
+    if o.src == nil:
+        return false
+    o.src = #reserve(o.src, n)
+    o.groups = #make([]OffGroup, 0)
+    if o.groups == nil:
+        return false
+    o.groups = #reserve(o.groups, 1)
+    o.norms = #make([]PointD, 0)
+    if o.norms == nil:
+        return false
+    o.norms = #reserve(o.norms, n)
+    o.sol.pts = #make([]Point64, 0)
+    if o.sol.pts == nil:
+        return false
+    o.sol.pts = #reserve(o.sol.pts, raw_pts)
+    o.sol.ends = #make([]i64, 0)
+    if o.sol.ends == nil:
+        return false
+    o.sol.ends = #reserve(o.sol.ends, raw_paths)
+    o.rev = #make([]Point64, 0)
+    o.cuts.pts = #make([]Point64, 0)
+    o.cuts.ends = #make([]i64, 0)
+    if o.cuts.pts == nil || o.cuts.ends == nil:
+        return false
+    if o.zl:
+        o.zmarks = #make([]i64, 0)
+        if o.zmarks == nil:
+            return false
+        o.zmarks = #reserve(o.zmarks, 2 * n + 16)
+    return o.rev != nil
+
+// Frees an offsetter's runs (nothing to do in an arena, but the heap ambient needs it).
+private void off_free(^Offsetter o):
+    destroy(&o.input)
+    #delete(o.src)
+    #delete(o.groups)
+    #delete(o.norms)
+    #delete(o.rev)
+    destroy(&o.sol)
+    destroy(&o.cuts)
+
+// ── small helpers (clipper.offset.cpp's statics) ────────────────────────────
+
+// `Hypot(x, y)`: upstream's own, `sqrt(x*x + y*y)` (not libm's `hypot`).
+private f64 off_hypot(f64 x, f64 y):
+    return math.root(x * x + y * y)
+
+// `std::min(a, b)`: `(b < a) ? b : a`, so a NaN `a` wins, as upstream's does.
+private f64 std_min(f64 a, f64 b):
+    return b if b < a else a
+
+// `GetUnitNormal(pt1, pt2)`: the unit normal of the edge pt1 → pt2 (to its right in
+// Cartesian axes), (0, 0) for a zero-length edge.
+private PointD get_unit_normal(Point64 pt1, Point64 pt2):
+    if pt1 == pt2:
+        return (0.0, 0.0)
+    f64 dx = f64(pt2.x - pt1.x)
+    f64 dy = f64(pt2.y - pt1.y)
+    f64 inverse_hypot = 1.0 / off_hypot(dx, dy)
+    dx = dx * inverse_hypot
+    dy = dy * inverse_hypot
+    return (dy, -dx)
+
+// `NormalizeVector(vec)`: (0, 0) when its length is below 0.001.
+private PointD normalize_vector(PointD vec):
+    f64 h = off_hypot(vec.x, vec.y)
+    if math.abs(h) < 0.001:
+        return (0.0, 0.0)
+    f64 inverse_hypot = 1.0 / h
+    return (vec.x * inverse_hypot, vec.y * inverse_hypot)
+
+// `GetAvgUnitVector(vec1, vec2)`.
+private PointD get_avg_unit_vector(PointD vec1, PointD vec2):
+    return normalize_vector((vec1.x + vec2.x, vec1.y + vec2.y))
+
+// `GetPerpendic(pt, norm, delta)`: a Point64 from doubles, so rounded.
+private Point64 get_perpendic(Point64 pt, PointD norm, f64 delta):
+    return (round_to_i64(f64(pt.x) + norm.x * delta), round_to_i64(f64(pt.y) + norm.y * delta))
+
+// `GetPerpendicD(pt, norm, delta)`.
+private PointD get_perpendic_d(Point64 pt, PointD norm, f64 delta):
+    return (f64(pt.x) + norm.x * delta, f64(pt.y) + norm.y * delta)
+
+// `static_cast<size_t>(x)` as gcc 13 compiles it for x86-64 at -O2: `comisd 2^63; jae
+// fixup; cvttsd2si`. NaN is unordered, so the `jae` is not taken and NaN converts
+// directly, to `cvttsd2si(NaN)` = 2^63 (the fix-up branch would
+// give 0). x is a ceiling or a product of a step count: NaN for a NaN delta, never
+// negative otherwise.
+private u64 to_usize(f64 x):
+    if x >= 9223372036854775808.0:
+        return u64(to_i64(x - 9223372036854775808.0)) ~ 9223372036854775808
+    return u64(to_i64(x))
+
+// libstdc++'s `vector<Point64>::max_size()`, PTRDIFF_MAX / 16: `reserve` past it throws
+// `std::length_error`.
+private const u64 PATH_MAX_SIZE = 576460752303423487
+
+// ── writing the raw solution ────────────────────────────────────────────────
+
+// `path_out.emplace_back(pt)`.
+private void emit(^Offsetter o, Point64 pt):
+    o.sol.pts = #append(o.sol.pts, pt)
+
+// The Z lane: the raw points from here on have z `z` (until the next mark).
+private void z_mark(^Offsetter o, i64 z):
+    o.zmarks = #append(o.zmarks, #len(o.sol.pts))
+    o.zmarks = #append(o.zmarks, z)
+
+// The Z lane: `sol_z`, one z per raw point, from the marks (a point before any mark has
+// z 0). `false` when out of memory.
+private bool off_expand_z(^Offsetter o):
+    o.sol_z = #make([]i64, #len(o.sol.pts))
+    if o.sol_z == nil:
+        return false
+    i64 m = 0
+    i64 nm = #len(o.zmarks) / 2
+    i64 z = 0
+    for k in 0..<#len(o.sol.pts):
+        for m < nm && o.zmarks[2 * m] <= k:
+            z = o.zmarks[2 * m + 1]
+            m += 1
+        o.sol_z[k] = z
+    return true
+
+// The Z lane: `cur_z` becomes the z of vertex j of the path being offset (through the
+// reversal of a joined path's second pass and the stripping of duplicates).
+private void set_cur_z(^Offsetter o, []Point64 path, i64 j):
+    if !o.zl:
+        return
+    if #len(o.zin) == 0:
+        o.cur_z = 0
+        z_mark(o, 0)
+        return
+    i64 idx = #len(path) - 1 - j if o.cur_rev else j
+    o.cur_z = o.zin[o.cur_src[idx]]
+    z_mark(o, o.cur_z)
+
+// `path_out.emplace_back(x, y)` from doubles (and `emplace_back(PointD)`): each
+// coordinate rounded half away from zero.
+private void emit_d(^Offsetter o, f64 x, f64 y):
+    emit(o, (round_to_i64(x), round_to_i64(y)))
+
+// `solution->emplace_back(path_out)`: closes the path written since the last close.
+private void close_path(^Offsetter o):
+    o.sol.ends = #append(o.sol.ends, #len(o.sol.pts))
+
+// Sets norms[i] (i <= n_norms), growing the run only past its high-water mark.
+private void set_norm(^Offsetter o, i64 i, PointD v):
+    if i < #len(o.norms):
+        o.norms[i] = v
+    else:
+        o.norms = #append(o.norms, v)
+
+// ── the delta at a vertex ───────────────────────────────────────────────────
+
+// `deltaCallback64_(path, norms, curr_idx, prev_idx)`. Only called when `mode` is not
+// DM_CONST. A table answers the entry of the input vertex that `curr_idx` is (through
+// the reversal on a joined path's second pass, and the stripping of duplicates).
+private f64 delta_at(^Offsetter o, []Point64 path, i64 curr_idx, i64 prev_idx):
+    if o.mode == DM_TABLE:
+        i64 idx = curr_idx
+        if o.cur_rev:
+            idx = #len(path) - 1 - curr_idx
+        return o.table[o.cur_src[idx]]
+    []PointD norms = o.norms[..<o.n_norms]
+    return o.fn.proc(o.fn.data, path, norms, curr_idx, prev_idx)
+
+// ── the joins ───────────────────────────────────────────────────────────────
+
+// `ClipperOffset::DoBevel`.
+private void do_bevel(^Offsetter o, []Point64 path, i64 j, i64 k):
+    PointD pt1
+    PointD pt2
+    if j == k:
+        f64 abs_delta = math.abs(o.group_delta)
+        pt1 = (f64(path[j].x) - abs_delta * o.norms[j].x, f64(path[j].y) - abs_delta * o.norms[j].y)
+        pt2 = (f64(path[j].x) + abs_delta * o.norms[j].x, f64(path[j].y) + abs_delta * o.norms[j].y)
+    else:
+        pt1 = (f64(path[j].x) + o.group_delta * o.norms[k].x, f64(path[j].y) + o.group_delta * o.norms[k].y)
+        pt2 = (f64(path[j].x) + o.group_delta * o.norms[j].x, f64(path[j].y) + o.group_delta * o.norms[j].y)
+    emit_d(o, pt1.x, pt1.y)
+    emit_d(o, pt2.x, pt2.y)
+
+// `ClipperOffset::DoSquare`.
+private void do_square(^Offsetter o, []Point64 path, i64 j, i64 k):
+    PointD vec
+    if j == k:
+        vec = (o.norms[j].y, -o.norms[j].x)
+    else:
+        vec = get_avg_unit_vector((-o.norms[k].y, o.norms[k].x), (o.norms[j].y, -o.norms[j].x))
+    f64 abs_delta = math.abs(o.group_delta)
+    // now offset the original vertex delta units along unit vector
+    PointD ptq = (f64(path[j].x), f64(path[j].y))
+    ptq = translate_point_d(ptq, abs_delta * vec.x, abs_delta * vec.y)
+    // get perpendicular vertices
+    PointD pt1 = translate_point_d(ptq, o.group_delta * vec.y, o.group_delta * -vec.x)
+    PointD pt2 = translate_point_d(ptq, o.group_delta * -vec.y, o.group_delta * vec.x)
+    // get 2 vertices along one edge offset
+    PointD pt3 = get_perpendic_d(path[k], o.norms[k], o.group_delta)
+    if j == k:
+        PointD pt4 = (pt3.x + vec.x * o.group_delta, pt3.y + vec.y * o.group_delta)
+        (i32 how, PointD ip) = line_intersect_how_d(pt1, pt2, pt3, pt4)
+        bool hit = how != LI_PARALLEL
+        PointD pt = ip if hit else ptq
+        if o.zl && how == LI_HIT:
+            z_mark(o, 0) // the Z lane: GetLineIntersectPt's computed point has z 0 (Q-3)
+        // get the second intersect point through reflection
+        PointD r = reflect_point(pt, ptq)
+        emit_d(o, r.x, r.y)
+        emit_d(o, pt.x, pt.y)
+    else:
+        PointD pt4 = get_perpendic_d(path[j], o.norms[k], o.group_delta)
+        (i32 how, PointD ip) = line_intersect_how_d(pt1, pt2, pt3, pt4)
+        bool hit = how != LI_PARALLEL
+        PointD pt = ip if hit else ptq
+        if o.zl && how == LI_HIT:
+            z_mark(o, 0) // as above
+        emit_d(o, pt.x, pt.y)
+        // get the second intersect point through reflection
+        PointD r = reflect_point(pt, ptq)
+        emit_d(o, r.x, r.y)
+    if o.zl:
+        z_mark(o, o.cur_z) // the join's own z again, for any point after
+
+// `ClipperOffset::DoMiter`.
+private void do_miter(^Offsetter o, []Point64 path, i64 j, i64 k, f64 cos_a):
+    f64 q = o.group_delta / (cos_a + 1.0)
+    emit_d(o, f64(path[j].x) + (o.norms[k].x + o.norms[j].x) * q, f64(path[j].y) + (o.norms[k].y + o.norms[j].y) * q)
+
+// The step count and rotation of a round join or end for `|delta|` = `abs_delta`
+// (DoGroupOffset's, and DoRound's under a callback): sets `step_sin`, `step_cos` and
+// `steps_per_rad`, with `step_sin` negated when `group_delta` is negative.
+private void set_round_steps(^Offsetter o, f64 abs_delta):
+    f64 arc_tol = abs_delta * ARC_CONST
+    if o.arc_tolerance > FLOATING_POINT_TOLERANCE:
+        arc_tol = std_min(abs_delta, o.arc_tolerance)
+    f64 steps_per_360 = std_min(PI / math.arccosine(1.0 - arc_tol / abs_delta), abs_delta * PI)
+    o.step_sin = math.sine(2.0 * PI / steps_per_360)
+    o.step_cos = math.cosine(2.0 * PI / steps_per_360)
+    if o.group_delta < 0.0:
+        o.step_sin = -o.step_sin
+    o.steps_per_rad = steps_per_360 / (2.0 * PI)
+
+// `ClipperOffset::DoRound`.
+private void do_round(^Offsetter o, []Point64 path, i64 j, i64 k, f64 angle):
+    if o.mode != DM_CONST:
+        // when the delta varies, the steps are recomputed at *every* vertex
+        set_round_steps(o, math.abs(o.group_delta))
+    Point64 pt = path[j]
+    PointD offset_vec = (o.norms[k].x * o.group_delta, o.norms[k].y * o.group_delta)
+    if j == k:
+        offset_vec = (-offset_vec.x, -offset_vec.y)
+    emit_d(o, f64(pt.x) + offset_vec.x, f64(pt.y) + offset_vec.y)
+    i32 steps = to_i32(math.up(o.steps_per_rad * math.abs(angle)))
+    i32 i = 1
+    for i < steps && !o.oom:
+        offset_vec = (offset_vec.x * o.step_cos - o.step_sin * offset_vec.y, offset_vec.x * o.step_sin + offset_vec.y * o.step_cos)
+        emit_d(o, f64(pt.x) + offset_vec.x, f64(pt.y) + offset_vec.y)
+        i += 1
+    emit(o, get_perpendic(path[j], o.norms[j], o.group_delta))
+
+// `ClipperOffset::OffsetPoint`: the join at vertex j, whose previous vertex is k.
+private void offset_point(^Offsetter o, OffGroup g, []Point64 path, i64 j, i64 k):
+    if path[j] == path[k]:
+        return
+    set_cur_z(o, path, j)
+    f64 sin_a = cross_vec(o.norms[j], o.norms[k])
+    f64 cos_a = dot_vec(o.norms[j], o.norms[k])
+    if sin_a > 1.0:
+        sin_a = 1.0
+    else if sin_a < -1.0:
+        sin_a = -1.0
+    if o.mode != DM_CONST:
+        o.group_delta = delta_at(o, path, j, k)
+        if g.is_reversed:
+            o.group_delta = -o.group_delta
+    if math.abs(o.group_delta) <= FLOATING_POINT_TOLERANCE:
+        emit(o, path[j])
+        return
+    if cos_a > -0.999 && sin_a * o.group_delta < 0.0:
+        // concave: three points whose negative regions the union removes
+        emit(o, get_perpendic(path[j], o.norms[k], o.group_delta))
+        emit(o, path[j])
+        emit(o, get_perpendic(path[j], o.norms[j], o.group_delta))
+    else if cos_a > 0.999 && o.join_type != JoinType.Round:
+        // almost straight: less than 2.5 degrees
+        do_miter(o, path, j, k, cos_a)
+    else if o.join_type == JoinType.Miter:
+        // miter unless the angle is sharp enough to pass the miter limit
+        if cos_a > o.temp_lim - 1.0:
+            do_miter(o, path, j, k, cos_a)
+        else:
+            do_square(o, path, j, k)
+    else if o.join_type == JoinType.Round:
+        do_round(o, path, j, k, math.angle(sin_a, cos_a))
+    else if o.join_type == JoinType.Bevel:
+        do_bevel(o, path, j, k)
+    else:
+        do_square(o, path, j, k)
+
+// ── the paths ───────────────────────────────────────────────────────────────
+
+// `ClipperOffset::BuildNormals`.
+private void build_normals(^Offsetter o, []Point64 path):
+    o.n_norms = 0
+    i64 n = #len(path)
+    if n == 0:
+        return
+    for i in 0..<(n - 1):
+        set_norm(o, i, get_unit_normal(path[i], path[i + 1]))
+    set_norm(o, n - 1, get_unit_normal(path[n - 1], path[0]))
+    o.n_norms = n
+
+// `ClipperOffset::OffsetPolygon`.
+private void offset_polygon(^Offsetter o, OffGroup g, []Point64 path):
+    i64 n = #len(path)
+    i64 k = n - 1
+    for j in 0..<n:
+        offset_point(o, g, path, j, k)
+        k = j
+    close_path(o)
+
+// `ClipperOffset::OffsetOpenJoined`: the path as a polygon, then its reverse with the
+// normals reversed, rotated by one and negated.
+private void offset_open_joined(^Offsetter o, OffGroup g, []Point64 path):
+    offset_polygon(o, g, path)
+    i64 n = #len(path)
+    for i in 0..<n:
+        if i < #len(o.rev):
+            o.rev[i] = path[n - 1 - i]
+        else:
+            o.rev = #append(o.rev, path[n - 1 - i])
+    // std::reverse(norms); norms.emplace_back(norms[0]); norms.erase(norms.begin())
+    i64 m = o.n_norms
+    for i in 0..<(m / 2):
+        PointD t = o.norms[i]
+        o.norms[i] = o.norms[m - 1 - i]
+        o.norms[m - 1 - i] = t
+    PointD first = o.norms[0]
+    for i in 0..<(m - 1):
+        o.norms[i] = o.norms[i + 1]
+    o.norms[m - 1] = first
+    // NegatePath(norms)
+    for i in 0..<m:
+        o.norms[i] = (-o.norms[i].x, -o.norms[i].y)
+    []Point64 reverse_path = o.rev[..<n]
+    o.cur_rev = true
+    offset_polygon(o, g, reverse_path)
+    o.cur_rev = false
+
+// One end cap of an open path, at vertex j (`DoBevel`/`DoRound`/`DoSquare` with k = j),
+// or the vertex itself when the delta is zero.
+private void offset_cap(^Offsetter o, []Point64 path, i64 j):
+    set_cur_z(o, path, j)
+    if math.abs(o.group_delta) <= FLOATING_POINT_TOLERANCE:
+        emit(o, path[j])
+    else if o.end_type == EndType.Butt:
+        do_bevel(o, path, j, j)
+    else if o.end_type == EndType.Round:
+        do_round(o, path, j, j, PI)
+    else:
+        do_square(o, path, j, j)
+
+// `ClipperOffset::OffsetOpenPath`: the start cap, the left side going forward, the end
+// cap, and the other side coming back.
+private void offset_open_path(^Offsetter o, OffGroup g, []Point64 path):
+    // the line start cap
+    if o.mode != DM_CONST:
+        o.group_delta = delta_at(o, path, 0, 0)
+    offset_cap(o, path, 0)
+    i64 high_i = #len(path) - 1
+    // the left side going forward
+    for j in 1..<high_i:
+        offset_point(o, g, path, j, j - 1)
+    // reverse the normals
+    i64 i = high_i
+    for i > 0:
+        o.norms[i] = (-o.norms[i - 1].x, -o.norms[i - 1].y)
+        i -= 1
+    o.norms[0] = o.norms[high_i]
+    // the line end cap
+    if o.mode != DM_CONST:
+        o.group_delta = delta_at(o, path, high_i, high_i)
+    offset_cap(o, path, high_i)
+    i64 j = high_i - 1
+    for j > 0:
+        offset_point(o, g, path, j, j + 1)
+        j -= 1
+    close_path(o)
+
+// A single point (upstream's `pathLen == 1` branch): a circle under a round join,
+// else a square, of the delta's size; nothing when the delta is below 1.
+private void offset_single_point(^Offsetter o, OffGroup g, []Point64 path, f64 abs_delta_in):
+    f64 abs_delta = abs_delta_in
+    if o.mode != DM_CONST:
+        o.group_delta = delta_at(o, path, 0, 0)
+        if g.is_reversed:
+            o.group_delta = -o.group_delta
+        abs_delta = math.abs(o.group_delta)
+    if o.group_delta < 1.0:
+        return
+    Point64 pt = path[0]
+    set_cur_z(o, path, 0)
+    if g.join_type == JoinType.Round:
+        f64 radius = abs_delta
+        u64 steps = 0
+        if o.steps_per_rad > 0.0:
+            steps = to_usize(math.up(o.steps_per_rad * 2.0 * PI))
+        ellipse(o, pt, radius, radius, steps)
+    else:
+        i64 d = i64(to_i32(math.up(abs_delta)))
+        emit(o, (pt.x - d, pt.y - d))
+        emit(o, (pt.x + d, pt.y - d))
+        emit(o, (pt.x + d, pt.y + d))
+        emit(o, (pt.x - d, pt.y + d))
+    close_path(o)
+
+// `Ellipse(center, radius_x, radius_y, steps)` (clipper.h), written into the solution.
+private void ellipse(^Offsetter o, Point64 center, f64 radius_x, f64 radius_y_in, u64 steps_in):
+    if radius_x <= 0.0:
+        return
+    f64 radius_y = radius_y_in
+    if radius_y <= 0.0:
+        radius_y = radius_x
+    u64 steps = steps_in
+    if steps <= 2:
+        steps = to_usize(PI * math.root((radius_x + radius_y) / 2.0))
+    if steps > PATH_MAX_SIZE:
+        // upstream's `result.reserve(steps)` throws length_error (a NaN delta's 2^63
+        // steps); the port fails as for any allocation it cannot make
+        o.oom = true
+        return
+    f64 si = math.sine(2.0 * PI / f64(steps))
+    f64 co = math.cosine(2.0 * PI / f64(steps))
+    f64 dx = co
+    f64 dy = si
+    emit_d(o, f64(center.x) + radius_x, f64(center.y))
+    u64 i = 1
+    for i < steps && !o.oom:
+        emit_d(o, f64(center.x) + radius_x * dx, f64(center.y) + radius_y * dy)
+        f64 x = dx * co - dy * si
+        dy = dy * co + dx * si
+        dx = x
+        i += 1
+
+// `ClipperOffset::DoGroupOffset`.
+private void do_group_offset(^Offsetter o, OffGroup g):
+    if g.end_type == EndType.Polygon:
+        // a straight path (2 points) can also be 'polygon' offset, its ends as 180° joins
+        if !g.has_lowest:
+            o.delta = math.abs(o.delta)
+        o.group_delta = -o.delta if g.is_reversed else o.delta
+    else:
+        o.group_delta = math.abs(o.delta)
+    f64 abs_delta = math.abs(o.group_delta)
+    o.join_type = g.join_type
+    o.end_type = g.end_type
+    if g.join_type == JoinType.Round || g.end_type == EndType.Round:
+        set_round_steps(o, abs_delta)
+    Paths64 input = paths_of(o.input)
+    for pi in g.first..<g.last:
+        []Point64 p = path(input, pi)
+        i64 path_len = #len(p)
+        o.cur_src = o.src[path_start(input, pi)..<input.ends[pi]]
+        if path_len == 0:
+            // U-1: upstream reads path[0] (or norms[0]) of an empty path here and
+            // crashes, for every end type but Polygon, where it offsets to an empty
+            // path. The port offsets it to nothing, for every end type.
+            continue
+        if path_len == 1:
+            offset_single_point(o, g, p, abs_delta)
+            continue
+        if path_len == 2 && g.end_type == EndType.Joined:
+            // Q-1: set once, never restored for the rest of the group
+            o.end_type = EndType.Round if g.join_type == JoinType.Round else EndType.Square
+        build_normals(o, p)
+        if o.end_type == EndType.Polygon:
+            offset_polygon(o, g, p)
+        else if o.end_type == EndType.Joined:
+            offset_open_joined(o, g, p)
+        else:
+            offset_open_path(o, g, p)
+        if o.oom:
+            return
+
+// ── groups ──────────────────────────────────────────────────────────────────
+
+// `GetLowestClosedPathInfo(paths, idx, is_neg_area)` over the group's paths: the path
+// holding the bottom-most (then left-most) vertex among paths of nonzero area, and
+// whether its area is negative.
+private (bool has, bool is_neg_area) lowest_closed_path_info(Paths64 input, i64 first, i64 last):
+    bool has = false
+    bool is_neg_area = false
+    Point64 bot_pt = (I64_MAX, I64_MIN)
+    for i in first..<last:
+        []Point64 p = path(input, i)
+        f64 a = MAX_DBL
+        for pt in p:
+            if pt.y < bot_pt.y || (pt.y == bot_pt.y && pt.x >= bot_pt.x):
+                continue
+            if a == MAX_DBL:
+                a = path_area(p)
+                if a == 0.0:
+                    break // an invalid closed path
+                is_neg_area = a < 0.0
+            has = true
+            bot_pt = pt
+    return (has, is_neg_area)
+
+// `ClipperOffset::AddPaths(paths, jt, et)`, which makes a `Group`: each path copied,
+// with `StripDuplicates(p, is_joined)`. Adds no group for a view with no paths.
+private void off_add_paths(^Offsetter o, Paths64 paths, JoinType jt, EndType et):
+    if count(paths) == 0:
+        return
+    bool is_joined = et == EndType.Polygon || et == EndType.Joined
+    i64 first = #len(o.input.ends)
+    for i in 0..<count(paths):
+        []Point64 p = path(paths, i)
+        i64 start = path_start(paths, i)
+        i64 n = #len(p)
+        // std::unique keeps p[i] exactly when it differs from p[i - 1]; then a closed
+        // path drops its last kept vertex when it equals the first (once is enough:
+        // consecutive kept vertices differ).
+        i64 kept = 0
+        for q, idx in p:
+            if idx > 0 && q == p[idx - 1]:
+                continue
+            kept += 1
+        i64 last_start = n
+        if is_joined && kept > 1 && p[n - 1] == p[0]:
+            // the last kept vertex is the start of p's final run of equal vertices
+            last_start = n - 1
+            for last_start > 0 && p[last_start - 1] == p[n - 1]:
+                last_start -= 1
+        for q, idx in p:
+            if idx >= last_start:
+                break
+            if idx > 0 && q == p[idx - 1]:
+                continue
+            o.input.pts = #append(o.input.pts, q)
+            o.src = #append(o.src, start + idx)
+        o.input.ends = #append(o.input.ends, #len(o.input.pts))
+    i64 last = #len(o.input.ends)
+    OffGroup g = (first, last, jt, et, false, false)
+    if et == EndType.Polygon:
+        // the lowermost path must be an outer path; if it is negative, the group is
+        // 'reversed' (its delta negated) rather than every path reversed
+        (bool has, bool neg) = lowest_closed_path_info(paths_of(o.input), first, last)
+        g.has_lowest = has
+        g.is_reversed = has && neg
+    o.groups = #append(o.groups, g)
+
+// `ClipperOffset::ExecuteInternal` up to the union: the raw solution in `o.sol`.
+// Answers `paths_reversed` (`CheckReverseOrientation`).
+private bool off_execute(^Offsetter o, f64 delta):
+    if #len(o.groups) == 0:
+        return false
+    if math.abs(delta) < 0.5:
+        // the offset is insignificant: the (stripped) input itself
+        for g in o.groups:
+            for pi in g.first..<g.last:
+                if o.zl:
+                    // the Z lane: each vertex keeps its own z
+                    Paths64 inp = paths_of(o.input)
+                    i64 at = #len(o.sol.pts)
+                    for k in path_start(inp, pi)..<inp.ends[pi]:
+                        i64 zk = 0 if #len(o.zin) == 0 else o.zin[o.src[k]]
+                        o.zmarks = #append(o.zmarks, at + k - path_start(inp, pi))
+                        o.zmarks = #append(o.zmarks, zk)
+                if !add_path(&o.sol, path(paths_of(o.input), pi)):
+                    o.oom = true
+                    return false
+    else:
+        o.temp_lim = 2.0 if o.miter_limit <= 1.0 else 2.0 / (o.miter_limit * o.miter_limit)
+        o.delta = delta
+        for g in o.groups:
+            do_group_offset(o, g)
+            if o.oom:
+                return false
+    for g in o.groups:
+        if g.end_type == EndType.Polygon:
+            return g.is_reversed
+    return false
+
+// ── the union ───────────────────────────────────────────────────────────────
+
+// The clean-up union upstream runs on the raw solution: `Clipper64` with
+// `PreserveCollinear(pc)`, `ReverseSolution(rs != paths_reversed)`, the solution as
+// subjects, and `Union` with `Negative` when the paths are reversed, else `Positive`.
+private FillRule offset_fill_rule(bool paths_reversed):
+    return FillRule.Negative if paths_reversed else FillRule.Positive
+
+// The union of the raw solution `raw`, appended to `res` (or, when `tree` is not nil,
+// to `tree`) within their capacity, through the engine's internal API (`boolean_fill`,
+// `boolean_tree_fill`: a nested frame of its own, whose spill is hoisted into this one).
+// A union of closed subjects writes no open path, so its open set is an empty one that
+// is never written. With `cuts` (per-edge deltas of both signs) it is the
+// difference raw − cuts, under the same fill rule: one engine run.
+private (i32 code, Fill need) offset_union_fill(^PathSet64 res, ^PolyTree64 tree, Paths64 raw, Paths64 cuts, bool paths_reversed, OffsetOptions opts):
+    if count(raw) == 0:
+        return (0, fill_fixed())
+    FillRule fr = offset_fill_rule(paths_reversed)
+    bool rs = opts.reverse_solution != paths_reversed
+    ClipType ct = ClipType.Difference if count(cuts) > 0 else ClipType.Union
+    Paths64 none
+    PathSet64 no_open
+    if tree != nil:
+        (i32 tcode, Fill tn, Fill _) = boolean_tree_fill(tree, &no_open, ct, fr, raw, none, cuts, opts.preserve_collinear, rs)
+        return (tcode, tn)
+    (i32 code, Fill cn, Fill _) = boolean_fill(res, &no_open, ct, fr, raw, none, cuts, opts.preserve_collinear, rs)
+    return (code, cn)
+
+// The same union into `out`, a set in the frame's own scratch that may grow (the D
+// form scales it into its result afterwards): the engine run directly, with a growable
+// fill. Answers 0, E_UNDEFINED or E_OUT_OF_MEMORY.
+private i32 offset_union_growable(^PathSet64 out, Paths64 raw, Paths64 cuts, bool paths_reversed, OffsetOptions opts):
+    Plain lane
+    if count(raw) == 0:
+        return 0
+    Engine E
+    if !engine_init(&E, lane):
+        return E_OUT_OF_MEMORY
+    Paths64 none
+    PathSet64 no_open
+    Fill g = fill_growable()
+    Fill h = fill_fixed()
+    bool rs = opts.reverse_solution != paths_reversed
+    ClipType ct = ClipType.Difference if count(cuts) > 0 else ClipType.Union
+    if engine_execute(&E, ct, offset_fill_rule(paths_reversed), raw, none, cuts, opts.preserve_collinear, rs, false, false):
+        build_paths64(&E, lane, out, &g, &no_open, &h)
+    return engine_code(&E)
+
+// ── running it ──────────────────────────────────────────────────────────────
+
+// Sets the offsetter's delta source; answers the `Execute` delta (1.0 under a callback,
+// as upstream's `Execute(DeltaCallback64, …)`), or a nonzero code for a table of the
+// wrong length or a nil callback.
+private (f64 exec_delta, i32 code) off_set_delta(^Offsetter o, Delta d, Paths64 paths):
+    switch d:
+        case f64 x:
+            o.mode = DM_CONST
+            return (x, 0)
+        case VertexDeltas t:
+            if #len(t) != #len(paths.pts):
+                return (0.0, E_UNDEFINED)
+            o.mode = DM_TABLE
+            o.table = F64Run(t)
+            return (1.0, 0)
+        case DeltaFn f:
+            if f.proc == nil:
+                return (0.0, E_UNDEFINED)
+            o.mode = DM_FN
+            o.fn = f
+            return (1.0, 0)
+        case EdgeDeltas t:
+            // offset_edges.dado: the `Execute` delta is the largest |entry|
+            o.mode = DM_EDGE
+            o.table = F64Run(t)
+            return edge_table_top(o.table)
+
+// The raw offset of `paths` into `o.sol`, in the ambient (scratch) allocator: 0 or a
+// code, and whether the paths are reversed (the union's orientation).
+private (i32 code, bool paths_reversed) offset_raw(^Offsetter o, Paths64 paths, Delta d, JoinType jt, EndType et, OffsetOptions opts):
+    (i64 raw_pts, i64 raw_paths) = est_raw(paths.ends, d, jt, et, opts.arc_tolerance)
+    if !off_init(o, opts.miter_limit, opts.arc_tolerance, #len(paths.pts), count(paths), raw_pts, raw_paths):
+        return (E_OUT_OF_MEMORY, false)
+    (f64 exec_delta, i32 code) = off_set_delta(o, d, paths)
+    if code != 0:
+        return (code, false)
+    if o.mode == DM_EDGE && !edge_table_fits(o.table, paths, et):
+        return (E_UNDEFINED, false)
+    off_add_paths(o, paths, jt, et)
+    if o.oom:
+        return (E_OUT_OF_MEMORY, false)
+    bool paths_reversed = edge_execute(o, paths, exec_delta) if o.mode == DM_EDGE else off_execute(o, exec_delta)
+    if o.oom:
+        return (E_OUT_OF_MEMORY, false)
+    return (0, paths_reversed)
+
+// One offset, all of it in a scratch frame of its own: the raw solution, then its union
+// appended to `res` (or `tree`) within their capacity, and the union's spill handed out
+// of this frame in turn. Answers 0 or a code, and the fill.
+private (i32 code, Fill fill) offset_fill(^PathSet64 res, ^PolyTree64 tree, Paths64 paths, Delta d, JoinType jt, EndType et, OffsetOptions opts):
+    (i32 code, Fill f) = offset_run(res, tree, paths, d, jt, et, opts) using runtime.enter_temp()
+    Fill none = fill_fixed()
+    if !close_fill_frame(&f, &none) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, f)
+
+private (i32 code, Fill fill) offset_run(^PathSet64 res, ^PolyTree64 tree, Paths64 paths, Delta d, JoinType jt, EndType et, OffsetOptions opts):
+    Offsetter o
+    (i32 code, bool paths_reversed) = offset_raw(&o, paths, d, jt, et, opts)
+    if code != 0:
+        return (code, fill_fixed())
+    return offset_union_fill(res, tree, paths_of(o.sol), paths_of(o.cuts), paths_reversed, opts)
+
+// ── reservation estimates ───────────────────────────────────────────────────
+
+// The steps of a whole circle of radius `abs_delta` (DoGroupOffset's `steps_per_360`),
+// for an estimate only: at most 4096 (a spill covers the rest), and 64 where the delta
+// is unknown (a callback).
+private i64 est_steps_360(f64 abs_delta, f64 arc_tolerance):
+    if !(abs_delta > 0.0):
+        return 0
+    f64 arc_tol = abs_delta * ARC_CONST
+    if arc_tolerance > FLOATING_POINT_TOLERANCE:
+        arc_tol = std_min(abs_delta, arc_tolerance)
+    f64 s = std_min(PI / math.arccosine(1.0 - arc_tol / abs_delta), abs_delta * PI)
+    if !(s < 4096.0):
+        return 4096
+    return i64(s) + 1
+
+// The raw solution's size, about: every vertex gives at most three raw points but at
+// a round join (twice over for an open or joined path, whose both sides are offset),
+// and a path that can turn through a round arc adds about a whole circle
+// (`est_circles`). The paths are given by their `ends`.
+private (i64 pts, i64 paths) est_raw([]i64 ends, Delta d, JoinType jt, EndType et, f64 arc_tolerance):
+    i64 m = #len(ends)
+    if m == 0 || ends[m - 1] == 0:
+        return (0, 0)
+    i64 n = ends[m - 1]
+    i64 sides = 1 if et == EndType.Polygon else 2
+    i64 steps = 0
+    i64 circles = est_circles(ends, jt, et)
+    if circles > 0:
+        steps = 64
+        switch d:
+            case f64 x:
+                steps = est_steps_360(math.abs(x), arc_tolerance)
+            case VertexDeltas t:
+                f64 top = 0.0
+                for v in t:
+                    if math.abs(v) > top:
+                        top = math.abs(v)
+                steps = est_steps_360(top, arc_tolerance)
+            case DeltaFn _:
+                pass
+            case EdgeDeltas t:
+                f64 top = 0.0
+                for v in t:
+                    if math.abs(v) > top:
+                        top = math.abs(v)
+                steps = est_steps_360(top, arc_tolerance)
+    return (sides * (3 * n + 4 * m + circles * steps), sides * m)
+
+// How many of the paths get about a circle of round arcs (C5-3): a single point under a
+// round join (its circle); two points under round ends, or under a round join when
+// they are offset as a polygon or joined (two 180° joins); more under round ends or a
+// round join (a simple polygon turns once; a path that turns more is spilled). The
+// rest have no round arc at all, so a small path with square ends is not charged a
+// circle it never draws.
+private i64 est_circles([]i64 ends, JoinType jt, EndType et):
+    bool rj = jt == JoinType.Round
+    bool re = et == EndType.Round
+    if !rj && !re:
+        return 0
+    bool two = re || (rj && (et == EndType.Polygon || et == EndType.Joined))
+    i64 circles = 0
+    i64 start = 0
+    for e in ends:
+        i64 k = e - start
+        start = e
+        if k == 1:
+            if rj:
+                circles += 1
+        else if k == 2:
+            if two:
+                circles += 1
+        else if k > 2:
+            circles += 1
+    return circles
+
+// What an offset's result is reserved at: OFFSET_EST times the raw solution's size.
+// The union that cleans the raw offset up usually removes more than it adds, but a
+// self-intersecting input gains a vertex per crossing; what does not fit is spilled
+// and handed out (result.dado). 4x was chosen when an overflow still cost a whole second
+// offset and union: then 1x left a redo on 11% of the everyday and soak offsets.
+// Now an overflow costs a copy of the part that did not fit, and a reservation costs
+// its zeroing, so 1x: on soak's offsets 1.24x/1.22x the oracle (gcc/clang) at 4x and
+// 1.23x/1.23x at 1x, everyday 1.16x/1.15x and 1.15x/1.14x.
+private (i64 pts, i64 paths) est_offset([]i64 ends, Delta d, JoinType jt, EndType et, f64 arc_tolerance):
+    (i64 raw_pts, i64 raw_paths) = est_raw(ends, d, jt, et, arc_tolerance)
+    if raw_pts == 0:
+        return (0, 0)
+    i64 pts = OFFSET_EST * raw_pts + 64
+    return (pts, est_paths(raw_paths, pts, 4))
+
+private const i64 OFFSET_EST = 1
+
+// `new_set(P, pts, paths)` with each run made and reserved in turn, so that in an
+// arena each reservation grows the last allocation in place instead of copying it
+// (new_set makes both runs first). In the caller's ambient, before any frame.
+private !(ref []P, ref []i64) reserved_set(type P, i64 pts, i64 paths):
+    (ref []P, ref []i64) s
+    s[0] = #make([]P, 0)
+    if s[0] == nil:
+        #delete(s[0])
+        fail E_OUT_OF_MEMORY
+    s[0] = #reserve(s[0], pts)
+    s[1] = #make([]i64, 0)
+    if s[1] == nil:
+        #delete(s[0])
+        #delete(s[1])
+        fail E_OUT_OF_MEMORY
+    s[1] = #reserve(s[1], paths)
+    return s
+
+// ── the entry points ────────────────────────────────────────────────────────
+
+// `paths.offset(delta, join_type, end_type, opts = OFFSET_DEFAULTS)`, a method of
+// `Paths64` (`PathsD` has the real form, below): upstream's
+// `ClipperOffset(opts…)`, `AddPaths(paths, join_type, end_type)`, `Execute(delta,
+// solution)`. Every path of `paths` is offset in one group. A positive delta grows
+// polygons and a negative one shrinks them (a polygon group whose lowest path is
+// clockwise is offset the other way, as upstream does); open paths (`end_type` other
+// than `Polygon`) always grow by `|delta|`. The raw offset is cleaned up by a union
+// (`Positive`, or `Negative` for a reversed group), so the result is upstream's
+// exactly. A `|delta|` below 0.5 answers the input itself, cleaned by that union.
+// Two upstream quirks are kept, being its behaviour: after a two-point path in a
+// `Joined` group, the rest of the group is offset as open paths, with round (round
+// join) or square ends (Q-1); and under a per-vertex `Delta`, a single point with a
+// round join is drawn with the step count of the last round join, or of delta 1.0
+// (Q-2). An empty path offsets to nothing, for every end type (upstream crashes on
+// it under the open ones, U-1).
+// Fails only with `E_OUT_OF_MEMORY` (and `E_UNDEFINED` where the union's `Execute`
+// would answer false). The result is made in the caller's ambient allocator.
+private !PathSet64 offset(Paths64 paths, f64 delta, JoinType join_type, EndType end_type, OffsetOptions opts = OFFSET_DEFAULTS):
+    try PathSet64 res = offset_with(paths, Delta(delta), join_type, end_type, opts)
+    return res
+
+// `paths.offset_with(delta, join_type, end_type, opts = OFFSET_DEFAULTS)`: `offset`
+// with a `Delta`: one value, or per vertex (`VertexDeltas`, `DeltaFn`), which is
+// upstream's `Execute(DeltaCallback64, solution)`, or per edge (`EdgeDeltas`, the
+// port's own: each edge moves parallel to itself by its entry; the sign rules are
+// upstream's, per entry; see offset_edges.dado for every join). Fails also with
+// `E_UNDEFINED` for a `VertexDeltas` whose length is not the input's vertex count, an
+// `EdgeDeltas` whose length is not the input's edge count under `end_type` or with an
+// entry that is not finite, or a nil `DeltaFn`.
+private !PathSet64 offset_with(Paths64 paths, Delta delta, JoinType join_type, EndType end_type, OffsetOptions opts = OFFSET_DEFAULTS):
+    (i64 np, i64 nn) = est_offset(paths.ends, delta, join_type, end_type, opts.arc_tolerance)
+    try PathSet64 res = reserved_set(Point64, np, nn)
+    owner_frame()
+    (i32 code, Fill f) = offset_fill(&res, nil, paths, delta, join_type, end_type, opts)
+    bool drew = false
+    if code == 0:
+        code = take_spill(&res, &f, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy(&res)
+        fail code
+    return res
+
+// `paths.offset_tree(delta, join_type, end_type, opts = OFFSET_DEFAULTS)`: `offset`
+// with upstream's polytree output, `Execute(delta, PolyTree64&)`.
+private !PolyTree64 offset_tree(Paths64 paths, f64 delta, JoinType join_type, EndType end_type, OffsetOptions opts = OFFSET_DEFAULTS):
+    try PolyTree64 res = offset_tree_with(paths, Delta(delta), join_type, end_type, opts)
+    return res
+
+// `paths.offset_tree_with(delta, join_type, end_type, opts = OFFSET_DEFAULTS)`:
+// `offset_tree` with a `Delta` (as `offset_with`): per-vertex and per-edge deltas with
+// polytree output. Upstream has no `Execute(DeltaCallback64, PolyTree64&)`; with an
+// `f64` this is exactly `offset_tree`. Fails as `offset_with`.
+private !PolyTree64 offset_tree_with(Paths64 paths, Delta d, JoinType join_type, EndType end_type, OffsetOptions opts = OFFSET_DEFAULTS):
+    (i64 np, i64 nn) = est_offset(paths.ends, d, join_type, end_type, opts.arc_tolerance)
+    try PathSet64 polys = reserved_set(Point64, np, nn)
+    ref []PolyNode nodes = #make([]PolyNode, 0)
+    PolyTree64 res = (polys, nodes)
+    if nodes == nil:
+        destroy_tree(&res)
+        fail E_OUT_OF_MEMORY
+    res.nodes = #reserve(res.nodes, nn)
+    owner_frame()
+    (i32 code, Fill f) = offset_fill(&res.polys, &res, paths, d, join_type, end_type, opts)
+    bool drew = false
+    if code == 0:
+        code = take_spill_tree(&res, &f, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy_tree(&res)
+        fail code
+    return res

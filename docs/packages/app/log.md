@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.6 -->
-<!-- commit 4de070662e29 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:log
 
 app:log — thread-safe logging from any worker, flushed at the barrier.
@@ -67,11 +67,11 @@ the next person does not have to rediscover them:
 17 declarations, 10 public.
 
 * `const i32 RING_CAP = 64`
-* `void trace(string8 tag, string8 msg, i32 worker = 0)`
-* `void debug(string8 tag, string8 msg, i32 worker = 0)`
-* `void info (string8 tag, string8 msg, i32 worker = 0)`
-* `void warn (string8 tag, string8 msg, i32 worker = 0)`
-* `void error(string8 tag, string8 msg, i32 worker = 0)`
+* `void trace([]const char8 tag, []const char8 msg, i32 worker = 0)`
+* `void debug([]const char8 tag, []const char8 msg, i32 worker = 0)`
+* `void info ([]const char8 tag, []const char8 msg, i32 worker = 0)`
+* `void warn ([]const char8 tag, []const char8 msg, i32 worker = 0)`
+* `void error([]const char8 tag, []const char8 msg, i32 worker = 0)`
 * `i32 dropped(i32 worker)` — How many records this worker has dropped since its last flush — a sign a…
 * `const i32 MAX_SINKS = 8`
 * `void add_sink(corelog.Sink s)` — Register another sink. A no-op past `MAX_SINKS` — eight is more than any…

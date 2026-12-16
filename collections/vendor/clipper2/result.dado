@@ -1,0 +1,385 @@
+// The result rule: every entry point reserves its
+// result in the caller's ambient, does its work in a scratch frame, and writes the result
+// **only within the reserved capacity** while that frame is open: the caller's allocator
+// may draw from the scratch (it may be the scratch itself, or an arena over it), and
+// growth made inside the frame would be rolled back with it. What does not fit is **spilled** into the frame's own scratch, and handed out of
+// the frame without a second run:
+//
+//   1. A fill writes into its target within capacity (`fill_point`, `fill_end`,
+//      `fill_path`, `fill_node`). The first write that does not fit starts the spill:
+//      from then on everything goes, in order, to runs of the frame's own.
+//   2. The fill function's frame closes with `close_fill_frame`: the spill is packed into
+//      one run, the frame's last allocation, and **hoisted** out of the frame
+//      (`runtime.close_temp_hoisting`): the frame's work is rolled back and the packed
+//      spill moves down to where the frame began. A fill function nested in another's
+//      frame hands the spill on the same way (offset → its union).
+//   3. The owner (the entry point that reserved the result) opens a frame of its own
+//      first (`owner_frame`), so a hoisted spill lands there. It grows the result to the
+//      exact need and appends the spill (`take_spill`), reading `runtime.temp_allocs()`
+//      across the growth, and closes its frame (`close_owner_frame`): rolled back, so
+//      nothing is left behind, unless the growth drew memory from the scratch. Then the
+//      growth lies in that frame, above the spill, and the frame is kept
+//      (`runtime.close_temp_keep`): the caller's frame holds the result and the spill
+//      below it, which is no larger than what overflowed.
+//
+// A fill into a growable target (`fill_growable()`: a run in the frame's own scratch)
+// just appends.
+//
+// **Strict aliasing.** A spill stores points as `Point64` bit patterns: a `PointD`'s
+// bits are read through a `cunion` (`bits_of`, `from_bits`), which C allows, and a `Point64` run is then moved as words by `core:mem/arena`, `uint64_t` over
+// `int64_t`, which C allows too. No `f64` is ever read through an integer.
+package clipper2
+
+import "core:runtime"
+
+// A fill in progress. `over` says the target is full: from then on every write goes to
+// the spill, in order. `base` is the target's point count when the spill began (a
+// spilled path end is an index into the final result, `base` plus the spilled points
+// before it). `depth` is the scratch depth the spill was begun at, which is the frame it
+// must be packed in. After `close_fill_frame`, `blob` is where the packed spill is (its
+// `n_pts` points, then `n_ends` ends as `(end, 0)`, then `n_nodes` nodes as
+// `(parent, is_hole)`, starting at element `at`), and the spill runs are gone.
+//
+// **The Z lane.** A fill with a z target (`zt`, a z run beside the target's points; nil
+// for a plain fill) takes each point's z with it (`fill_pz`): into the z run while both
+// runs have room, else into `sp_z`, which is packed after the nodes as `(z, 0)`, and
+// appended to the z run by `take_spill`. A plain fill never touches any of it.
+private type Fill: (
+    bool over,
+    bool grow,
+    i64 base,
+    u64 depth,
+    ref []Point64 sp_pts,
+    ref []i64 sp_ends,
+    ref []PolyNode sp_nodes,
+    SpillWords blob,
+    i64 at,
+    i64 n_pts,
+    i64 n_ends,
+    i64 n_nodes,
+    ^ref []i64 zt,
+    ref []i64 sp_z,
+    i64 n_z,
+)
+
+// A pointer that windows a packed spill as its `i64` coordinates (element `k` of the
+// spill is words `2k` and `2k + 1`).
+private type SpillWords: ^i64
+
+// The words of `f`'s packed spill.
+private []i64 spill_words(^Fill f):
+    return f.blob[2 * f.at..<2 * (f.at + f.n_pts + f.n_ends + f.n_nodes + f.n_z)]
+
+// A fill into a result in the caller's allocator: capacity only, then a spill.
+private Fill fill_fixed():
+    Fill f
+    return f
+
+// A fill into a run of the frame's own (scratch) memory, which may grow.
+private Fill fill_growable():
+    Fill f
+    f.grow = true
+    return f
+
+// `fill_fixed` with a z target: `zt` is the z run beside the target set's points (the
+// Z lane); nil makes a plain fill.
+private Fill fill_fixed_z(^ref []i64 zt):
+    Fill f
+    f.zt = zt
+    return f
+
+// `fill_growable` with a z target.
+private Fill fill_growable_z(^ref []i64 zt):
+    Fill f
+    f.grow = true
+    f.zt = zt
+    return f
+
+// Whether the fill has output not yet in its target (spilled, packed or not).
+private bool fill_spilled(Fill f):
+    return f.over
+
+// Starts the spill: the target is full at `base` points. The spill's runs start with
+// room for as much again (what overflows an estimate is usually of its order), so a
+// large spill is not grown by doubling, each step a copy in the arena.
+private bool spill_begin(^Fill f, i64 base):
+    f.over = true
+    f.base = base
+    f.depth = runtime.temp_depth()
+    f.sp_pts = #make([]Point64, 0)
+    bool ok = f.sp_pts != nil
+    if ok:
+        f.sp_pts = #reserve(f.sp_pts, base + 64)
+    f.sp_ends = #make([]i64, 0)
+    ok = ok && f.sp_ends != nil
+    if ok:
+        f.sp_ends = #reserve(f.sp_ends, base / 8 + 16)
+    f.sp_nodes = #make([]PolyNode, 0)
+    ok = ok && f.sp_nodes != nil
+    if f.zt != nil:
+        f.sp_z = #make([]i64, 0)
+        ok = ok && f.sp_z != nil
+        if ok:
+            f.sp_z = #reserve(f.sp_z, base + 64)
+    return ok
+
+// A point's 16 bytes as a `Point64` (the same bits for a `Point64`).
+private Point64 bits_of($P pt):
+    return pt.spill_bits()
+
+// The point whose bits `q` holds (`bits_of`'s inverse).
+private void from_bits(^$P out, Point64 q):
+    out.set_spill_bits(q)
+
+// Appends a vertex to the path being built. `false` only when out of memory: a
+// spill whose runs could not be made.
+private bool fill_point(^(ref []$P, ref []i64) s, ^Fill f, P pt):
+    if f.grow:
+        s^[0] = #append(s^[0], pt)
+        return true
+    if !f.over:
+        if #len(s^[0]) < #cap(s^[0]):
+            s^[0] = #append(s^[0], pt) // within capacity: never calls the allocator
+            return true
+        if !spill_begin(f, #len(s^[0])):
+            return false
+    #assert(runtime.temp_depth() == f.depth, "a spill grows only in the frame it began in")
+    f.sp_pts = #append(f.sp_pts, bits_of(pt))
+    return true
+
+// `fill_point` with the point's z, for a fill with a z target (else `fill_point`): the
+// point and its z go together, to the target while both runs have room, else both to
+// the spill, so the z run stays in step with the points.
+private bool fill_pz(^PathSet64 s, ^Fill f, Point64 pt, i64 z):
+    if f.zt == nil:
+        return fill_point(s, f, pt)
+    if f.grow:
+        s^.pts = #append(s^.pts, pt)
+        f.zt^ = #append(f.zt^, z)
+        return true
+    if !f.over:
+        if #len(s^.pts) < #cap(s^.pts) && #len(f.zt^) < #cap(f.zt^):
+            s^.pts = #append(s^.pts, pt) // within capacity: never calls the allocator
+            f.zt^ = #append(f.zt^, z)
+            return true
+        if !spill_begin(f, #len(s^.pts)):
+            return false
+    #assert(runtime.temp_depth() == f.depth, "a spill grows only in the frame it began in")
+    f.sp_pts = #append(f.sp_pts, bits_of(pt))
+    f.sp_z = #append(f.sp_z, z)
+    return true
+
+// A whole path and its z run (as `fill_path`, through `fill_pz`).
+private bool fill_path_z(^PathSet64 s, ^Fill f, []Point64 pts, []i64 zs):
+    for q, i in pts:
+        if !fill_pz(s, f, q, zs[i]):
+            return false
+    return fill_end(s, f)
+
+// Closes the path being built. As `fill_point`.
+private bool fill_end(^(ref []$P, ref []i64) s, ^Fill f):
+    if f.grow:
+        s^[1] = #append(s^[1], #len(s^[0]))
+        return true
+    if !f.over:
+        if #len(s^[1]) < #cap(s^[1]):
+            s^[1] = #append(s^[1], #len(s^[0]))
+            return true
+        if !spill_begin(f, #len(s^[0])):
+            return false
+    #assert(runtime.temp_depth() == f.depth, "a spill grows only in the frame it began in")
+    f.sp_ends = #append(f.sp_ends, f.base + #len(f.sp_pts))
+    return true
+
+// A whole path. As `fill_point`.
+private bool fill_path(^(ref []$P, ref []i64) s, ^Fill f, []P pts):
+    for q in pts:
+        if !fill_point(s, f, q):
+            return false
+    return fill_end(s, f)
+
+// A polytree node, beside the path `fill_end` just closed (a tree has one node per
+// path, in path order). As `fill_point`.
+private bool fill_node(^((ref []$P, ref []i64), ref []PolyNode) t, ^Fill f, PolyNode n):
+    if f.grow:
+        t^[1] = #append(t^[1], n)
+        return true
+    if !f.over:
+        if #len(t^[1]) < #cap(t^[1]):
+            t^[1] = #append(t^[1], n)
+            return true
+        if !spill_begin(f, #len(t^[0][0])):
+            return false
+    #assert(runtime.temp_depth() == f.depth, "a spill grows only in the frame it began in")
+    f.sp_nodes = #append(f.sp_nodes, n)
+    return true
+
+// ── a fill function's frame ─────────────────────────────────────────────────
+
+// How many `Point64`s a fill's spill packs into.
+private i64 spill_len(^Fill f):
+    return #len(f.sp_pts) + #len(f.sp_ends) + #len(f.sp_nodes) + #len(f.sp_z)
+
+// Packs `f`'s spill into `blob` from element `at`, and forgets its runs.
+private void spill_pack(^Fill f, []Point64 blob, i64 at):
+    i64 k = at
+    for q in f.sp_pts:
+        blob[k] = q
+        k += 1
+    for e in f.sp_ends:
+        blob[k] = (e, 0)
+        k += 1
+    for n in f.sp_nodes:
+        blob[k] = (i64(n.parent), 1 if n.is_hole else 0)
+        k += 1
+    for z in f.sp_z:
+        blob[k] = (z, 0)
+        k += 1
+    f.at = at
+    f.n_pts = #len(f.sp_pts)
+    f.n_ends = #len(f.sp_ends)
+    f.n_nodes = #len(f.sp_nodes)
+    f.n_z = #len(f.sp_z)
+
+// Closes the frame a fill function opened (`enter_temp`), handing out whatever its
+// fills `a` and `b` spilled: packed into one run, the frame's last allocation, and
+// hoisted out of the frame (`runtime.close_temp_hoisting`), so the frame's work is
+// rolled back and the spill lies at the top of the enclosing frame; each fill's `blob`
+// says where. A spill packed by a fill function nested in this frame (its blob is this
+// frame's last allocation) is hoisted on in the same way. `false` when out of memory
+// (the frame is closed and the spill lost; the fill function answers E_OUT_OF_MEMORY).
+private bool close_fill_frame(^Fill a, ^Fill b):
+    bool fresh = (a.over && a.blob == nil) || (b.over && b.blob == nil)
+    SpillWords old = a.blob if a.blob != nil else b.blob
+    #assert(!(fresh && old != nil), "a frame both spilled and received a spill")
+    if !fresh && old == nil:
+        _ = runtime.close_temp()
+        return true
+    i64 total = 0
+    if fresh:
+        #assert(runtime.temp_depth() == (a.depth if a.over else b.depth), "a spill is packed in the frame it began in")
+        total = spill_len(a) + spill_len(b)
+        ref []Point64 packed = #make([]Point64, total, runtime.temp())
+        if packed == nil:
+            _ = runtime.close_temp()
+            return false
+        []Point64 blob = packed
+        i64 wa = spill_len(a)
+        if a.over:
+            spill_pack(a, blob, 0)
+        if b.over:
+            spill_pack(b, blob, wa)
+        old = &blob[0].x
+    else:
+        total = spill_total(a, b)
+    SpillWords moved = SpillWords(runtime.close_temp_hoisting(rawptr(old), u64(total) * #size(Point64)))
+    #assert(moved != nil, "a packed spill is its frame's last allocation")
+    if a.over:
+        a.blob = moved
+    if b.over:
+        b.blob = moved
+    return true
+
+// The elements a packed spill of `a` and `b` holds.
+private i64 spill_total(^Fill a, ^Fill b):
+    i64 n = 0
+    if a.over:
+        n = a.at + a.n_pts + a.n_ends + a.n_nodes + a.n_z
+    if b.over && b.at + b.n_pts + b.n_ends + b.n_nodes + b.n_z > n:
+        n = b.at + b.n_pts + b.n_ends + b.n_nodes + b.n_z
+    return n
+
+// ── the owner's frame ───────────────────────────────────────────────────────
+
+// Opens the owner's frame (the one a fill function's spill is hoisted into), leaving
+// the ambient as it is: the owner's result stays in the caller's allocator.
+private void owner_frame():
+    _ = runtime.enter_temp()
+
+// Grows `s` to hold the spill `f` holds (packed and hoisted into the owner's frame),
+// and appends it: `s` then holds the whole output, in order. Sets `drew` when the
+// growth drew memory from the scratch. Answers 0.
+private i32 take_spill(^(ref []$P, ref []i64) s, ^Fill f, ^bool drew):
+    if !f.over:
+        return 0
+    #assert(f.blob != nil, "a spill is packed before it is taken")
+    u64 before = runtime.temp_allocs()
+    s^[0] = #reserve(s^[0], #len(s^[0]) + f.n_pts)
+    s^[1] = #reserve(s^[1], #len(s^[1]) + f.n_ends)
+    if f.zt != nil:
+        f.zt^ = #reserve(f.zt^, #len(f.zt^) + f.n_z)
+    if runtime.temp_allocs() != before:
+        drew^ = true
+    []i64 w = spill_words(f)
+    for i in 0..<f.n_pts:
+        P pt
+        from_bits(&pt, (w[2 * i], w[2 * i + 1]))
+        s^[0] = #append(s^[0], pt) // reserved: never fails
+    for i in 0..<f.n_ends:
+        s^[1] = #append(s^[1], w[2 * (f.n_pts + i)])
+    if f.zt != nil:
+        i64 z0 = f.n_pts + f.n_ends + f.n_nodes
+        ^ref []i64 zt = f.zt // the z target, which is not the spill's block
+        for i in 0..<f.n_z:
+            zt^ = #append(zt^, w[2 * (z0 + i)]) // reserved: never fails
+    return 0
+
+// As `take_spill`, for a polytree: its polygons and its nodes.
+private i32 take_spill_tree(^((ref []$P, ref []i64), ref []PolyNode) t, ^Fill f, ^bool drew):
+    if !f.over:
+        return 0
+    u64 before = runtime.temp_allocs()
+    t^[1] = #reserve(t^[1], #len(t^[1]) + f.n_nodes)
+    if runtime.temp_allocs() != before:
+        drew^ = true
+    i32 code = take_spill(&t^[0], f, drew)
+    if code != 0:
+        return code
+    []i64 w = spill_words(f)
+    for i in 0..<f.n_nodes:
+        i64 k = 2 * (f.n_pts + f.n_ends + i)
+        t^[1] = #append(t^[1], (i32(w[k]), w[k + 1] != 0))
+    return 0
+
+// Closes the owner's frame: rolled back, which frees a hoisted spill, unless a growth
+// drew memory from the scratch (`drew`): that growth lies in this frame, so the frame
+// is kept (`runtime.close_temp_keep`) and the caller's frame reclaims it.
+private void close_owner_frame(bool drew):
+    if drew:
+        _ = runtime.close_temp_keep()
+    else:
+        _ = runtime.close_temp()
+
+// ── reservation estimates ───────────────────────────────────────────────────
+
+// A solution's points, from its input's `n` points: `mult` times the input and a
+// margin. What does not fit is spilled and appended (above), so an estimate trades the
+// reservation's cost (zeroing it in an arena; address space on the heap) against the
+// spill's (the overflow copied three times), and no estimate costs a second run.
+private i64 est_pts(i64 n, i64 mult):
+    if n <= 0:
+        return 0
+    return mult * n + 64
+
+// The multiple a boolean reserves (`est_pts`). A solution gains a point per crossing,
+// so no multiple bounds it; what overflows is spilled. Measured over the everyday
+// corpus's boolean files in scratch frames (gcc, instructions): 1x
+// 868.8M, 4x 854.9M, 8x 844.1M, 16x 841.0M; a spill there re-zeroes arena memory, so a
+// larger reservation is slightly cheaper, but not enough to reserve 16 times the input
+// (the multiple, when an overflow cost a second run).
+private const i64 BOOLEAN_EST = 4
+
+// A solution's paths, from its input's `n_paths` and the points reserved for it
+// (`pts`): every path has at least `min_len` points, so `pts / min_len` paths use the
+// reservation up, and one input path may give many.
+private i64 est_paths(i64 n_paths, i64 pts, i64 min_len):
+    i64 a = est_grow(n_paths)
+    i64 b = pts / min_len
+    return a if a > b else b
+
+// A reservation estimate from an input size `n`: `n` plus a quarter and a margin, and
+// nothing for no input.
+private i64 est_grow(i64 n):
+    if n <= 0:
+        return 0
+    return n + n / 4 + 16

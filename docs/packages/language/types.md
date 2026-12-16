@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.9 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:types
 
@@ -7,7 +7,7 @@ Interned types: one row per distinct type, its content hash beside it.
 
 ## Declarations
 
-197 declarations, 167 public.
+200 declarations, 170 public.
 
 * `const u8 C_INT = 0`
 * `const u8 C_FLOAT = 1`
@@ -29,35 +29,38 @@ Interned types: one row per distinct type, its content hash beside it.
 * `u32 Consts.small(^self, ^Types t, i64 v)`
 * `u32 Consts.float_bits(^self, ^Types t, u64 bits)`
 * `u32 Consts.boolean(^self, ^Types t, bool v)`
-* `u32 Consts.str(^self, ^Types t, string8 written)`
+* `u32 Consts.str(^self, ^Types t, []const char8 written)`
+* `u32 Consts.text(^self, ^Types t, []const char8 written, u32 b)` — `str` of kind `b`: 0 a `STRING8`, 4 a `[]const char8` view.
 * `u32 Consts.of_type(^self, ^Types t, u32 ty)`
 * `u32 Consts.tuple(^self, ^Types t, []u32 slots)`
 * `u32 Consts.union_(^self, ^Types t, u32 at, u32 x)`
-* `u32 Consts.fn_ref(^self, ^Types t, string8 pkg, string8 name, bool in_c)`
+* `u32 Consts.fn_ref(^self, ^Types t, []const char8 pkg, []const char8 name, bool in_c)`
 * `void put_u64(^ref []char8 out, u64 n)`
 * `void display(^Types t, u32 x, ^ref []char8 out, bool by_name = false)` — `x` written out; `by_name` stops at a declared type's name.
+* `void spell(^Types t, u32 x, ^ref []char8 out)` — `x` as source writes it, what an editor shows: a declared type by its…
+* `void definition(^Types t, u32 x, ^ref []char8 out)` — A declared type's row as its declaration gives it: `Name = ` and its body,…
 * `type Hash`
 * `bool Hash.same(self, Hash o)`
 * `i32 Hash.order(self, Hash o)` — Orders hashes, for sorting by content: -1, 0 or 1.
 * `type Hasher` — A running hash. `bytes(a); bytes(b)` is `bytes(a ++ b)`; `text` and the…
 * `void Hasher.byte(^self, u8 b)`
 * `void Hasher.word(^self, u64 x)` — Eight bytes, least significant first.
-* `void Hasher.bytes(^self, string8 s)`
-* `void Hasher.text(^self, string8 s)` — Its length, then its bytes.
+* `void Hasher.bytes(^self, []const char8 s)`
+* `void Hasher.text(^self, []const char8 s)` — Its length, then its bytes.
 * `void Hasher.hash(^self, Hash h)`
 * `Hash Hasher.finish(self)`
 * `Hasher hasher(u64 seed = 0)`
-* `Hash hash_of(string8 s, u64 seed = 0)` — The hash of `s`'s bytes alone (MurmurHash3_x64_128 with `seed`).
+* `Hash hash_of([]const char8 s, u64 seed = 0)` — The hash of `s`'s bytes alone (MurmurHash3_x64_128 with `seed`).
 * `const u32 NONE = 0xFFFFFFFF`
 * `type Interner`
 * `void Interner.free(^self)`
 * `i64 Interner.count(^self)`
-* `string8 Interner.key(^self, u32 id)`
-* `u32 Interner.find(^self, string8 k)` — The handle of `k`, or `NONE`.
-* `u32 Interner.intern(^self, string8 k)`
+* `[]const char8 Interner.key(^self, u32 id)`
+* `u32 Interner.find(^self, []const char8 k)` — The handle of `k`, or `NONE`.
+* `u32 Interner.intern(^self, []const char8 k)`
 * `void put32(^ref []char8 k, u32 x)` — Key building: rows are encoded as bytes, four per `u32`.
 * `void put64(^ref []char8 k, u64 x)`
-* `u32 get32(string8 k, i64 at)`
+* `u32 get32([]const char8 k, i64 at)`
 * `type Layout`
 * `bool laid(^Types t, u32 x)` — Whether `x` has a C layout; then `size_of`, `align_of` and `offsets` answer.
 * `u64 size_of(^Types t, u32 x)`
@@ -98,7 +101,7 @@ Interned types: one row per distinct type, its content hash beside it.
 * `const u8 K_CHAR = 6`
 * `type PrimRow` — `bits` is the width (0 for `void`; a pointer's is the target's word).
 * `const [19]PrimRow PRIM = ( PrimRow("void", P_VOID, K_VOID, 0, false), PrimRow("bool", P_BOOL, K_BOOL, 8, false), PrimRow("i8", P_I8, K_SINT, 8, false), PrimRow("i16", P_I16, K_SINT, 16, false), PrimRow("i32", P_I32, K_SINT, 32, false), PrimRow("i64", P_I64, K_SINT, 64, false), PrimRow("u8", P_U8, K_UINT, 8, false), PrimRow("u16", P_U16, K_UINT, 16, false), PrimRow("u32", P_U32, K_UINT, 32, false), PrimRow("u64", P_U64, K_UINT, 64, false), PrimRow("f32", P_F32, K_FLOAT, 32, false), PrimRow("f64", P_F64, K_FLOAT, 64, false), PrimRow("rawptr", P_RAWPTR, K_PTR, 0, false), PrimRow("byte", P_U8, K_UINT, 8, false), PrimRow("int", P_I64, K_SINT, 64, true), PrimRow("float", P_F64, K_FLOAT, 64, true), PrimRow("char8", P_CHAR8, K_CHAR, 8, false), PrimRow("char16", P_CHAR16, K_CHAR, 16, false), PrimRow("char32", P_CHAR32, K_CHAR, 32, false), )`
-* `u8 prim_named(string8 s)` — The prim spelled `s`, or `PRIMS`.
+* `u8 prim_named([]const char8 s)` — The prim spelled `s`, or `PRIMS`.
 * `u8 integer_bits(u8 p)` — Integer bits of the canonical prim, 0 when it is no integer (`char` is).
 * `bool is_signed(u8 p)`
 * `bool is_numeric(u8 p)`
@@ -136,16 +139,16 @@ Interned types: one row per distinct type, its content hash beside it.
 * `const u32 F_NONE = 0`
 * `const u32 F_PLAIN = 1`
 * `const u32 F_TYPED = 2`
-* `const [4]string8 QUALS = ("const", "volatile", "restrict", "_Atomic")` — Qualifier bits, `CQual::ALL` order.
-* `const u32 STRING8 = 19` — Fixed handles, interned first by `new_types`.
-* `const u32 CSTRING = 20`
-* `const u32 TYPE = 21`
-* `const u32 STRING16 = 22`
-* `const u32 STRING32 = 23`
+* `const [4][]const char8 QUALS = ("const", "volatile", "restrict", "_Atomic")` — Qualifier bits, `CQual::ALL` order.
+* `const u32 STRING8 = 20` — Fixed handles, interned first by `new_types`: `STRING8`, `STRING16` and…
+* `const u32 CSTRING = 21`
+* `const u32 TYPE = 22`
+* `const u32 STRING16 = 24`
+* `const u32 STRING32 = 26`
 * `type Types`
 * `void Types.free(^self)`
-* `u32 Types.str(^self, string8 s)`
-* `string8 Types.text(^self, u32 s)`
+* `u32 Types.str(^self, []const char8 s)`
+* `[]const char8 Types.text(^self, u32 s)`
 * `i64 Types.count(^self)`
 * `[]u32 Types.list(^self, u32 t)`
 * `i64 Types.count_of(^self, u32 t)`
@@ -160,10 +163,10 @@ Interned types: one row per distinct type, its content hash beside it.
 * `u32 Types.func(^self, u32 ret, u32 failure, []u32 params)` — `params` with the error type first when `failure` is `F_TYPED`.
 * `[]u32 Types.params(^self, u32 f)` — A FUNC row's parameters (its error type, when typed, left out).
 * `u32 Types.error_of(^self, u32 f)` — A FUNC row's error type, or NONE.
-* `u32 Types.builtin(^self, string8 name)`
-* `u32 Types.opaque(^self, string8 name)`
-* `u32 Types.distinct_of(^self, string8 tag, u32 under)`
-* `u32 Types.named(^self, string8 pkg, string8 name)` — A declared type: one row per `(package, name)`, its body set once known.
+* `u32 Types.builtin(^self, []const char8 name)`
+* `u32 Types.opaque(^self, []const char8 name)`
+* `u32 Types.distinct_of(^self, []const char8 tag, u32 under)`
+* `u32 Types.named(^self, []const char8 pkg, []const char8 name)` — A declared type: one row per `(package, name)`, its body set once known.
 * `void Types.define(^self, u32 t, u32 body, []u32 slot_names)`
 * `[]u32 Types.slot_names(^self, u32 t)`
 * `u32 Types.resolve(^self, u32 t)` — Through declared names, qualifiers and matrices (`[R,C]T` is the…
@@ -173,6 +176,6 @@ Interned types: one row per distinct type, its content hash beside it.
 * `u32 Types.bare(^self, u32 t)`
 * `bool Types.uniform(^self, u32 t, ^u32 elem, ^i64 count)` — The element and count of a tuple of two or more equal slots.
 * `[]u32 Types.slots(^self, u32 t)` — A shape's slots through its tags: a tuple's elements (a `#soa`'s…
-* `Types new_types(u64 word = 8)` — A table with the prims, `string8`, `cstring`, `type` and the wide strings at their fixed…
+* `Types new_types(u64 word = 8)` — A table with the prims, the text runs, `cstring` and `type` at their fixed…
 * `u8 text_unit(u32 r)` — A string's unit (`P_CHAR8`, `P_CHAR16`, `P_CHAR32`) for resolved `r`, else `PRIMS`.
 * `bool is_text(u32 r)`

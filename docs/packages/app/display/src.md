@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-dev+1eb4a2567aaf.dirty -->
-<!-- commit 1eb4a2567aaf (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:display/src
 
 display/src — the private sokol substrate behind app:display.
@@ -29,7 +29,7 @@ package — chooses what sits between them.
 
 19 declarations, 5 public.
 
-* `void run(i32 width, i32 height, string8 title, i32 clipboard_bytes, i32 max_dropped_files, i32 max_dropped_path_bytes, void() ready, void(f32) frame, void(rawptr) event, void() finish)` — Open the window, install the callbacks, run sokol's frame loop until it…
+* `void run(i32 width, i32 height, []const char8 title, i32 clipboard_bytes, i32 max_dropped_files, i32 max_dropped_path_bytes, void() ready, void(f32) frame, void(const rawptr) event, void() finish)` — Open the window, install the callbacks, run sokol's frame loop until it…
 * `void set_background(f32 r, g, b, a)` — The colour the frame is cleared to each frame (0..1 per channel).
 * `bool drawing()` — True only inside the render pass (between begin_pass and end_pass).
 * `void begin_pass()` — Begin the default swapchain pass, clearing to the background colour.

@@ -1,0 +1,711 @@
+// The tokenizer: CSS Syntax 3 §3.3 (preprocessing, applied while decoding,
+// so spans stay byte offsets into the original text) and §4 (tokenization).
+package syntax
+
+import "core:strings"
+import "core:strings/parse"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+
+// Whether "non-ASCII ident code point" follows the current Editor's Draft
+// (specific ranges: U+00B7, U+00C0-U+00D6, ..., U+10000 and up) rather than
+// the older "any code point >= U+0080" that browsers still ship. With the ED
+// ranges, e.g. U+00A0 or U+00D7 is a delim token rather than part of an ident.
+const bool ED_NON_ASCII_IDENT = true
+
+// What a code point reader answers at the end of the input.
+private const i32 EOF = -1
+private const i32 REPLACEMENT = 0xFFFD
+
+private const i32 LF = 0x0A
+private const i32 TAB = 0x09
+private const i32 SPACE = 0x20
+private const i32 QUOTE = 0x22
+private const i32 APOS = 0x27
+private const i32 BACKSLASH = 0x5C
+
+// The code point at byte `p` of `s` after §3.3's preprocessing, and how many
+// bytes it takes: CR LF, CR and FF read as one LF; NUL as U+FFFD; malformed
+// UTF-8 (surrogates included) as U+FFFD, one per maximal invalid subpart (the
+// Encoding Standard's UTF-8 decoder). `(EOF, 0)` at the end.
+private (i32, i32) decode([]const char8 s, i32 p):
+    i32 n = i32(#len(s))
+    if p >= n:
+        return (EOF, 0)
+    i32 b0 = i32(u8(s[p]))
+    if b0 < 0x80:
+        if b0 == 0x0D:
+            if p + 1 < n && i32(u8(s[p + 1])) == LF:
+                return (LF, 2)
+            return (LF, 1)
+        if b0 == 0x0C:
+            return (LF, 1)
+        if b0 == 0:
+            return (REPLACEMENT, 1)
+        return (b0, 1)
+    i32 need = 0
+    i32 cp = 0
+    i32 lo = 0x80
+    i32 hi = 0xBF
+    if b0 >= 0xC2 && b0 <= 0xDF:
+        need = 1
+        cp = b0 & 0x1F
+    else if b0 >= 0xE0 && b0 <= 0xEF:
+        need = 2
+        cp = b0 & 0x0F
+        if b0 == 0xE0:
+            lo = 0xA0
+        if b0 == 0xED:
+            hi = 0x9F
+    else if b0 >= 0xF0 && b0 <= 0xF4:
+        need = 3
+        cp = b0 & 0x07
+        if b0 == 0xF0:
+            lo = 0x90
+        if b0 == 0xF4:
+            hi = 0x8F
+    else:
+        return (REPLACEMENT, 1)
+    i32 k = 1
+    for k <= need:
+        if p + k >= n:
+            return (REPLACEMENT, k)
+        i32 b = i32(u8(s[p + k]))
+        if b < lo || b > hi:
+            return (REPLACEMENT, k)
+        lo = 0x80
+        hi = 0xBF
+        cp = (cp << 6) | (b & 0x3F)
+        k += 1
+    return (cp, need + 1)
+
+// §4.2 definitions.
+private bool is_digit(i32 c):
+    return c >= 0x30 && c <= 0x39
+
+private bool is_hex(i32 c):
+    return is_digit(c) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+
+private i32 hex_value(i32 c):
+    if is_digit(c):
+        return c - 0x30
+    if c >= 0x61:
+        return c - 0x61 + 10
+    return c - 0x41 + 10
+
+private bool is_letter(i32 c):
+    return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+
+private bool is_non_ascii_ident(i32 c):
+    if !ED_NON_ASCII_IDENT:
+        return c >= 0x80
+    if c == 0xB7 || c == 0x200C || c == 0x200D || c == 0x203F || c == 0x2040:
+        return true
+    if (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x37D):
+        return true
+    if (c >= 0x37F && c <= 0x1FFF) || (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF):
+        return true
+    if (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD):
+        return true
+    return c >= 0x10000
+
+private bool is_ident_start(i32 c):
+    return is_letter(c) || is_non_ascii_ident(c) || c == 0x5F
+
+private bool is_ident_cp(i32 c):
+    return is_ident_start(c) || is_digit(c) || c == 0x2D
+
+private bool is_ws(i32 c):
+    return c == LF || c == TAB || c == SPACE
+
+private bool is_non_printable(i32 c):
+    return (c >= 0 && c <= 0x08) || c == 0x0B || (c >= 0x0E && c <= 0x1F) || c == 0x7F
+
+// §4.3.8: whether two code points are a valid escape.
+private bool valid_escape(i32 a, i32 b):
+    return a == BACKSLASH && b != LF
+
+// §4.3.9: whether three code points would start an ident sequence.
+private bool starts_ident(i32 a, i32 b, i32 c):
+    if a == 0x2D:
+        return is_ident_start(b) || b == 0x2D || valid_escape(b, c)
+    if is_ident_start(a):
+        return true
+    if a == BACKSLASH:
+        return valid_escape(a, b)
+    return false
+
+// §4.3.10: whether three code points would start a number.
+private bool starts_number(i32 a, i32 b, i32 c):
+    if a == 0x2B || a == 0x2D:
+        if is_digit(b):
+            return true
+        return b == 0x2E && is_digit(c)
+    if a == 0x2E:
+        return is_digit(b)
+    return is_digit(a)
+
+// The tokenizer's state over one source text.
+private type Lexer:
+    []const char8 src
+    i32 n
+    i32 pos
+    i32 source
+    ^Stylesheet sheet
+    ^diag.Sources sources
+    ^diag.List diags
+    // Report unclosed openers and stray close tokens (the parser entries do;
+    // `tokenize` does not).
+    bool structure
+    ref []i32 stack
+
+    // The code point `k` places ahead of the cursor (0: the next one).
+    i32 peek(^self, i32 k):
+        i32 p = self.pos
+        i32 i = 0
+        for true:
+            (i32 c, i32 len) = decode(self.src, p)
+            if i == k || c == EOF:
+                return c
+            p += len
+            i += 1
+        return EOF
+
+    // Consumes the next code point and answers it.
+    i32 take(^self):
+        (i32 c, i32 len) = decode(self.src, self.pos)
+        self.pos += len
+        return c
+
+    // Appends `c` to the pool, UTF-8 encoded.
+    void put(^self, i32 c):
+        if c < 0x80:
+            self.sheet.pool = #append(self.sheet.pool, char8(c))
+        else if c < 0x800:
+            self.sheet.pool = #append(self.sheet.pool, char8(0xC0 | (c >> 6)))
+            self.sheet.pool = #append(self.sheet.pool, char8(0x80 | (c & 0x3F)))
+        else if c < 0x10000:
+            self.sheet.pool = #append(self.sheet.pool, char8(0xE0 | (c >> 12)))
+            self.sheet.pool = #append(self.sheet.pool, char8(0x80 | ((c >> 6) & 0x3F)))
+            self.sheet.pool = #append(self.sheet.pool, char8(0x80 | (c & 0x3F)))
+        else:
+            self.sheet.pool = #append(self.sheet.pool, char8(0xF0 | (c >> 18)))
+            self.sheet.pool = #append(self.sheet.pool, char8(0x80 | ((c >> 12) & 0x3F)))
+            self.sheet.pool = #append(self.sheet.pool, char8(0x80 | ((c >> 6) & 0x3F)))
+            self.sheet.pool = #append(self.sheet.pool, char8(0x80 | (c & 0x3F)))
+
+    i32 mark(^self):
+        return i32(#len(self.sheet.pool))
+
+    void err(^self, []const char8 code, i32 b, i32 e, []const char8 message, []const char8 reason, []const char8 help):
+        self.say(diag.Severity.Error, code, b, e, message, reason, help)
+
+    // A Warning: input every browser accepts, but almost certainly a mistake.
+    void warn(^self, []const char8 code, i32 b, i32 e, []const char8 message, []const char8 reason, []const char8 help):
+        self.say(diag.Severity.Warning, code, b, e, message, reason, help)
+
+    void say(^self, diag.Severity sev, []const char8 code, i32 b, i32 e, []const char8 message, []const char8 reason, []const char8 help):
+        if self.diags == nil:
+            return
+        diag.report(self.diags, code, sev, diag.Why.Syntax, base.Span(self.source, b, e), message, reason, help)
+
+    // §4.3.2: consume comments.
+    void comments(^self):
+        for self.pos + 1 < self.n && self.src[self.pos] == '/' && self.src[self.pos + 1] == '*':
+            i32 start = self.pos
+            self.pos += 2
+            bool closed = false
+            for self.pos < self.n:
+                if self.src[self.pos] == '*' && self.pos + 1 < self.n && self.src[self.pos + 1] == '/':
+                    self.pos += 2
+                    closed = true
+                    break
+                self.pos += 1
+            if !closed:
+                self.err(CSS_UNCLOSED_COMMENT, start, start + 2, "this comment is never closed: `/*` has no matching `*/`", "the input ends inside the comment, so everything after `/*` is ignored", "close the comment with `*/`")
+
+    // §4.3.7: consume an escaped code point; the `\` at byte `esc` has been
+    // consumed.
+    i32 escaped(^self, i32 esc):
+        i32 c = self.peek(0)
+        if c == EOF:
+            self.err(CSS_EOF_IN_ESCAPE, esc, self.pos, "`\\` at the end of the input escapes nothing", "an escape needs a character after the `\\`; this one reads as U+FFFD", "remove the `\\`")
+            return REPLACEMENT
+        if is_hex(c):
+            i32 v = 0
+            i32 count = 0
+            for count < 6 && is_hex(self.peek(0)):
+                v = v * 16 + hex_value(self.take())
+                count += 1
+            if is_ws(self.peek(0)):
+                self.take()
+            if v == 0 || (v >= 0xD800 && v <= 0xDFFF) || v > 0x10FFFF:
+                return REPLACEMENT
+            return v
+        return self.take()
+
+    // §4.3.11: consume an ident sequence into the pool.
+    void ident_seq(^self):
+        for true:
+            i32 c = self.peek(0)
+            if is_ident_cp(c):
+                self.take()
+                self.put(c)
+            else if valid_escape(c, self.peek(1)):
+                i32 at = self.pos
+                self.take()
+                self.put(self.escaped(at))
+            else:
+                return
+
+    // §4.3.5: consume a string token; the opening quote `q` has been consumed.
+    void string(^self, ^Token t, i32 q, i32 start):
+        t.kind = TokenKind.String
+        t.text = self.mark()
+        for true:
+            i32 c = self.peek(0)
+            if c == q:
+                self.take()
+                break
+            if c == EOF:
+                ref []char8 help = fix_quote(self.src[start..<self.pos], q)
+                self.err(CSS_EOF_IN_STRING, start, self.pos, "unclosed string: the input ends before its closing quote", "a string runs to its matching quote; the input ended first", help)
+                #delete(help)
+                break
+            if c == LF:
+                t.kind = TokenKind.BadString
+                ref []char8 help = fix_quote(self.src[start..<self.pos], q)
+                self.err(CSS_NEWLINE_IN_STRING, start, self.pos, "unclosed string: the line ends before its closing quote", "a string cannot contain a line break; this one is a bad string, and the declaration or rule around it is dropped", help)
+                #delete(help)
+                break
+            if c == BACKSLASH:
+                i32 at = self.pos
+                self.take()
+                i32 d = self.peek(0)
+                if d == LF:
+                    self.take()
+                else if d != EOF:
+                    self.put(self.escaped(at))
+                continue
+            self.take()
+            self.put(c)
+        t.text_len = self.mark() - t.text
+
+    // §4.3.14: consume the remnants of a bad url.
+    void bad_url_remnants(^self):
+        for true:
+            i32 at = self.pos
+            i32 c = self.take()
+            if c == 0x29 || c == EOF:
+                return
+            if valid_escape(c, self.peek(0)):
+                self.escaped(at)
+
+    // §4.3.6: consume a url token; `url(` and the whitespace after it are
+    // not yet consumed past `pos`.
+    void url(^self, ^Token t, i32 start):
+        t.kind = TokenKind.Url
+        t.text = self.mark()
+        for is_ws(self.peek(0)):
+            self.take()
+        for true:
+            i32 c = self.peek(0)
+            if c == 0x29:
+                self.take()
+                break
+            if c == EOF:
+                self.err(CSS_EOF_IN_URL, start, self.pos, "unclosed `url(`: the input ends before its `)`", "a url runs to its `)`; the input ended first", "close it with `)`")
+                break
+            if is_ws(c):
+                for is_ws(self.peek(0)):
+                    self.take()
+                i32 d = self.peek(0)
+                if d == 0x29:
+                    self.take()
+                    break
+                if d == EOF:
+                    self.err(CSS_EOF_IN_URL, start, self.pos, "unclosed `url(`: the input ends before its `)`", "a url runs to its `)`; the input ended first", "close it with `)`")
+                    break
+                self.bad_url_remnants()
+                t.kind = TokenKind.BadUrl
+                ref []char8 help = fix_url(self.src[start..<self.pos])
+                self.err(CSS_BAD_URL_SPACE, start, self.pos, "bad `url(…)`: whitespace inside an unquoted url", "an unquoted url ends at whitespace, so text after it makes the url invalid", help)
+                #delete(help)
+                break
+            if c == QUOTE || c == APOS || c == 0x28 || is_non_printable(c):
+                i32 at = self.pos
+                self.bad_url_remnants()
+                t.kind = TokenKind.BadUrl
+                ref []char8 message
+                if is_non_printable(c):
+                    message = #format("bad `url(…)`: control character U+", hex4(c), " inside an unquoted url")
+                else:
+                    message = #format("bad `url(…)`: `", self.src[at..<(at + 1)], "` cannot appear inside an unquoted url")
+                ref []char8 help = fix_url(self.src[start..<self.pos])
+                self.err(CSS_BAD_URL_CHAR, start, self.pos, message, "quotes, `(` and control characters must be escaped in an unquoted url", help)
+                #delete(help)
+                #delete(message)
+                break
+            if c == BACKSLASH:
+                if valid_escape(c, self.peek(1)):
+                    i32 at = self.pos
+                    self.take()
+                    self.put(self.escaped(at))
+                    continue
+                i32 at = self.pos
+                self.bad_url_remnants()
+                t.kind = TokenKind.BadUrl
+                self.err(CSS_BAD_URL_ESCAPE, at, at + 1, "bad `url(…)`: `\\` before a line break is not an escape", "in an unquoted url, `\\` followed by a line break is invalid, so the whole url is", "remove the `\\` and the line break, or quote the url: `url(\"…\")`")
+                break
+            self.take()
+            self.put(c)
+        if t.kind == TokenKind.Url:
+            t.text_len = self.mark() - t.text
+        else:
+            t.text_len = 0
+
+    // §4.3.4: consume an ident-like token.
+    void ident_like(^self, ^Token t, i32 start):
+        t.text = self.mark()
+        self.ident_seq()
+        t.text_len = self.mark() - t.text
+        bool is_url = false
+        if t.text_len == 3:
+            []const char8 all = self.sheet.pool
+            is_url = strings.equal_fold(all[t.text..<(t.text + 3)], "url")
+        if is_url && self.peek(0) == 0x28:
+            self.take()
+            for is_ws(self.peek(0)) && is_ws(self.peek(1)):
+                self.take()
+            i32 a = self.peek(0)
+            i32 b = self.peek(1)
+            if a == QUOTE || a == APOS || (is_ws(a) && (b == QUOTE || b == APOS)):
+                t.kind = TokenKind.Function
+                return
+            self.url(t, start)
+            return
+        if self.peek(0) == 0x28:
+            self.take()
+            t.kind = TokenKind.Function
+            return
+        t.kind = TokenKind.Ident
+
+    // §4.3.3 with §4.3.12 and §4.3.13: consume a numeric token.
+    void numeric(^self, ^Token t):
+        i32 b = self.pos
+        t.integer = true
+        i32 c = self.peek(0)
+        if c == 0x2B || c == 0x2D:
+            t.sign = c
+            self.take()
+        for is_digit(self.peek(0)):
+            self.take()
+        if self.peek(0) == 0x2E && is_digit(self.peek(1)):
+            self.take()
+            t.integer = false
+            for is_digit(self.peek(0)):
+                self.take()
+        i32 e = self.peek(0)
+        if e == 0x45 || e == 0x65:
+            i32 e1 = self.peek(1)
+            if is_digit(e1):
+                self.take()
+                t.integer = false
+                for is_digit(self.peek(0)):
+                    self.take()
+            else if (e1 == 0x2B || e1 == 0x2D) && is_digit(self.peek(2)):
+                self.take()
+                self.take()
+                t.integer = false
+                for is_digit(self.peek(0)):
+                    self.take()
+        t.value = convert_number(self.src[b..<self.pos])
+        if starts_ident(self.peek(0), self.peek(1), self.peek(2)):
+            t.kind = TokenKind.Dimension
+            t.text = self.mark()
+            self.ident_seq()
+            t.text_len = self.mark() - t.text
+        else if self.peek(0) == 0x25:
+            self.take()
+            t.kind = TokenKind.Percentage
+        else:
+            t.kind = TokenKind.Number
+
+    void delim(^self, ^Token t):
+        t.kind = TokenKind.Delim
+        t.delim = self.take()
+
+    // §4.3.1: consume a token.
+    Token next(^self):
+        self.comments()
+        i32 start = self.pos
+        Token t
+        t.match = -1
+        i32 c = self.peek(0)
+        if c == EOF:
+            t.kind = TokenKind.Eof
+        else if is_ws(c):
+            for is_ws(self.peek(0)):
+                self.take()
+            t.kind = TokenKind.Whitespace
+        else if c == QUOTE || c == APOS:
+            self.take()
+            self.string(&t, c, start)
+        else if c == 0x23:
+            i32 a = self.peek(1)
+            i32 b = self.peek(2)
+            if is_ident_cp(a) || valid_escape(a, b):
+                self.take()
+                t.kind = TokenKind.Hash
+                t.id = starts_ident(a, b, self.peek(2))
+                t.text = self.mark()
+                self.ident_seq()
+                t.text_len = self.mark() - t.text
+            else:
+                self.delim(&t)
+        else if c == 0x28:
+            self.take()
+            t.kind = TokenKind.LParen
+        else if c == 0x29:
+            self.take()
+            t.kind = TokenKind.RParen
+        else if c == 0x2B:
+            if starts_number(c, self.peek(1), self.peek(2)):
+                self.numeric(&t)
+            else:
+                self.delim(&t)
+        else if c == 0x2C:
+            self.take()
+            t.kind = TokenKind.Comma
+        else if c == 0x2D:
+            i32 a = self.peek(1)
+            i32 b = self.peek(2)
+            if starts_number(c, a, b):
+                self.numeric(&t)
+            else if a == 0x2D && b == 0x3E:
+                self.take()
+                self.take()
+                self.take()
+                t.kind = TokenKind.Cdc
+            else if starts_ident(c, a, b):
+                self.ident_like(&t, start)
+            else:
+                self.delim(&t)
+        else if c == 0x2E:
+            if starts_number(c, self.peek(1), self.peek(2)):
+                self.numeric(&t)
+            else:
+                self.delim(&t)
+        else if c == 0x3A:
+            self.take()
+            t.kind = TokenKind.Colon
+        else if c == 0x3B:
+            self.take()
+            t.kind = TokenKind.Semicolon
+        else if c == 0x3C:
+            if self.peek(1) == 0x21 && self.peek(2) == 0x2D && self.peek(3) == 0x2D:
+                self.take()
+                self.take()
+                self.take()
+                self.take()
+                t.kind = TokenKind.Cdo
+            else:
+                self.delim(&t)
+        else if c == 0x40:
+            if starts_ident(self.peek(1), self.peek(2), self.peek(3)):
+                self.take()
+                t.kind = TokenKind.AtKeyword
+                t.text = self.mark()
+                self.ident_seq()
+                t.text_len = self.mark() - t.text
+            else:
+                self.delim(&t)
+        else if c == 0x5B:
+            self.take()
+            t.kind = TokenKind.LBracket
+        else if c == BACKSLASH:
+            if valid_escape(c, self.peek(1)):
+                self.ident_like(&t, start)
+            else:
+                self.delim(&t)
+                self.err(CSS_ESCAPED_NEWLINE, start, start + 1, "`\\` before a line break is not an escape", "outside a string, `\\` followed by a line break is a stray `\\` (a delim token), which makes the rule or declaration around it invalid", "remove the `\\`")
+        else if c == 0x5D:
+            self.take()
+            t.kind = TokenKind.RBracket
+        else if c == 0x7B:
+            self.take()
+            t.kind = TokenKind.LBrace
+        else if c == 0x7D:
+            self.take()
+            t.kind = TokenKind.RBrace
+        else if is_digit(c):
+            self.numeric(&t)
+        else if is_ident_start(c):
+            self.ident_like(&t, start)
+        else:
+            self.delim(&t)
+        t.span = base.Span(self.source, start, self.pos)
+        return t
+
+    // Records token `i` in the block structure: an opener is pushed, and a
+    // close token pops the innermost opener when it is that opener's mirror.
+    // Any other close token is stray (it closes nothing), which is reported
+    // when `structure` is set.
+    void nest(^self, i32 i):
+        Token t = self.sheet.tokens[i]
+        if is_opener(t.kind):
+            self.stack = #append(self.stack, i)
+            return
+        if !is_closer(t.kind):
+            return
+        i32 depth = i32(#len(self.stack))
+        if depth > 0:
+            i32 top = self.stack[depth - 1]
+            if mirror(self.sheet.tokens[top].kind) == t.kind:
+                self.sheet.tokens[top].match = i
+                self.sheet.tokens[i].match = top
+                self.stack = #resize(self.stack, depth - 1)
+                return
+        if !self.structure:
+            return
+        []const char8 closer = self.src[t.span.begin..<t.span.end]
+        if depth == 0:
+            ref []char8 message = #format("`", closer, "` closes nothing: there is no open `", opener_text(t.kind), "` before it")
+            ref []char8 help = #format("remove this `", closer, "`, or add the missing `", opener_text(t.kind), "` before it")
+            // A stray `}` is a parse error and drops the rule it lands in (at
+            // the top level it joins the next rule's prelude; in a `style=""`
+            // attribute it ends the declarations). A stray `)` or `]` is no
+            // parse error: it is kept as a token, and the stage that reads
+            // the selector or value reports what it invalidates.
+            if t.kind == TokenKind.RBrace:
+                self.err(CSS_STRAY_CLOSE, t.span.begin, t.span.end, message, "a stray `}` is a parse error: it is kept as a token, and the rule (or the rest of a `style` attribute) it lands in is dropped", help)
+            else:
+                self.warn(CSS_STRAY_CLOSE, t.span.begin, t.span.end, message, "a close bracket with no open bracket to match is kept as a stray token, which almost always makes the selector or value around it invalid", help)
+            #delete(message)
+            #delete(help)
+            return
+        Token open = self.sheet.tokens[self.stack[depth - 1]]
+        ref []char8 open_text = self.opener_name(open)
+        diag.Location where = self.sources^.locate(self.source, open.span.begin)
+        ref []char8 message = #format("`", closer, "` does not close the `", open_text, "` opened at line ", where.line, ", column ", where.column)
+        ref []char8 help = #format("close the `", open_text, "` with `", closer_text(open.kind), "` first, or remove this `", closer, "`")
+        self.warn(CSS_STRAY_CLOSE, t.span.begin, t.span.end, message, "brackets must nest: the inner bracket is still open, so this one is kept as a stray token inside it, which almost always makes the value around it invalid", help)
+        #delete(message)
+        #delete(help)
+        #delete(open_text)
+
+    // How an opener reads in a message: `(`, `[`, `{`, or `name(`.
+    ref []char8 opener_name(^self, Token open):
+        if open.kind == TokenKind.Function:
+            return #format(self.sheet.pool_text(open.text, open.text_len), "(")
+        return strings.clone(opener_text(open.kind))
+
+    // Reports every opener the input ended inside.
+    void unclosed(^self):
+        if !self.structure:
+            return
+        for i in 0..<#len(self.stack):
+            Token open = self.sheet.tokens[self.stack[i]]
+            ref []char8 name = self.opener_name(open)
+            []const char8 close = closer_text(open.kind)
+            ref []char8 message = #format("`", name, "` opened here is never closed; browsers close it at the end of the input, so this still applies")
+            ref []char8 help = #format("add the missing `", close, "` where the ", what_block(open.kind), " should end")
+            ref []char8 reason = #format("the input ends before its matching `", close, "`; everything after it is read as part of it, which is rarely what was meant")
+            self.warn(CSS_UNCLOSED_BLOCK, open.span.begin, open.span.end, message, reason, help)
+            #delete(name)
+            #delete(message)
+            #delete(help)
+            #delete(reason)
+
+// The text of the opener whose mirror is close kind `k`.
+private []const char8 opener_text(TokenKind k):
+    if k == TokenKind.RBracket || k == TokenKind.LBracket:
+        return "["
+    if k == TokenKind.RBrace || k == TokenKind.LBrace:
+        return "{"
+    return "("
+
+// The text of the close token for opener kind `k`.
+private []const char8 closer_text(TokenKind k):
+    if k == TokenKind.LBracket:
+        return "]"
+    if k == TokenKind.LBrace:
+        return "}"
+    return ")"
+
+private []const char8 what_block(TokenKind k):
+    if k == TokenKind.Function:
+        return "function"
+    if k == TokenKind.LBrace:
+        return "block"
+    return "group"
+
+// §4.3.13: convert a number's representation (sign, integer part,
+// fraction, exponent, as consumed by §4.3.12) to its value. The value the
+// spec defines, s·(i + f·10^-d)·10^(t·e), is rounded once to the nearest
+// f64, ties to even (`core:strings/parse`, pure Dado and correctly
+// rounded); a magnitude past f64's range reads as an infinity.
+f64 convert_number([]const char8 repr):
+    f64 v = 0
+    try v = parse.to_f64(repr) else:
+        return 0
+    return v
+
+// Four hex digits (more when needed) for U+XXXX.
+private ref []char8 hex4(i32 c):
+    ref []char8 out
+    []const char8 digits = "0123456789ABCDEF"
+    i32 shift = 12
+    if c > 0xFFFF:
+        shift = 20
+    for shift >= 0:
+        out = #append(out, digits[(c >> shift) & 0xF])
+        shift -= 4
+    return out
+
+// The corrected text for an unclosed string `text` (from its opening quote):
+// the same text with its closing quote.
+private ref []char8 fix_quote([]const char8 text, i32 q):
+    ref []char8 body = snippet(text, 60)
+    []const char8 quote = "\"" if q == QUOTE else "'"
+    ref []char8 help = #format("close the quote: `", body, quote, "`\nto continue a string on the next line, end the line with `\\`")
+    #delete(body)
+    return help
+
+// The corrected text for a bad unquoted url `text` (from `url(` through its
+// end): the url quoted, when that is unambiguous.
+private ref []char8 fix_url([]const char8 text):
+    i64 open = strings.index_of(text, '(')
+    i64 end = #len(text)
+    if end > 0 && text[end - 1] == ')':
+        end -= 1
+    if open < 0 || open + 1 > end:
+        return strings.clone("quote the url: `url(\"…\")`")
+    []const char8 inner = strings.trim(text[(open + 1)..<end])
+    if strings.has_byte(inner, '"') || strings.has_byte(inner, '\n') || #len(inner) > 80:
+        return strings.clone("quote the url, escaping any `\"` inside it: `url(\"…\")`")
+    return #format("quote the url: `url(\"", inner, "\")`")
+
+// Tokenizes source `source` into `s` (tokens, pool, block matching).
+private void lex(^Stylesheet s, ^diag.Sources sources, i32 source, ^diag.List diags, bool structure):
+    Lexer lx
+    lx.src = sources^.text(source)
+    lx.n = i32(#len(lx.src))
+    lx.source = source
+    lx.sheet = s
+    lx.sources = sources
+    lx.diags = diags
+    lx.structure = structure
+    s.source = source
+    // The decode step drops a UTF-8 byte-order mark.
+    if lx.n >= 3 && u8(lx.src[0]) == 0xEF && u8(lx.src[1]) == 0xBB && u8(lx.src[2]) == 0xBF:
+        lx.pos = 3
+    for true:
+        Token t = lx.next()
+        s.tokens = #append(s.tokens, t)
+        i32 i = i32(#len(s.tokens)) - 1
+        if t.kind == TokenKind.Eof:
+            break
+        lx.nest(i)
+    lx.unclosed()
+    #delete(lx.stack)

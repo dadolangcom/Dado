@@ -1,0 +1,306 @@
+// package style — the cascade: collect the document's style sheets, evaluate
+// @media/@supports/@layer, match selectors, sort declarations by CSS
+// Cascade 5, substitute var(), compute values, and build the styled tree.
+//
+// Entry points (pipeline.dado): `style_document` (parse HTML text, then
+// style it) and `style_dom` (style an already-parsed, possibly script-mutated
+// lexbor document; re-runnable). The pipeline, by file:
+//
+//   sources.dado    register the HTML, the UA sheet, host sheets, every
+//                   <style> and style="" as diag sources; HTM01xx notes
+//   tagscan.dado    start-tag spans for HTM01xx (lexbor keeps no positions)
+//   rules.dado      walk each sheet's rules: style rules, at-rules (CSS06xx)
+//   media.dado      Media Queries 4 parsing and evaluation
+//   supports.dado   @supports (Conditional 3) against the subset
+//   layers.dado     @layer names and Cascade 5 layer order
+//   hints.dado      HTML presentational hints (§15) as author declarations
+//   cascade.dado    matching and the Cascade 5 sort; winners per property
+//   vars.dado       custom properties, var() substitution, cycles
+//   compute*.dado   specified → computed values (css/computed)
+//   counters.dado   counters and counter styles (the css/counters seam)
+//   content.dado    ::before/::after/::marker text, quotes
+//   pipeline.dado   the per-element walk producing the styletree
+//
+// Conventions (ARCHITECTURE.md): flat arrays and i32 indices, spans not
+// views, one arena per document (the caller's), never print.
+package style
+
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/color"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/anim"
+import "vendor:veneer/css/fontface"
+import "vendor:veneer/diag"
+import lexbor "vendor:lexbor"
+import forms "vendor:veneer/forms"
+
+// Which pointing device the host says the page is viewed with (Media
+// Queries 4 `pointer` / `any-pointer`).
+enum i32 Pointer: (None, Coarse, Fine)
+
+// How often the output can change (Media Queries 4 `update`).
+enum i32 Update: (None, Slow, Fast)
+
+// Media Queries 4 `overflow-block`.
+enum i32 OverflowBlock: (None, Scroll, Paged)
+
+// Media Queries 4 `color-gamut`: the widest gamut the output covers.
+enum i32 Gamut: (Srgb, P3, Rec2020)
+
+// A host system font, the value of a `font: caption | icon | menu |
+// message-box | small-caption | status-bar` keyword (Fonts 4 §2.8).
+type SystemFont:
+    // The keyword, lowercase: "menu".
+    []const char8 keyword
+    // The family name; "" for the generic `system-ui`.
+    []const char8 family
+    f32 size
+    f32 weight
+    bool italic
+
+// What the host knows about the output medium and the user, answered to
+// `@media` and used for viewport units, system colours and the user-action
+// pseudo-classes. Make one with `default_environment()`.
+type Environment:
+    // The viewport in CSS px (`width`, `height`, viewport units).
+    f32 viewport_width
+    f32 viewport_height
+    // Device pixels per CSS px (`resolution`).
+    f32 device_pixel_ratio
+    // The media type: "screen" (default) or "print".
+    []const char8 media_type
+    // `prefers-color-scheme: dark` when true.
+    bool dark
+    // `prefers-reduced-motion: reduce` when true.
+    bool reduced_motion
+    Pointer pointer
+    Pointer any_pointer
+    // `hover: hover` / `any-hover: hover`.
+    bool hover
+    bool any_hover
+    Update update
+    OverflowBlock overflow_block
+    // `overflow-inline: scroll` when true, `none` when false.
+    bool overflow_inline_scroll
+    // Bits per colour component (`color`), 0 for a monochrome device.
+    i32 color_bits
+    // Bits per pixel of a monochrome device (`monochrome`), else 0.
+    i32 monochrome_bits
+    // Entries in the colour lookup table (`color-index`), usually 0.
+    i32 color_index
+    Gamut gamut
+    // The elements in the user-action states, as lexbor nodes (lexbor.Node
+    // as rawptr; nil: none). A host that knows the exact element sets these:
+    // :hover/:active match the node and its ancestors, :focus the node,
+    // :focus-within it and its ancestors. When a node is set, the id list of
+    // the same state below is ignored.
+    lexbor.Node hover_node
+    lexbor.Node active_node
+    lexbor.Node focus_node
+    lexbor.Node focus_visible_node
+    // Element ids (the `id` attribute) in the user-action states, for hosts
+    // that only know ids; each list is used only when its node above is nil.
+    [][]const char8 hover_ids
+    [][]const char8 active_ids
+    [][]const char8 focus_ids
+    [][]const char8 focus_visible_ids
+    // The URL fragment (`:target`), without `#`; "" for none.
+    []const char8 target_fragment
+    // The host tracks pointer and focus and fills the user-action states
+    // above (a live page does), so `:hover` and the rest are not reported
+    // as matching nothing (CSS0510).
+    bool host_supplies_state
+    // The document's language when no `lang` applies (quotes: auto, :lang()).
+    []const char8 default_language
+    // The live page's form state for the input
+    // pseudo-classes; nil for a static render: attributes only (FORMS.md).
+    ^forms.Store forms
+    // The values of the system colours (Color 4 §6.2).
+    color.SystemTable system_colors
+    // The system fonts; a keyword not listed is 13.333px system-ui, 400, normal.
+    []SystemFont system_fonts
+
+// A light, static 800×600 screen with no pointer, which is what a headless
+// render is.
+Environment default_environment():
+    Environment e
+    e.viewport_width = 800.0
+    e.viewport_height = 600.0
+    e.device_pixel_ratio = 1.0
+    e.media_type = "screen"
+    e.pointer = Pointer.None
+    e.any_pointer = Pointer.None
+    e.update = Update.None
+    e.overflow_block = OverflowBlock.Scroll
+    e.overflow_inline_scroll = true
+    e.color_bits = 8
+    e.gamut = Gamut.Srgb
+    e.default_language = "en"
+    e.system_colors = color.default_system_table()
+    return e
+
+// A stylesheet the host passes to the API (in place of `<link
+// rel=stylesheet>`, which is not loaded): its name for diagnostics, its
+// text, and an optional media query list ("" for all).
+type HostSheet:
+    []const char8 name
+    []const char8 text
+    []const char8 media
+
+// Font-relative units style resolves without fonts (Values 4 §6.1.1 allows
+// these fallbacks when a metric is not available), as multiples of the
+// element's font-size: `ex`, `cap`, `ch`, `ic`, and `line`, the `normal`
+// line-height (for `lh`/`rlh` when line-height is `normal`). The host can
+// pass the metrics of its default face instead, or a `FontMetricsSource`.
+type FontRatios:
+    f32 ex
+    f32 cap
+    f32 ch
+    f32 ic
+    f32 line
+
+// The fallbacks: ex 0.5em, cap 0.7em, ch 0.5em, ic 1em, normal line-height 1.2em.
+const FontRatios DEFAULT_RATIOS = FontRatios(0.5, 0.7, 0.5, 1.0, 1.2)
+
+// The host's font metrics, for the font-relative units (Values 4 §6.1.1):
+// answers the ratios of the first available font of an element's computed
+// font. When it is called, `s` has its final font-family, font-size,
+// font-weight, font-style and font-stretch.
+trait FontMetricsSource:
+    FontRatios ratios(^self, ^const computed.ComputedStyle s, ^const computed.StyleStore ss)
+
+// Where the document's `@font-face` rules go (css/fontface): the host
+// loads and registers each face (veneer does, through its resource loader
+// and the text system). It is called once the sheets are collected and
+// before any element is styled, every time they are collected again (the
+// first style, a restyle after a sheet changed), with every rule in
+// document order; failures are reported to `diags`, whose spans are the
+// rules'. A host that loads synchronously makes the faces available to the
+// font metrics (`FontMetricsSource`) and to layout.
+trait FontFaceHost:
+    void font_faces(^self, []fontface.FaceRule faces, ^diag.List diags)
+
+// A FontFaceHost that loads nothing (the default; see `FixedRatios` for why
+// one implementer is installed).
+type NoFontFaces using FontFaceHost:
+    i32 unused
+    void font_faces(^self, []fontface.FaceRule faces, ^diag.List diags):
+        pass
+
+private NoFontFaces g_no_font_faces
+
+// How a document is styled.
+type Options:
+    Environment env
+    // Host user style sheets (user origin), in order.
+    []HostSheet user_sheets
+    // Host author style sheets: author origin, ordered before the
+    // document's own `<style>` elements (as `<link>`s in `<head>` would be).
+    []HostSheet author_sheets
+    FontRatios ratios
+    // The font metrics, used when `has_metrics` is true; otherwise `ratios`.
+    FontMetricsSource metrics
+    bool has_metrics
+    // The host of `@font-face` rules, used when `has_fonts` is true.
+    FontFaceHost fonts
+    bool has_fonts
+    // Scripting is on: a host runs the page's scripts (SCRIPTING.md). Then
+    // the `scripting` media feature is `enabled`, so the UA sheet's
+    // `@media (scripting) { noscript { display: none !important } }` hides
+    // `<noscript>` (HTML §15.3.1), the `<style>`s, `style=""`s and HTML
+    // diagnostics inside a `<noscript>` are skipped (a browser with
+    // scripting on parses its content as text, HTML §13.2.6.4.4), and
+    // HTM0109 ("script not run") is not reported. Default false.
+    bool scripting
+    // The document's animation engine (style/anim_hook.dado):
+    // nil — animations and transitions off, the cascade alone (static renders).
+    ^anim.Engine anim
+
+// A FontMetricsSource answering fixed ratios, which `default_options` installs.
+type FixedRatios using FontMetricsSource:
+    FontRatios r
+    FontRatios ratios(^self, ^const computed.ComputedStyle s, ^const computed.StyleStore ss):
+        return self.r
+
+private FixedRatios g_fixed_ratios = FixedRatios(DEFAULT_RATIOS)
+
+// Default options: `default_environment()`, no host sheets, default ratios.
+Options default_options():
+    Options o
+    o.env = default_environment()
+    o.ratios = DEFAULT_RATIOS
+    o.metrics = g_fixed_ratios
+    o.has_metrics = false
+    o.fonts = g_no_font_faces
+    o.has_fonts = false
+    return o
+
+// A styletree.Node flag set by style (it belongs with styletree's FLAG_*
+// and should move there; layout/positioned.dado mirrors the value): the
+// element is absolutely positioned or fixed and its `display` was
+// block-level before blockification, so its static position is that of a
+// block-level box (CSS 2.1 §10.3.7, §10.6.4: the hypothetical box with
+// `position: static`), even when it sits among inline content.
+const u16 FLAG_ORIG_BLOCK = 0x4000
+
+// The result of styling a document.
+type Styled:
+    // false when lexbor could not parse the HTML (then nothing else is set).
+    bool ok
+    // The parsed document (for `style_dom`, a copy of the handle it was
+    // given: the same document); `lexbor.destroy(&styled.doc)` frees it.
+    lexbor.Document doc
+    // The styled tree: elements, text, ::before/::after/::marker.
+    styletree.Tree tree
+    // Every ComputedStyle the tree refers to.
+    computed.StyleStore store
+    // The diag source index of the HTML (always 0 when the Sources was empty).
+    i32 html_source
+    // selectors.DEP_* bits of the author and user sheets: which control state
+    // changes can change matching (FORMS.md; controls.dado form_deps_of).
+    u32 form_deps
+
+// The styletree node of the element whose `id` attribute is `id`, or -1.
+// For tests and tools.
+i32 find_by_id(^Styled s, []const char8 id):
+    for i in 0..<#len(s^.tree.nodes):
+        styletree.Node n = s^.tree.nodes[i]
+        if n.kind != styletree.NodeKind.Element || n.dom == nil:
+            continue
+        lexbor.Node el = lexbor.Node(n.dom)
+        ([]const char8 v, bool found) = lexbor.get_attr(el, "id")
+        if found && v == id:
+            return i32(i)
+    return -1
+
+// The ComputedStyle of styletree node `node`.
+computed.ComputedStyle style_of(^Styled s, i32 node):
+    return s^.store.styles[s^.tree.nodes[node].style]
+
+// The first child of `node` of kind `kind` (Before, After, Marker, …), or -1.
+i32 child_of_kind(^Styled s, i32 node, styletree.NodeKind kind):
+    i32 c = s^.tree.nodes[node].first_child
+    for c >= 0:
+        if s^.tree.nodes[c].kind == kind:
+            return c
+        c = s^.tree.nodes[c].next_sibling
+    return -1
+
+// The concatenated text of the Text children (and a Marker's own text) of
+// `node`, copied: what a ::before/::after generated.
+ref []char8 text_content(^Styled s, i32 node):
+    ref []char8 out
+    styletree.Node n = s^.tree.nodes[node]
+    if n.kind == styletree.NodeKind.Text || n.kind == styletree.NodeKind.Marker:
+        []const char8 t = styletree.text_of(&s^.tree, node)
+        for ch in t:
+            out = #append(out, ch)
+        return out
+    i32 c = n.first_child
+    for c >= 0:
+        ref []char8 sub = text_content(s, c)
+        for ch in sub:
+            out = #append(out, ch)
+        #delete(sub)
+        c = s^.tree.nodes[c].next_sibling
+    return out

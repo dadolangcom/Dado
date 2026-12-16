@@ -16,9 +16,21 @@
 //@
 //@ In that `else`, `#script_error()` answers the failure's text — what its
 //@ error sink was given: the script's `Error` as `error 16: …` with the lines
-//@ of its trace, or the runtime's sentence. It is a `string8` borrowed until
+//@ of its trace, or the runtime's sentence. It is a `[]const char8` borrowed until
 //@ the `else` ends; `#format(#script_error())` keeps a copy. Anywhere else `#script_error()` is
 //@ refused, since there is no failure for it to mean.
+//@
+//@ **A caught failure's text still goes to the error sink**, standard
+//@ error unless the VM was given another, because the sink is written as
+//@ the script fails, before Dado's `else` runs. To keep a failure the
+//@ program handles quiet, give the VM a sink that writes nothing,
+//@ `#script_vm(err: fmt.discard())`, or scope one over the call:
+//@
+//@     Sink quiet = fmt.discard()
+//@     try r = p.boom(2) using err: quiet else code:
+//@         fmt.println("caught ", code, ": ", #script_error())
+//@
+//@ `#script_error()` still answers the text in the `else`.
 //@
 //@ A failure that leaves the main function ends the program with the code's status,
 //@ whose low eight bits the operating system keeps — and a code whose low

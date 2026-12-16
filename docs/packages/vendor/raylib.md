@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8.1 -->
-<!-- commit 89a284bab714 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # vendor:raylib
 
 vendor:raylib — a restatement of the whole of raylib 6.x's `raylib.h`.
@@ -23,9 +23,9 @@ names, so `DrawPixel(i32 posY, i32 posX, …)` is the header's own type.
 
 The 153 places the header says `const char *` say `cstring` here, which is
 the type and not a spelling: a literal already is one, so the line above
-needs nothing, and a `string` a program built — a score, a filename — reaches
-them through `strings.clone_to_cstring(s)` and `cstring(that)`. There
-is no conversion, and that allocation is what C's terminator costs. Where the
+needs nothing, and text a program built — a score, a filename — reaches
+them as an owned run with a 0 after its length, `#format`'s or
+`strings.clone_to_cstring(s)`'s; that 0 is what C's terminator costs. Where the
 header says `char *` without the `const` — `LoadFileText`, `TextReplaceAlloc`
 and the other functions answering text the caller owns and frees — it is
 `^#c.char`, because that is a different C type and a different promise.
@@ -45,7 +45,7 @@ Linux. The `link` clauses below name `-lraylib` and the platform libraries.
 
 ## Declarations
 
-655 declarations, 655 public.
+656 declarations, 656 public.
 
 * `enum @c("ConfigFlags") config_flags`
 * `enum @c("TraceLogLevel") trace_log_level`
@@ -702,3 +702,4 @@ Linux. The `link` clauses below name `-lraylib` and the platform libraries.
 * `void DetachAudioStreamProcessor(AudioStream stream, void(rawptr, u32) processor)`
 * `void AttachAudioMixedProcessor(void(rawptr, u32) processor)`
 * `void DetachAudioMixedProcessor(void(rawptr, u32) processor)`
+* `@const []const char8 RAYLIB_PLATFORM = "desktop"` — What raylib costs at the link step.

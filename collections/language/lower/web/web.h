@@ -26,6 +26,7 @@ void *memmove(void *dst, const void *src, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 int strcmp(const char *a, const char *b);
 size_t strlen(const char *s);
+float sqrtf(float x);
 double sqrt(double x); double floor(double x); double ceil(double x); double trunc(double x);
 double fabs(double x); double copysign(double x, double y); double exp(double x); double log(double x);
 double log2(double x); double log10(double x); double pow(double x, double y); double sin(double x);

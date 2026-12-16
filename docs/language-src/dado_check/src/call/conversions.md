@@ -95,3 +95,25 @@
 //@ public rawptr address(u64 n):
 //@     return rawptr(#c.uintptr_t(n))
 //@ ```
+
+//@ types/distinct 58
+//@ ### A pointer keeps its `const` on the way to `rawptr`
+//@
+//@ A `^const T` converts implicitly to a `const rawptr`, as a `const T *`
+//@ goes to `const void *` in C, so a foreign function that takes a
+//@ `const rawptr` is handed a `^const T` as it stands. `rawptr(p)` of a
+//@ `^const T` is a `const rawptr`: the conversion forgets the type and
+//@ keeps the `const`, and so is `rawptr(s)` of a `[]const T` or of text.
+//@ A `^T` converts to either.
+//@
+//@ **`const` never becomes writable.** No conversion drops it
+//@ (`ERR0544`): a `const rawptr` converts to a `^const T` and never to a
+//@ `rawptr` or a `^T`, and a view conversion moves bytes between `char8`
+//@ and `u8` and keeps a read-only window read-only (`type Ro: []const u8`,
+//@ then `Ro(s)`). Where a C header leaves out a `const` its function keeps,
+//@ the `foreign` binding may write it (a `const rawptr` parameter), and
+//@ the emitter casts for C; that is the one place a declaration is trusted.
+//@ `#unconst(p)` answers a `const rawptr` as a `rawptr`, or a `^const T` as
+//@ a `^T`: the escape hatch for a promise the program knows to be stale and
+//@ no signature can state, reported at every use (`WRN0544`) and kept out of
+//@ the standard library and the tools.

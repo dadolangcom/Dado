@@ -1,0 +1,394 @@
+// package layout — the box tree, formatting contexts and fragments.
+//
+// Input: a `styletree.Tree` (the cascade's styled tree) and its
+// `computed.StyleStore`. Output: a `Layout`, which holds the box tree it
+// generated and flat arrays of fragments that paint consumes.
+//
+// # The box tree (CSS Display 3, CSS 2.1 §9.2)
+//
+// `Layout.boxes` is index-linked like every Veneer tree. Each box has a
+// `BoxKind`: Block (block-level block containers, flex containers, anonymous
+// blocks), Inline (inline boxes), Atomic (inline-block / inline-flex: atomic
+// inline-level boxes), Text (a run of text: the text of an anonymous inline
+// box, styled by its parent) and Marker (an outside list marker, kept off the
+// child list: see `Box.marker`). Anonymous boxes have `node` -1 and a style
+// of their own (`computed.start_style` of their parent), added to the
+// StyleStore by layout.
+//
+// # The fragment model (what paint reads)
+//
+// After `layout_document` every rect is **absolute** (CSS px, origin at the
+// top-left of the initial containing block, y down, scroll position 0).
+//
+// - `BoxFragment`: one per block-level box, per atomic inline, and one per
+//   *line* an inline box appears on (an inline box split across lines has one
+//   fragment per line; `FRAG_HAS_START` / `FRAG_HAS_END` say which pieces
+//   carry the start/end margin+border+padding: box-decoration-break: slice).
+//   `rect` is the border box; `margin`, `border`, `padding` are used values
+//   (for inline fragments the inline-axis edges are 0 on a side without
+//   FRAG_HAS_START/END; the block-axis padding and border are the box's, and
+//   the rect's height is the content area (font ascent + descent) plus them:
+//   CSS 2.1 §10.6.1). `clip` is the overflow clip rect when `FRAG_CLIPS`.
+//   Tree: `parent` is the fragment of the containing box (for content of an
+//   inline formatting context: the innermost inline box fragment on that line,
+//   or the block container's); block-level children are linked with
+//   `first_child` / `next_sibling` (in-flow ones in box tree order; an
+//   absolutely positioned or fixed box is linked into the fragment of the box
+//   it was generated in when its containing block has finished layout, so
+//   after its in-flow siblings; its `parent` is that fragment, or, when its
+//   containing block is an inline box, that box's first fragment: see
+//   positioned.dado). A block container with inline content has line boxes
+//   `lines[line_begin ..< line_begin + line_count]`.
+// - `LineFragment`: one line box. `rect` spans the containing block's content
+//   width; `baseline` is the absolute y of the root inline box's baseline.
+//   Its contents, in order (tree order = paint order for inline content,
+//   CSS 2.1 Appendix E step 7): `line_items[item_begin ..< item_begin + item_count]`,
+//   each naming a BoxFragment (inline box piece, atomic inline) or a TextFragment.
+// - `TextFragment`: one run of text of one font on one line: `text_begin`,
+//   `text_len` into `Layout.text` (after white-space processing,
+//   text-transform, small-caps, soft hyphens removed, a hyphen appended when
+//   the line broke at a soft hyphen, ellipsis-truncated), and its shaped
+//   glyphs `glyphs[glyph_begin ..< glyph_begin + glyph_count]` (the
+//   TextSystem's glyphs: font handles may be fallback faces; each glyph's
+//   `cluster` is a byte offset into `text` inside the fragment's range; soft
+//   hyphens have no glyph). `origin` is the left end of its baseline. To draw
+//   it, place the glyphs at their advances and, after the last glyph of each
+//   grapheme cluster, add `letter_spacing`, and after each word-separator
+//   character (U+0020, U+00A0, U+1361, U+10100, U+10101, U+1039F, U+1091F)
+//   add `word_spacing` (which includes text-align: justify's share). `width`
+//   is the run's advance including those spacings. `font` indexes
+//   `Layout.fonts` (handle + metrics: underline/strikeout offsets and
+//   thicknesses for decorations).
+//   `style` is the style the text is drawn with (colour, decorations of the
+//   inline box it is in; decorations propagated from ancestors are found by
+//   walking `parent` fragments / `Box.parent`).
+// - `MarkerFragment`: an outside list marker. `rect` is its box; its text is
+//   the TextFragment `text`. (An inside marker is an ordinary inline box with
+//   `BOX_MARKER` on the line.)
+//
+// Text decorations, backgrounds (including propagation to the canvas from
+// the root / body: `Layout.root_node`, `Layout.body_node`) and outlines are
+// paint's.
+package layout
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/styletree"
+
+// What a box is.
+enum u8 BoxKind: (
+    // A block-level box: block container, flex container, anonymous block.
+    Block = 0,
+    // An inline box (display: inline).
+    Inline = 1,
+    // An atomic inline-level box: inline-block, inline-flex, inline flow-root.
+    Atomic = 2,
+    // A run of text (the contents of an anonymous inline box).
+    Text = 3,
+    // An outside list marker box.
+    Marker = 4,
+)
+
+// Box flags.
+// An anonymous box (no styletree node).
+const u32 BOX_ANON = 1
+// Establishes an independent formatting context (BFC root or flex container).
+const u32 BOX_BFC_ROOT = 2
+// A block container whose children are all inline-level: it holds an inline formatting context.
+const u32 BOX_INLINE_CONTENT = 4
+// A flex container (its children are flex items).
+const u32 BOX_FLEX = 8
+// A flex item.
+const u32 BOX_FLEX_ITEM = 16
+// Absolutely positioned (absolute or fixed): out of flow.
+const u32 BOX_OUT_OF_FLOW = 32
+// A list item (display: list-item).
+const u32 BOX_LIST_ITEM = 64
+// A piece of an inline box split around a block (CSS 2.1 §9.2.1.1) that has no start edge.
+const u32 BOX_NO_START = 128
+// A piece of a split inline box that has no end edge.
+const u32 BOX_NO_END = 256
+// The root element's box.
+const u32 BOX_ROOT = 512
+// overflow-x is not visible: content is clipped horizontally.
+const u32 BOX_CLIP_X = 1024
+// overflow-y is not visible: content is clipped vertically.
+const u32 BOX_CLIP_Y = 2048
+// A scroll container (overflow hidden/scroll/auto on some axis).
+const u32 BOX_SCROLL = 4096
+// The box of a ::marker (an inside marker inline box, or an outside Marker box).
+const u32 BOX_MARKER = 8192
+// The body element's box.
+const u32 BOX_BODY = 16384
+// A Text box that is the forced line break of an HTML `<br>` (HTML §15.3.4
+// `display-outside: newline`): its text is one preserved segment break.
+const u32 BOX_LINE_BREAK = 32768
+// A Text box that is the soft wrap opportunity of an HTML `<wbr>` (HTML
+// §15.3.4 `display-outside: break-opportunity`): a zero-width U+200B.
+const u32 BOX_WBR = 65536
+
+// A grid container (its children are grid items; grid.dado).
+const u32 BOX_GRID = 16777216
+// A grid item.
+const u32 BOX_GRID_ITEM = 33554432
+
+// One box of the box tree.
+type Box:
+    BoxKind kind
+    u32 flags
+    // The styletree node it was generated by (-1 for an anonymous box).
+    i32 node
+    // Its ComputedStyle (an anonymous box's own; a Text box's parent's).
+    i32 style
+    i32 parent
+    i32 first_child
+    i32 last_child
+    i32 next_sibling
+    // A list item's outside marker box (kind Marker), or -1.
+    i32 marker
+    // The first BoxFragment generated for it, or -1 (Text boxes have none).
+    i32 first_frag
+    // A form control's box (BOX_CONTROL): its styletree.Tree.controls index, else -1 (controls.dado).
+    i32 control
+    // Tables (table_boxgen.dado): what the box is in its table (TP_*; 0 =
+    // not a table part), and its place in the grid: a cell's first row and
+    // column and its spans; a row's index; a row group's first row and row
+    // count; a column's or column group's first column and column count; a
+    // table's column and row counts (in `tcol_span`, `trow_span`).
+    u8 tpart
+    i32 trow
+    i32 tcol
+    i32 trow_span
+    i32 tcol_span
+
+// Fragment flags. An inline box piece that carries the box's start (left) edges.
+const u16 FRAG_HAS_START = 1
+// An inline box piece that carries the box's end (right) edges.
+const u16 FRAG_HAS_END = 2
+// The fragment clips its content to `clip` (overflow other than visible).
+const u16 FRAG_CLIPS = 4
+// position is not static.
+const u16 FRAG_POSITIONED = 8
+// It establishes a stacking context (CSS 2.1 §9.9.1, Position 3, Color 4 opacity).
+const u16 FRAG_STACKING_CONTEXT = 16
+// opacity < 1: paint composites it through push_layer.
+const u16 FRAG_OPACITY = 32
+// A scroll container (at scroll position 0, overlay scrollbars).
+const u16 FRAG_SCROLL = 64
+// Generated for an inline-level box on a line (inline box piece or atomic inline).
+const u16 FRAG_ON_LINE = 128
+
+// A box fragment: see the package comment.
+type BoxFragment:
+    i32 box
+    i32 node
+    i32 style
+    u16 flags
+    // Border box, absolute.
+    base.Rect rect
+    base.Edges margin
+    base.Edges border
+    base.Edges padding
+    // The overflow clip rect (absolute) when FRAG_CLIPS. An axis that does not
+    // clip extends to ±computed.LARGE_PX.
+    base.Rect clip
+    // position (static, relative, absolute, fixed, sticky) and z-index for stacking.
+    computed.Position position
+    computed.ZIndex z_index
+    // Tree links (fragment indices, -1 = none).
+    i32 parent
+    i32 first_child
+    i32 last_child
+    i32 next_sibling
+    // The fragment whose border-box origin `rect` was relative to during
+    // layout (internal; equal to parent for block-level boxes).
+    i32 container
+    // Line boxes of a block container with inline content.
+    i32 line_begin
+    i32 line_count
+    // First and last baselines (absolute y), or NO_BASELINE.
+    f32 first_baseline
+    f32 last_baseline
+
+// A line box.
+type LineFragment:
+    // The block container's BoxFragment.
+    i32 parent
+    base.Rect rect
+    // Absolute y of the root inline box's baseline.
+    f32 baseline
+    i32 item_begin
+    i32 item_count
+
+// What a line item names.
+enum u8 LineItemKind: (
+    // `index` is a BoxFragment (inline box piece or atomic inline).
+    Box = 0,
+    // `index` is a TextFragment.
+    Text = 1,
+)
+
+// One item on a line, in tree (paint) order.
+type LineItem:
+    LineItemKind kind
+    i32 index
+
+// A run of text: see the package comment.
+type TextFragment:
+    // The Text box it came from (-1 for a generated ellipsis or hyphen-only run).
+    i32 box
+    // The style it is drawn with.
+    i32 style
+    // The innermost inline box fragment (or block container fragment) containing it.
+    i32 parent
+    // Its line (-1 for marker text).
+    i32 line
+    i32 text_begin
+    i32 text_len
+    // Its shaped glyphs: Layout.glyphs[glyph_begin ..< glyph_begin + glyph_count].
+    i32 glyph_begin
+    i32 glyph_count
+    // Index into Layout.fonts.
+    i32 font
+    // Left end of the baseline, absolute.
+    base.Point origin
+    // Advance width including letter/word spacing.
+    f32 width
+    // Ascent and descent of its font: the content area is origin.y - ascent ..< origin.y + descent.
+    f32 ascent
+    f32 descent
+    f32 letter_spacing
+    f32 word_spacing
+    // Drawn with a synthesised small-caps font (font-variant-caps; not set
+    // for true small caps, which are in the glyphs).
+    bool small_caps
+    // Internal: the fragment `origin` was relative to during layout.
+    i32 container
+
+// An outside list marker.
+type MarkerFragment:
+    i32 box
+    i32 style
+    // The list item's BoxFragment.
+    i32 parent
+    base.Rect rect
+    // Its TextFragment.
+    i32 text
+
+// A font layout used: the TextSystem handle and its metrics.
+type FontInfo:
+    i32 handle
+    text.FontMetrics metrics
+    // Whether the face has true small capitals (OpenType `smcp`).
+    bool small_caps
+    // What it was asked for (cache key).
+    i32 family_begin
+    i32 family_count
+    text.FontRequest request
+
+// No baseline.
+const f32 NO_BASELINE = -1.0e30
+
+// The result of laying out a document.
+type Layout:
+    ref []Box boxes
+    ref []BoxFragment fragments
+    ref []LineFragment lines
+    ref []LineItem line_items
+    ref []TextFragment texts
+    ref []MarkerFragment markers
+    ref []FontInfo fonts
+    // Text of TextFragments.
+    ref []char8 text
+    // Shaped glyphs of TextFragments (TextFragment.glyph_begin/glyph_count);
+    // each cluster is a byte offset into `text`, inside its fragment's text.
+    ref []text.Glyph glyphs
+    // The root box and its fragment (-1 when the document has no root or it is display: none).
+    i32 root_box
+    i32 root_fragment
+    // The initial containing block (the viewport at scroll 0).
+    base.Rect icb
+    // The viewport's overflow (propagated from the root or body, Overflow 3 §3.3).
+    computed.Overflow viewport_overflow_x
+    computed.Overflow viewport_overflow_y
+    // The node whose overflow went to the viewport (-1 = none): it does not clip itself.
+    i32 overflow_node
+    // The root element node and the body element node (-1 when absent): for paint's background propagation.
+    i32 root_node
+    i32 body_node
+    // The union of every fragment's border box (the document's scrollable overflow, roughly).
+    base.Rect bounds
+    // Ink bounds for paint culling (ink.dado): per BoxFragment (its
+    // subtree), per line box, per text fragment. Empty when not computed.
+    ref []base.Rect ink
+    ref []base.Rect line_ink
+    ref []base.Rect text_ink
+    // For updating this layout instead of laying out again (reuse.dado):
+    // every layout_block call of the pass, the min-/max-content sizes asked
+    // of each box (-1: not asked), the styletree's node count, the
+    // anonymous boxes' styles (StyleStore indices anon_base..<anon_end).
+    ref []CallRecord calls
+    // Per box: its latest record in `calls`, chained by CallRecord.next (-1: none).
+    ref []i32 call_head
+    // The styletree's nodes when this layout was made (matching the next
+    // tree's nodes to them when the tree changed shape).
+    ref []styletree.Node nodes_at
+    // And their text (styletree.Tree.text).
+    ref []char8 tree_text
+    ref []f32 intrinsic_min
+    ref []f32 intrinsic_max
+    // Per box: the static position of an absolutely positioned box
+    // (absolute, the top-left corner of its static-position rectangle), or
+    // NO_STATIC.x for other boxes (reuse.dado: an out-of-flow box whose
+    // containing block is outside a relayout boundary keeps its layout when
+    // this did not move).
+    ref []base.Point static_at
+    i32 node_count
+    i32 anon_base
+    i32 anon_end
+    // store_mark of the StyleStore when this layout was made.
+    ^const computed.ComputedStyle anon_store
+    bool reusable
+    // Scrolling (scroll.dado): every scroll container (a FRAG_SCROLL
+    // fragment) in fragment order, the viewport's, the index in `scrollers`
+    // of each fragment (-1: not a scroll container), and each sticky box's
+    // constraints.
+    ref []ScrollBox scrollers
+    ScrollBox viewport_scroller
+    ref []i32 frag_scroller
+    ref []StickyInfo stickies
+    // Scrollable content without fragments (form control islands), by scroll container fragment.
+    ref []ScrollContent scroll_content
+    // Form control islands (controls.dado): one per laid-out control, in
+    // fragment order; the open popup (top layer) as an index into them, -1;
+    // per BoxFragment its controls index or -1.
+    ref []ControlLayout controls
+    i32 popup
+    ref []i32 control_of_fragment
+
+// The text of a TextFragment, as a view into `l.text`.
+[]const char8 fragment_text(^const Layout l, i32 text_fragment):
+    []const char8 all = l^.text
+    TextFragment t = l^.texts[text_fragment]
+    return all[t.text_begin..<t.text_begin + t.text_len]
+
+// The first BoxFragment generated for styletree node `node`, or -1.
+i32 fragment_of_node(^const Layout l, i32 node):
+    for i in 0..<#len(l^.fragments):
+        if l^.fragments[i].node == node:
+            return i32(i)
+    return -1
+
+// Every BoxFragment of `node`, in order (an inline box split over lines has several). Caller owns.
+ref []i32 fragments_of_node(^const Layout l, i32 node):
+    ref []i32 out = #make([]i32, 0)
+    for i in 0..<#len(l^.fragments):
+        if l^.fragments[i].node == node:
+            out = #append(out, i32(i))
+    return out
+
+// Whether `cp` is a word-separator character (CSS Text 3 §7.1): where
+// word-spacing and inter-word justification apply.
+bool is_word_separator(i32 cp):
+    return cp == 0x20 || cp == 0xA0 || cp == 0x1361 || cp == 0x10100 || cp == 0x10101 || cp == 0x1039F || cp == 0x1091F

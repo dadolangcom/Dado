@@ -1,0 +1,674 @@
+package live
+
+// contenteditable in a live page (FORMS.md "contenteditable"; the editing
+// operations are editing/'s): keys, presses and drags at an editing host,
+// the caret's geometry, hit-testing a point to a DOM position, the caret
+// blink, the selection overlay paint draws (paint/editing.dado) and its
+// damage.
+//
+// Geometry comes from the layout on screen: each text fragment's source
+// (layout.text_sources: the DOM text node and the raw range it shows) is
+// indexed once per layout, in the layout's generation arena. A key that
+// needs geometry (ArrowUp/Down, Home/End) or a press first brings style
+// and layout up to date (`flush_for_query`), as an edit earlier in the
+// same frame may have changed the DOM.
+//
+// Every frame, after style and layout, `editing_after_frame` fires the
+// pending `selectionchange`, rebuilds the overlay when the selection, the
+// focus or the layout changed (damaging the old and new caret and
+// selection), and scrolls a caret an edit or a move asked to reveal into
+// view.
+
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/layout"
+import "vendor:veneer/paint"
+import "vendor:veneer"
+import "vendor:veneer/dom"
+import "vendor:veneer/editing"
+import "vendor:veneer/css/computed"
+import lexbor "vendor:lexbor"
+
+// The page's contenteditable state (Page.eui).
+type EditUi:
+    // The geometry index for the layout on screen (current generation arena).
+    bool index_ok
+    ref []layout.TextSource sources
+    // Per text fragment its source DOM text node (nil: none).
+    ref []lexbor.Node text_dom
+    // The overlay paint draws (spans on the heap), and what it was built for.
+    paint.EditOverlay overlay
+    bool registered
+    i64 painted_serial
+    bool overlay_dirty
+    // The focused host the overlay was built for (a focus change rebuilds it).
+    lexbor.Node overlay_host
+    // The bounds of what the overlay drew last (viewport coordinates), for damage.
+    base.Rect drawn
+    // Keep the caret visible after the next layout.
+    bool reveal
+    // A pointer drag selecting in `drag_host`; multi-click counting.
+    bool dragging
+    lexbor.Node drag_host
+    f64 click_time
+    base.Point click_at
+    i32 clicks
+
+// ── the geometry index ──────────────────────────────────────────────────────
+
+private void edit_index(^Page p):
+    ^EditUi u = &p^.eui
+    if u^.index_ok || !p^.doc.laid_out:
+        return
+    ^layout.Layout l = &p^.doc.frags
+    using arena.allocator(current_arena(p)):
+        u^.sources = layout.text_sources(l, &p^.doc.styled.tree)
+        u^.text_dom = #make([]lexbor.Node, #len(u^.sources))
+    for i in 0..<#len(u^.sources):
+        i32 n = u^.sources[i].node
+        lexbor.Node d = nil
+        if n >= 0 && n < #len(p^.doc.styled.tree.nodes):
+            d = p^.doc.styled.tree.nodes[n].dom
+        u^.text_dom[i] = lexbor.Node(d)
+    u^.index_ok = true
+
+// The first box fragment of DOM element `el`, or -1.
+private i32 frag_of_dom(^Page p, lexbor.Node el):
+    if el == nil:
+        return -1
+    ^layout.Layout l = &p^.doc.frags
+    for i in 0..<#len(l^.fragments):
+        i32 n = l^.fragments[i].node
+        if n >= 0 && n < #len(p^.doc.styled.tree.nodes) && p^.doc.styled.tree.nodes[n].dom == el:
+            return i32(i)
+    return -1
+
+// The translation of text fragment `ti` where it is painted.
+private base.Point text_shift(^Page p, i32 ti):
+    return paint.text_offset(placement_now(p), ti)
+
+// ── caret geometry ──────────────────────────────────────────────────────────
+
+// Where the caret for `pos` is: (found, the fragment whose content holds
+// it, the rect in layout coordinates, the style it takes its colour from).
+private (bool ok, i32 cont, base.Rect r, i32 style) caret_geom(^Page p, editing.Pos pos):
+    edit_index(p)
+    ^layout.Layout l = &p^.doc.frags
+    ^EditUi u = &p^.eui
+    editing.Pos q = editing.norm(pos)
+    if q.node == nil:
+        return (false, -1, base.Rect(0.0, 0.0, 0.0, 0.0), -1)
+    if editing.is_text(q.node):
+        i32 best = -1
+        for i in 0..<#len(u^.text_dom):
+            if u^.text_dom[i] != q.node:
+                continue
+            layout.TextSource s = u^.sources[i]
+            if best < 0:
+                best = i32(i)
+            if q.offset >= s.raw_begin:
+                best = i32(i)
+            if q.offset < s.raw_end:
+                break
+        if best >= 0:
+            layout.TextSource s = u^.sources[best]
+            i32 k = layout.fragment_offset_of(l, &p^.doc.styled.tree, s, best, q.offset)
+            base.Rect r = layout.caret_in_fragment(l, best, k)
+            return (true, l^.texts[best].parent, r, l^.texts[best].style)
+        // A text that shows nothing: where it is.
+        q = editing.before(q.node)
+    // Between children: a <br> (or another box) after it, else the element's content box.
+    lexbor.Node at = editing.child_at(q.node, q.offset)
+    if at != nil && lexbor.is_element(at):
+        i32 f = frag_of_dom(p, at)
+        if f >= 0:
+            layout.BoxFragment bf = l^.fragments[f]
+            return (true, bf.parent, base.Rect(bf.rect.x, bf.rect.y, 1.0, bf.rect.h), bf.style)
+    lexbor.Node bef = editing.child_at(q.node, q.offset - 1) if q.offset > 0 else nil
+    if bef != nil && lexbor.is_element(bef) && !editing.is_block(bef):
+        i32 f = frag_of_dom(p, bef)
+        if f >= 0:
+            layout.BoxFragment bf = l^.fragments[f]
+            return (true, bf.parent, base.Rect(bf.rect.x + bf.rect.w, bf.rect.y, 1.0, bf.rect.h), bf.style)
+    lexbor.Node el = q.node
+    for el != nil && !lexbor.is_element(el):
+        el = lexbor.parent(el)
+    i32 f = frag_of_dom(p, el)
+    if f < 0:
+        return (false, -1, base.Rect(0.0, 0.0, 0.0, 0.0), -1)
+    layout.BoxFragment bf = l^.fragments[f]
+    computed.ComputedStyle cs = p^.doc.styled.store.styles[bf.style]
+    f32 h = cs.font.size * 1.15
+    f32 x = bf.rect.x + bf.border.left + bf.padding.left
+    f32 y = bf.rect.y + bf.border.top + bf.padding.top
+    if bf.line_count > 0:
+        layout.LineFragment ln = l^.lines[bf.line_begin]
+        y = ln.rect.y
+        h = ln.rect.h
+    return (true, f, base.Rect(x, y, 1.0, h), bf.style)
+
+// The caret rect for `pos` in viewport coordinates (empty when it has none).
+private base.Rect caret_on_screen(^Page p, editing.Pos pos):
+    (bool ok, i32 cont, base.Rect r, i32 _) = caret_geom(p, pos)
+    if !ok:
+        return base.Rect(0.0, 0.0, 0.0, 0.0)
+    base.Point o = paint.content_offset(placement_now(p), cont)
+    return base.translate(r, o.x, o.y)
+
+// ── hit-testing ─────────────────────────────────────────────────────────────
+
+// One place a caret can go on screen: a text fragment or a `<br>`'s box.
+private type Spot:
+    i32 text
+    i32 frag
+    base.Rect r
+
+// Every caret place inside `host`, in viewport coordinates.
+private ref []Spot spots_in(^Page p, lexbor.Node host):
+    edit_index(p)
+    ref []Spot out
+    ^layout.Layout l = &p^.doc.frags
+    ^EditUi u = &p^.eui
+    ^paint.Placement pl = placement_now(p)
+    for i in 0..<#len(u^.text_dom):
+        lexbor.Node d = u^.text_dom[i]
+        if d == nil || !editing.contains(host, d):
+            continue
+        layout.TextFragment t = l^.texts[i]
+        base.Point o = paint.text_offset(pl, i32(i))
+        base.Rect r = base.Rect(t.origin.x + o.x, t.origin.y - t.ascent + o.y, t.width, t.ascent + t.descent)
+        out = #append(out, Spot(i32(i), -1, r))
+    for i in 0..<#len(l^.fragments):
+        i32 n = l^.fragments[i].node
+        if n < 0 || n >= #len(p^.doc.styled.tree.nodes):
+            continue
+        lexbor.Node d = lexbor.Node(p^.doc.styled.tree.nodes[n].dom)
+        if d == nil || !editing.is_br(d) || !editing.contains(host, d):
+            continue
+        base.Point o = paint.box_offset(pl, i32(i))
+        out = #append(out, Spot(-1, i32(i), base.translate(l^.fragments[i].rect, o.x, o.y)))
+    return out
+
+private f32 absf(f32 v):
+    return v if v >= 0.0 else -v
+
+// The vertical distance from `y` to `r`'s span (0 inside).
+private f32 ydist(base.Rect r, f32 y):
+    if y < r.y:
+        return r.y - y
+    if y > r.y + r.h:
+        return y - r.y - r.h
+    return 0.0
+
+private f32 xdist(base.Rect r, f32 x):
+    if x < r.x:
+        return r.x - x
+    if x > r.x + r.w:
+        return x - r.x - r.w
+    return 0.0
+
+// The DOM position of spot `s` nearest to viewport x `x`.
+private editing.Pos spot_pos(^Page p, Spot s, f32 x):
+    ^layout.Layout l = &p^.doc.frags
+    if s.text < 0:
+        i32 n = l^.fragments[s.frag].node
+        lexbor.Node br = lexbor.Node(p^.doc.styled.tree.nodes[n].dom)
+        return editing.before(br)
+    layout.TextSource src = p^.eui.sources[s.text]
+    i32 k = layout.offset_in_fragment(l, s.text, x - s.r.x)
+    i32 raw = layout.raw_offset_at(l, &p^.doc.styled.tree, src, s.text, k)
+    lexbor.Node d = p^.eui.text_dom[s.text]
+    i32 len = editing.length(d)
+    return editing.Pos(d, raw if raw <= len else len)
+
+// The DOM position in `host` nearest to viewport point `at`: the nearest
+// line (vertically), then the nearest place on it.
+private editing.Pos hit_pos(^Page p, lexbor.Node host, base.Point at):
+    ref []Spot ss = spots_in(p, host)
+    defer #delete(ss)
+    if #len(ss) == 0:
+        return editing.norm(editing.first_pos(host))
+    f32 best_y = 1.0e30
+    for s in ss:
+        f32 d = ydist(s.r, at.y)
+        if d < best_y:
+            best_y = d
+    i64 best = -1
+    f32 best_x = 1.0e30
+    for i in 0..<#len(ss):
+        if ydist(ss[i].r, at.y) > best_y + 0.5:
+            continue
+        f32 d = xdist(ss[i].r, at.x)
+        if d < best_x:
+            best_x = d
+            best = i
+    return spot_pos(p, ss[best], at.x)
+
+// The position on the line `dir` lines from the caret (-1 up, +1 down) at
+// viewport x `x`; NO_POS when there is none (the first or last line).
+private editing.Pos line_pos(^Page p, lexbor.Node host, base.Rect caret, f32 x, i32 dir):
+    ref []Spot ss = spots_in(p, host)
+    defer #delete(ss)
+    f32 cy = caret.y + caret.h * 0.5
+    // The nearest line centre past the caret's in that direction.
+    f32 target = 0.0
+    bool found = false
+    for s in ss:
+        f32 sy = s.r.y + s.r.h * 0.5
+        bool past = sy < cy - caret.h * 0.5 if dir < 0 else sy > cy + caret.h * 0.5
+        if !past:
+            continue
+        if !found || (dir < 0 && sy > target) || (dir > 0 && sy < target):
+            target = sy
+            found = true
+    if !found:
+        return editing.NO_POS
+    return hit_pos(p, host, base.Point(x, target))
+
+// The start (end) of the visual line holding the caret.
+private editing.Pos line_edge(^Page p, lexbor.Node host, base.Rect caret, bool start):
+    ref []Spot ss = spots_in(p, host)
+    defer #delete(ss)
+    f32 cy = caret.y + caret.h * 0.5
+    i64 best = -1
+    for i in 0..<#len(ss):
+        if ydist(ss[i].r, cy) > 0.0:
+            continue
+        if best < 0 || (start && ss[i].r.x < ss[best].r.x) || (!start && ss[i].r.x + ss[i].r.w > ss[best].r.x + ss[best].r.w):
+            best = i
+    if best < 0:
+        return editing.NO_POS
+    Spot s = ss[best]
+    return spot_pos(p, s, s.r.x if start else s.r.x + s.r.w + 1.0)
+
+// ── focus ───────────────────────────────────────────────────────────────────
+
+// The focused editing host (nil: focus is not on one).
+private lexbor.Node focused_host(^Page p):
+    lexbor.Node el = focus_el(p)
+    if el == nil || !editing.is_host(el):
+        return nil
+    return el
+
+// `n` gained focus (input.dado set_focus): a host puts the caret at its
+// start unless the selection is already in it.
+private void editing_focused(^Page p, dom.Node n):
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil || !editing.is_host(el):
+        return
+    editing.focus_host(el)
+    p^.eui.overlay_dirty = true
+    restart_blink(p)
+
+// Whether the focused host shows a caret now (forms.dado's blink asks).
+private bool editing_caret_shown(^Page p):
+    if focused_host(p) == nil || !p^.window_focused:
+        return false
+    return p^.eui.overlay.has_caret
+
+// Damages the caret's rect (blink).
+private void editing_damage_caret(^Page p):
+    if !p^.eui.overlay.has_caret:
+        return
+    ^paint.EditOverlay o = &p^.eui.overlay
+    base.Point off = paint.content_offset(placement_now(p), o^.caret_container)
+    base.Rect r = base.outset(base.translate(o^.caret, off.x, off.y), base.Edges(1.0, 1.0, 1.0, 1.0))
+    veneer.invalidate_rect(&p^.doc, r)
+    p^.needs_paint = true
+
+// ── keys ────────────────────────────────────────────────────────────────────
+
+// After an edit or a caret move: the caret shows, is revealed, the overlay is rebuilt.
+private void edit_moved(^Page p):
+    p^.eui.reveal = true
+    p^.eui.overlay_dirty = true
+    restart_blink(p)
+
+// A key at a focused editing host; answers whether it was handled.
+private bool editing_key(^Page p, []const char8 key, []const char8 txt, u8 mods):
+    lexbor.Node host = focused_host(p)
+    if host == nil:
+        return false
+    bool shift = (mods & MOD_SHIFT) != 0
+    bool prim = primary_mod(p, mods)
+    bool word = word_mod(p, mods)
+    bool ctrl_meta = (mods & (MOD_CTRL | MOD_META)) != 0
+    // The selection must be in the focused host for edits.
+    editing.Ctx c = editing.context()
+    if c.host != host:
+        editing.focus_host(host)
+    if prim && #len(key) == 1:
+        char8 k = key[0]
+        if k >= 'A' && k <= 'Z':
+            k = char8(i32(k) + 32)
+        if k == 'a':
+            editing.select_all(host)
+            edit_moved(p)
+            return true
+        if k == 'c' || k == 'x':
+            ref []char8 sel = editing.selected_text()
+            if #len(sel) > 0:
+                []const char8 st = sel
+                clip_write(p, st)
+                if k == 'x':
+                    _ = editing.command(editing.Cmd.Cut)
+            #delete(sel)
+            edit_moved(p)
+            return true
+        if k == 'v':
+            ref []char8 t = clip_read(p)
+            []const char8 tv = t
+            if #len(tv) > 0:
+                _ = editing.command(editing.Cmd.Paste, tv)
+            #delete(t)
+            edit_moved(p)
+            return true
+        if k == 'z':
+            _ = editing.history(shift)
+            edit_moved(p)
+            return true
+        if k == 'y' && !p^.mac_keys:
+            _ = editing.history(true)
+            edit_moved(p)
+            return true
+        if k == 'b' || k == 'i' || k == 'u':
+            editing.Cmd cmd = editing.Cmd.Bold if k == 'b' else (editing.Cmd.Italic if k == 'i' else editing.Cmd.Underline)
+            _ = editing.command(cmd)
+            edit_moved(p)
+            return true
+        return false
+    if key == "Backspace":
+        _ = editing.command(editing.Cmd.DeleteWordBackward if word else editing.Cmd.DeleteBackward)
+        edit_moved(p)
+        return true
+    if key == "Delete":
+        _ = editing.command(editing.Cmd.DeleteWordForward if word else editing.Cmd.DeleteForward)
+        edit_moved(p)
+        return true
+    if key == "Enter":
+        if ctrl_meta:
+            return false
+        _ = editing.command(editing.Cmd.InsertLineBreak if shift else editing.Cmd.InsertParagraph)
+        edit_moved(p)
+        return true
+    if key == "ArrowLeft" || key == "ArrowRight":
+        bool fwd = key == "ArrowRight"
+        if p^.mac_keys && (mods & MOD_META) != 0:
+            edge_move(p, host, !fwd, shift)
+        else:
+            editing.move(fwd, word, shift)
+        edit_moved(p)
+        return true
+    if key == "Home" || key == "End":
+        bool start = key == "Home"
+        if prim:
+            doc_edge(host, start, shift)
+        else:
+            edge_move(p, host, start, shift)
+        edit_moved(p)
+        return true
+    if key == "ArrowUp" || key == "ArrowDown":
+        bool up = key == "ArrowUp"
+        if p^.mac_keys && (mods & MOD_META) != 0:
+            doc_edge(host, up, shift)
+        else:
+            vertical(p, host, -1 if up else 1, shift)
+        edit_moved(p)
+        return true
+    if key == "Tab" || key == "Escape":
+        return false
+    if #len(txt) > 0 && (!ctrl_meta || ((mods & MOD_CTRL) != 0 && (mods & MOD_ALT) != 0)):
+        if txt == "\r" || txt == "\n":
+            return false
+        if txt == "\t":
+            return false
+        _ = editing.command(editing.Cmd.InsertText, txt)
+        edit_moved(p)
+        return true
+    return false
+
+// The caret (or the focus, extending) to the host's start or end.
+private void doc_edge(lexbor.Node host, bool start, bool extend):
+    editing.Pos to = editing.norm(editing.first_pos(host) if start else editing.last_pos(host))
+    (editing.Pos a, editing.Pos _) = editing.selection()
+    if extend && a.node != nil:
+        editing.set_selection(a, to)
+    else:
+        editing.collapse_to(to)
+    editing.set_goal_x(-1.0)
+
+// Home/End: the start or end of the caret's visual line.
+private void edge_move(^Page p, lexbor.Node host, bool start, bool extend):
+    flush_for_query(p)
+    (editing.Pos a, editing.Pos f) = editing.selection()
+    if f.node == nil:
+        return
+    base.Rect r = caret_on_screen(p, f)
+    editing.Pos to = line_edge(p, host, r, start)
+    if to.node == nil:
+        return
+    if extend:
+        editing.set_selection(a, to)
+    else:
+        editing.collapse_to(to)
+    editing.set_goal_x(-1.0)
+
+// ArrowUp/Down: the line above or below at the remembered x.
+private void vertical(^Page p, lexbor.Node host, i32 dir, bool extend):
+    flush_for_query(p)
+    (editing.Pos a, editing.Pos f) = editing.selection()
+    if f.node == nil:
+        return
+    base.Rect r = caret_on_screen(p, f)
+    f32 gx = editing.goal_x()
+    if gx < 0.0:
+        gx = r.x
+    editing.Pos to = line_pos(p, host, r, gx, dir)
+    if to.node == nil:
+        // The first (last) line: to the host's start (end).
+        to = editing.norm(editing.first_pos(host) if dir < 0 else editing.last_pos(host))
+    if extend:
+        editing.set_selection(a, to)
+    else:
+        editing.collapse_to(to)
+    editing.set_goal_x(gx)
+
+// Text committed by the host (IME, dictation) at a focused editing host.
+private bool editing_text(^Page p, []const char8 txt):
+    if focused_host(p) == nil || #len(txt) == 0:
+        return false
+    _ = editing.command(editing.Cmd.InsertText, txt)
+    edit_moved(p)
+    return true
+
+// ── the pointer ─────────────────────────────────────────────────────────────
+
+// A primary press (not canceled) at `at` on `target`: in an editable host
+// the caret goes to the nearest position (Shift: the selection extends; a
+// double press selects a word, a triple the paragraph) and a drag starts.
+private void editing_down(^Page p, dom.Node target, base.Point at, u8 mods):
+    lexbor.Node el = dom.lexbor_of(target)
+    lexbor.Node host = editing.editing_host(el) if el != nil else nil
+    if host == nil:
+        return
+    flush_for_query(p)
+    ^EditUi u = &p^.eui
+    f32 dx = at.x - u^.click_at.x
+    f32 dy = at.y - u^.click_at.y
+    bool near = dx * dx + dy * dy <= MULTI_CLICK_PX * MULTI_CLICK_PX
+    if u^.drag_host == host && near && p^.now - u^.click_time <= MULTI_CLICK_MS:
+        u^.clicks = u^.clicks + 1 if u^.clicks < 3 else 1
+    else:
+        u^.clicks = 1
+    u^.click_at = at
+    u^.click_time = p^.now
+    editing.Pos pos = hit_pos(p, host, at)
+    editing.Ctx c
+    c.host = host
+    c.rich = !editing.plaintext_only(host)
+    c.collapse = true
+    if u^.clicks == 2:
+        (editing.Pos a, editing.Pos b) = editing.word_at(&c, pos)
+        editing.set_selection(a, b)
+    else if u^.clicks == 3:
+        editing.Para pa = editing.para_of_pos(host, editing.norm(pos))
+        editing.set_selection(editing.para_start(pa), editing.para_end(pa))
+    else if (mods & MOD_SHIFT) != 0 && editing.has_selection():
+        (editing.Pos a, editing.Pos _) = editing.selection()
+        editing.set_selection(a, pos)
+    else:
+        editing.collapse_to(pos)
+    editing.set_goal_x(-1.0)
+    u^.dragging = true
+    u^.drag_host = host
+    edit_moved(p)
+
+// The pointer moved: a drag extends the selection to it.
+private void editing_move(^Page p, base.Point at):
+    ^EditUi u = &p^.eui
+    if !u^.dragging || u^.drag_host == nil || !editing.connected(u^.drag_host):
+        return
+    (editing.Pos a, editing.Pos f) = editing.selection()
+    if a.node == nil:
+        return
+    editing.Pos to = hit_pos(p, u^.drag_host, at)
+    if to.node != f.node || to.offset != f.offset:
+        editing.set_selection(a, to)
+        edit_moved(p)
+
+// The primary button went up: the drag ends.
+private void editing_up(^Page p):
+    p^.eui.dragging = false
+
+// ── after each frame ────────────────────────────────────────────────────────
+
+// The fragment rect union helper.
+private base.Rect edit_union(base.Rect a, base.Rect b):
+    if a.w <= 0.0 || a.h <= 0.0:
+        return b
+    if b.w <= 0.0 || b.h <= 0.0:
+        return a
+    f32 x0 = a.x if a.x < b.x else b.x
+    f32 y0 = a.y if a.y < b.y else b.y
+    f32 x1 = a.x + a.w if a.x + a.w > b.x + b.w else b.x + b.w
+    f32 y1 = a.y + a.h if a.y + a.h > b.y + b.h else b.y + b.h
+    return base.Rect(x0, y0, x1 - x0, y1 - y0)
+
+// Rebuilds the overlay for the selection and the layout on screen.
+private void rebuild_overlay(^Page p):
+    ^EditUi u = &p^.eui
+    ^paint.EditOverlay o = &u^.overlay
+    ^layout.Layout l = &p^.doc.frags
+    o^.layout = l
+    using #heap:
+        #truncate(o^.spans, 0)
+    o^.has_caret = false
+    o^.active = p^.window_focused
+    base.Rect drawn = base.Rect(0.0, 0.0, 0.0, 0.0)
+    (editing.Pos s, editing.Pos e) = editing.range()
+    if s.node == nil || !p^.doc.laid_out:
+        u^.drawn = drawn
+        return
+    edit_index(p)
+    ^paint.Placement pl = placement_now(p)
+    if editing.compare(s, e) != 0:
+        for i in 0..<#len(u^.text_dom):
+            lexbor.Node d = u^.text_dom[i]
+            if d == nil:
+                continue
+            layout.TextSource src = u^.sources[i]
+            editing.Pos lo = editing.Pos(d, src.raw_begin)
+            editing.Pos hi = editing.Pos(d, src.raw_end)
+            if editing.compare(hi, s) <= 0 || editing.compare(lo, e) >= 0:
+                continue
+            i32 a = src.raw_begin
+            i32 b = src.raw_end
+            if d == s.node && s.offset > a:
+                a = s.offset
+            if d == e.node && e.offset < b:
+                b = e.offset
+            if b <= a:
+                continue
+            i32 ka = layout.fragment_offset_of(l, &p^.doc.styled.tree, src, i32(i), a)
+            i32 kb = layout.fragment_offset_of(l, &p^.doc.styled.tree, src, i32(i), b)
+            if b >= src.raw_end:
+                kb = l^.texts[i].text_len
+            base.Rect r = layout.span_in_fragment(l, i32(i), ka, kb)
+            if r.w <= 0.0:
+                continue
+            using #heap:
+                o^.spans = #append(o^.spans, paint.EditSpan(i32(i), r.x, r.x + r.w))
+            base.Point off = paint.text_offset(pl, i32(i))
+            drawn = edit_union(drawn, base.translate(r, off.x, off.y))
+    lexbor.Node host = focused_host(p)
+    if host != nil && editing.compare(s, e) == 0 && editing.contains(host, s.node):
+        (bool ok, i32 cont, base.Rect r, i32 st) = caret_geom(p, s)
+        if ok:
+            o^.has_caret = true
+            o^.caret_container = cont
+            o^.caret = base.Rect(r.x, r.y, 1.0, r.h)
+            base.Color tc = base.Color(0.0, 0.0, 0.0, 1.0)
+            if st >= 0 && st < #len(p^.doc.styled.store.styles):
+                computed.ComputedStyle cs = p^.doc.styled.store.styles[st]
+                tc = computed.used_color(cs.ui.caret_color, cs.text.color)
+            o^.caret_color = tc
+            base.Point off = paint.content_offset(pl, cont)
+            drawn = edit_union(drawn, base.translate(o^.caret, off.x, off.y))
+    u^.drawn = drawn
+
+// The editing host's white-space, told to editing (spaces rebalanced or not).
+private void note_spaces(^Page p, lexbor.Node host):
+    i32 f = frag_of_dom(p, host)
+    if f < 0:
+        return
+    computed.ComputedStyle cs = p^.doc.styled.store.styles[p^.doc.frags.fragments[f].style]
+    editing.set_preserves_spaces(host, !layout.ws_collapses(cs.text.white_space))
+
+// After the frame's style and layout (page.dado `frame`): selectionchange,
+// the overlay and its damage, a caret to reveal.
+private void editing_after_frame(^Page p):
+    ^EditUi u = &p^.eui
+    i64 g0 = dom.generation()
+    editing.flush_events()
+    if dom.generation() != g0:
+        // A selectionchange listener changed the DOM: style it next frame.
+        p^.frame_requested = true
+    if !u^.registered:
+        paint.register_overlay(&u^.overlay)
+        u^.registered = true
+    if !p^.doc.laid_out:
+        return
+    lexbor.Node host = focused_host(p)
+    if host != nil:
+        note_spaces(p, host)
+    i64 serial = editing.serial()
+    bool layout_changed = u^.overlay.layout != &p^.doc.frags || !u^.index_ok
+    if serial == u^.painted_serial && !u^.overlay_dirty && !layout_changed && u^.overlay.active == p^.window_focused && u^.overlay_host == host:
+        if !u^.reveal:
+            return
+    base.Rect old = u^.drawn
+    rebuild_overlay(p)
+    u^.painted_serial = serial
+    u^.overlay_dirty = false
+    u^.overlay_host = host
+    base.Rect dmg = edit_union(old, u^.drawn)
+    if dmg.w > 0.0 && dmg.h > 0.0:
+        veneer.invalidate_rect(&p^.doc, base.outset(dmg, base.Edges(2.0, 2.0, 2.0, 2.0)))
+        p^.needs_paint = true
+    if u^.reveal:
+        u^.reveal = false
+        (editing.Pos _, editing.Pos f) = editing.selection()
+        if host != nil && f.node != nil:
+            (bool ok, i32 _, base.Rect r, i32 _) = caret_geom(p, f)
+            if ok && veneer.scroll_caret_into_view(&p^.doc, host, r):
+                p^.needs_paint = true
+                rebuild_overlay(p)
+
+// On close, the overlay stops being painted and the document's editing state goes.
+private void editing_close(^Page p):
+    if p^.eui.registered:
+        paint.unregister_overlay(&p^.eui.overlay)
+        p^.eui.registered = false
+    using #heap:
+        #delete(p^.eui.overlay.spans)
+    editing.forget(p^.dom_id)

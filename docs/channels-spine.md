@@ -15,8 +15,8 @@ and a `#drain` commits when its loop ends, by any exit. Storage is static, or
 inline in the value holding the channel, and all-zero bytes are an empty channel:
 nothing to initialise, nothing to free, and it works with no operating system.
 
-This guide says when to reach for one, what each side may rely on, how the web
-reads the same bytes, the patterns, and — in the appendices — what it costs and
+This guide says when to reach for one, what each side may rely on, what holds
+on the web, the patterns, and — in the appendices — what it costs and
 what has been proven. The language's own rules are in `docs/language.md`
 (*A channel is a mailbox*) and behind `dadoc --explain` for each code
 (`ERR0528`–`ERR0532`, `ERR0614`, `ERR0719`–`ERR0721`, `ERR0823`–`LNT0825`).
@@ -56,7 +56,8 @@ discard statement (`#drain(ch)` alone on a line) are consumer operations;
   consumers. `--no-assert` strips the check.
 * **Statically**, two thread roots — `main`, and each function handed to
   `core:threads.spawn` — that both reach a walk of one package-level channel are
-  `LNT0825`: a warning, an error under `--strict`.
+  `LNT0825`, a lint: an error under `dado` check and build, which pass
+  `--strict`, and a warning with `--lenient`.
 * A walk of a channel begun inside a walk of the same channel is refused where the
   compiler sees it (`ERR0823`) and traps in a debug build where it does not
   (through a call).
@@ -144,49 +145,18 @@ because nothing is concurrent — and cheap: a `#send` in wasm measured 3–5 ns
 with the stdout and status of its native build; `corpus/channel_loop` is the
 pattern, built to do exactly that.
 
-**Threads are opt-in**, and need the page served cross-origin isolated
-(`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy:
-require-corp`) so memory can be shared with workers. On shared memory wasm's
-atomics are sequentially consistent, stronger than every order the helpers ask
-for. Threaded `#WEB` is not built on this base; nothing here depends on it.
+**Threads are opt-in** (`--web-threads`), and need the page served
+cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp`) so memory can be shared with
+workers; `docs/language.md` (*Threads on the web*) has the rest. On shared
+memory wasm's atomics are sequentially consistent, stronger than every order the
+helpers ask for.
 
-**The layout is read from JavaScript with no call per message.** Each channel
-is one C struct; the program's **channel directory** is a table of every number
-another party needs — each channel's index, kind, capacity, name, address,
-`sizeof`, the offsets of its words and slots, the slot stride, and each payload
-field's name, offset, size and kind — every one written by C (`offsetof`,
-`sizeof`), none by the compiler. On `#WEB` the module exports
-`dado_rt__channel_directory`, which answers the table's address; a host calls it
-**once**, and after that every send, walk, look and length is loads and stores
-on the module's memory. `tools/web/channels.mjs` is the reference reader — the
-helper family transliterated line for line over typed-array views — and
-`tests/web/channels/` proves it: JavaScript drains a program's queue and
-`latest`, sends into two more that the program drains on its next frame, and
-the calls into wasm are four whatever the message count (the directory, two
-frames, the console's flush), with stdout byte-identical to the native build.
-
-What the reader derives and what it assumes:
-
-* **Derived from the directory:** every number about a channel.
-* **Hard-coded:** the directory's own three structs, whose pointer-width fields
-  no `offsetof` describes — the wasm32 layout (4-byte pointers, 8-aligned
-  `uint64_t`; an entry is 96 bytes, a field row 24), checked against the table
-  (the version, each entry's index); and that a queue slot's message sits
-  8 bytes in, after its `seq` — true of every message whose alignment is at most
-  8, which is every message of scalars, and checked against each field's
-  extent. A directory row for the message's offset in a slot would retire the
-  second assumption.
-* **Which accesses.** Every word another party writes is read and written with
-  `Atomics.*`: sequentially consistent on shared memory, and legal and equivalent
-  to a plain access on an unshared one — so the reader has one path, right on
-  both. 64-bit counters are `BigUint64Array` elements; a walk counts from the
-  head as a Number, so a message costs no BigInt arithmetic while positions are
-  below 2⁵³. The payload is plain data ordered by `seq`, read and written
-  through a `DataView`, little-endian.
-* **A `ref` payload does not cross.** JavaScript cannot own memory the
-  program's allocator holds, so the reader refuses to send a `ref` and a drain
-  from JavaScript of a channel carrying one would leak it: such a channel is the
-  program's to consume.
+**A channel is the program's own.** Each channel is one C struct, and the
+module exports nothing that lays it out: JavaScript reaches a channel through the
+program, by a DadoScript handler bound to it (below) or an `export` the page calls
+that sends into it or drains it. A `ref` payload never leaves the program:
+JavaScript cannot own memory the program's allocator holds.
 
 **DadoScript's check points.** The runtime that delivers channels to DadoScript handlers
 tests `CHANNEL_ANY` — bit 0 of `dado_rt__flags` — on every return from wasm and at
@@ -198,7 +168,7 @@ took before it looks again. Clear, then walk: the helpers guarantee that at
 quiescence an unconsumed entry leaves its bit and `CHANNEL_ANY` set, so nothing is
 missed. The watcher runs on the consumer's thread.
 
-**Natively** (a0.15, `core:script`'s `channels.dado`) a script's `receive(ch,
+**Natively** (`core:script`'s `channels.dado`) a script's `receive(ch,
 handler)` makes its VM the channel's consumer, and the VM's thread tests
 `CHANNEL_ANY` at its safe points: a Dado function the script called returning
 into it, a call into the script returning to Dado, and `#script_pump(vm)`. Several
@@ -224,7 +194,7 @@ So a debug build catches the conflict at run time from either side: the
 engine's walk finds a thread's id and refuses, and a Dado walk finds the
 engine's and traps, naming it as the first consumer. The static diagnostic
 belongs to the DadoScript runtime's reach scan, which sees both the `receive` and the
-walk. `tests/web/channels/` exercises both directions.
+walk.
 
 ## Patterns
 
@@ -392,5 +362,4 @@ take on `latest` is lock-free, not wait-free.
 **Tested beyond the model:** `core:threads`' channel `@test`s (many producers, every walk kind, `ref` payloads, the guards) — `./dado test --sanitize=thread --cc gcc collections/core/threads`, 6 passed, sanitized, at this guide's commit; the fan-in and `core:jobs` samples above, given a `main`, TSan-clean under gcc 13;
 `corpus/channel_loop` — three worker threads and an input thread against the
 frame loop — TSan-clean under gcc 13 (3/3) and clang 18 with its TSan runtime
-(3/3), and byte-identical under node; the JavaScript reader against the native
-program in `tests/web/channels/`.
+(3/3), and byte-identical under node.

@@ -1,0 +1,370 @@
+package raster
+
+import "core:math"
+
+// A premultiplied RGBA8 bitmap, row-major, `w * 4` bytes a row (the layout
+// of images.Image's pixels).
+type Surface:
+    i32 w
+    i32 h
+    ref []u8 px
+
+// A transparent `w` × `h` surface on the heap.
+Surface surface_create(i32 w, i32 h):
+    Surface s
+    s.w = math.max(w, 0)
+    s.h = math.max(h, 0)
+    s.px = #make([]u8, int(s.w) * int(s.h) * 4, #heap)
+    return s
+
+void surface_free(^Surface s):
+    #delete(s^.px)
+    s^.w = 0
+    s^.h = 0
+
+// Every pixel transparent.
+void surface_clear(^Surface s):
+    zero_bytes(s^.px, int(s^.w) * int(s^.h) * 4)
+
+IRect surface_rect(^Surface s):
+    return IRect(0, 0, s^.w, s^.h)
+
+// The premultiplied pixel at (x, y).
+[4]u8 pixel(^Surface s, i32 x, i32 y):
+    [4]u8 p
+    if x < 0 || y < 0 || x >= s^.w || y >= s^.h:
+        return p
+    int o = (int(y) * int(s^.w) + int(x)) * 4
+    p[0] = s^.px[o]
+    p[1] = s^.px[o + 1]
+    p[2] = s^.px[o + 2]
+    p[3] = s^.px[o + 3]
+    return p
+
+// Compositing operators: canvas's globalCompositeOperation values (the
+// Porter-Duff set, `lighter`, and the separable blend modes, which composite
+// source-over).
+enum u8 Op: (
+    SourceOver,
+    SourceIn,
+    SourceOut,
+    SourceAtop,
+    DestinationOver,
+    DestinationIn,
+    DestinationOut,
+    DestinationAtop,
+    Lighter,
+    Copy,
+    Xor,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+)
+
+// The operator named `name` (canvas spelling), and whether there is one.
+(Op op, bool ok) op_from_name([]const char8 name):
+    [22][]const char8 names = ["source-over", "source-in", "source-out", "source-atop", "destination-over", "destination-in", "destination-out", "destination-atop", "lighter", "copy", "xor", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion"]
+    for i in 0..<22:
+        if names[i] == name:
+            return (Op(u8(i)), true)
+    return (Op.SourceOver, false)
+
+// Whether `op` changes the destination where the source is transparent
+// (canvas then composites over the whole clip region, not just the shape).
+bool op_unbounded(Op op):
+    return op == Op.SourceIn || op == Op.SourceOut || op == Op.DestinationIn || op == Op.DestinationAtop || op == Op.Copy
+
+private bool op_is_blend(Op op):
+    return u8(op) >= u8(Op.Multiply)
+
+// A span source: fills `out` with `n` premultiplied RGBA pixels for the
+// device pixels (x .. x+n-1, y) (gradients and patterns implement it).
+type SpanFn: (void(rawptr, i32, i32, i32, []u8) proc, rawptr data)
+
+// What a mask is filled with: a solid premultiplied colour, or a span
+// source when `shader.proc` is set.
+type Paint:
+    [4]u8 color
+    SpanFn shader
+
+// A solid paint from straight (not premultiplied) 0..1 RGBA.
+Paint solid(f32 r, f32 g, f32 b, f32 a):
+    Paint p
+    f32 al = math.clamp(a, 0.0, 1.0)
+    p.color[0] = unit_byte(math.clamp(r, 0.0, 1.0) * al)
+    p.color[1] = unit_byte(math.clamp(g, 0.0, 1.0) * al)
+    p.color[2] = unit_byte(math.clamp(b, 0.0, 1.0) * al)
+    p.color[3] = unit_byte(al)
+    return p
+
+// A paint drawing through span source `f`.
+Paint shaded(SpanFn f):
+    Paint p
+    p.shader = f
+    return p
+
+u8 unit_byte(f32 v):
+    f32 x = v * 255.0 + 0.5
+    if !(x > 0.0):
+        return 0
+    if x >= 255.0:
+        return 255
+    return u8(x)
+
+// x / 255, rounded, for 0 <= x <= 255 * 255 * 2.
+u32 div255(u32 x):
+    u32 t = x + 128
+    return (t + (t >> 8)) >> 8
+
+// Scratch for `composite` (one row of source pixels).
+type Compositor:
+    ref []u8 row
+
+Compositor compositor():
+    Compositor c
+    c.row = #make([]u8, 1024, #heap)
+    return c
+
+void compositor_free(^Compositor c):
+    #delete(c^.row)
+
+// Draws `paint` through coverage mask `m` into `s` with operator `op` and
+// global alpha `alpha` (0..1), inside `clip_rect` and, when `clip` is not
+// nil, through clip mask `clip` (whose coverage lerps between the old and the
+// new pixel). Unbounded operators (`op_unbounded`) also change the clip
+// region outside the shape, as the shape's source is transparent there.
+void composite(^Compositor cp, ^Surface s, ^Mask m, Paint paint, Op op, f32 alpha, IRect clip_rect, ^Mask clip):
+    IRect reg = irect_intersect(clip_rect, surface_rect(s))
+    if clip != nil:
+        reg = irect_intersect(reg, mask_rect(clip))
+    bool unb = op_unbounded(op)
+    if !unb:
+        reg = irect_intersect(reg, mask_rect(m))
+    if irect_empty(reg):
+        return
+    u32 ga = u32(unit_byte(alpha))
+    if ga == 0 && !unb:
+        return
+    bool solid_src = paint.shader.proc == nil
+    int need = int(reg.w) * 4
+    if #len(cp^.row) < need:
+        cp^.row = #resize(cp^.row, need)
+    u32 sr = u32(paint.color[0])
+    u32 sg = u32(paint.color[1])
+    u32 sb = u32(paint.color[2])
+    u32 sa = u32(paint.color[3])
+    bool fast = solid_src && op == Op.SourceOver && clip == nil
+    (u8 fa, u8 fb) = pd_factors(op)
+    bool blend = op_is_blend(op)
+    for y in reg.y..<(reg.y + reg.h):
+        if !solid_src:
+            paint.shader.proc(paint.shader.data, reg.x, y, reg.w, cp^.row[..<need])
+        int drow = (int(y) * int(s^.w)) * 4
+        bool in_mask_row = y >= m^.y && y < m^.y + m^.h
+        int mrow = int(y - m^.y) * int(m^.w)
+        int crow = 0
+        if clip != nil:
+            crow = int(y - clip^.y) * int(clip^.w)
+        for x in reg.x..<(reg.x + reg.w):
+            u32 cov = 0
+            if in_mask_row && x >= m^.x && x < m^.x + m^.w:
+                cov = u32(m^.cov[#no_bounds mrow + int(x - m^.x)])
+            u32 k = div255(cov * ga)
+            int o = drow + int(x) * 4
+            if fast:
+                if k == 0:
+                    continue
+                u32 a = div255(sa * k)
+                if a == 0:
+                    continue
+                u32 r = div255(sr * k)
+                u32 g = div255(sg * k)
+                u32 b = div255(sb * k)
+                if a == 255:
+                    s^.px[#no_bounds o] = u8(r)
+                    s^.px[#no_bounds o + 1] = u8(g)
+                    s^.px[#no_bounds o + 2] = u8(b)
+                    s^.px[#no_bounds o + 3] = 255
+                    continue
+                u32 ia = 255 - a
+                s^.px[#no_bounds o] = u8(r + div255(u32(s^.px[#no_bounds o]) * ia))
+                s^.px[#no_bounds o + 1] = u8(g + div255(u32(s^.px[#no_bounds o + 1]) * ia))
+                s^.px[#no_bounds o + 2] = u8(b + div255(u32(s^.px[#no_bounds o + 2]) * ia))
+                s^.px[#no_bounds o + 3] = u8(a + div255(u32(s^.px[#no_bounds o + 3]) * ia))
+                continue
+            // the source pixel, times coverage and alpha
+            u32 pr = sr
+            u32 pg = sg
+            u32 pb = sb
+            u32 pa = sa
+            if !solid_src:
+                int so = int(x - reg.x) * 4
+                pr = u32(cp^.row[#no_bounds so])
+                pg = u32(cp^.row[#no_bounds so + 1])
+                pb = u32(cp^.row[#no_bounds so + 2])
+                pa = u32(cp^.row[#no_bounds so + 3])
+            pr = div255(pr * k)
+            pg = div255(pg * k)
+            pb = div255(pb * k)
+            pa = div255(pa * k)
+            u32 cc = 255
+            if clip != nil:
+                cc = u32(clip^.cov[#no_bounds crow + int(x - clip^.x)])
+                if cc == 0:
+                    continue
+            u32 dr = u32(s^.px[#no_bounds o])
+            u32 dg = u32(s^.px[#no_bounds o + 1])
+            u32 db = u32(s^.px[#no_bounds o + 2])
+            u32 da = u32(s^.px[#no_bounds o + 3])
+            [4]u32 res
+            if blend:
+                res = blend_px(op, pr, pg, pb, pa, dr, dg, db, da)
+            else:
+                u32 xa = factor(fa, pa, da)
+                u32 xb = factor(fb, pa, da)
+                res[0] = math.min(div255(pr * xa + dr * xb), u32(255))
+                res[1] = math.min(div255(pg * xa + dg * xb), u32(255))
+                res[2] = math.min(div255(pb * xa + db * xb), u32(255))
+                res[3] = math.min(div255(pa * xa + da * xb), u32(255))
+            if cc < 255:
+                u32 ic = 255 - cc
+                res[0] = div255(res[0] * cc + dr * ic)
+                res[1] = div255(res[1] * cc + dg * ic)
+                res[2] = div255(res[2] * cc + db * ic)
+                res[3] = div255(res[3] * cc + da * ic)
+            s^.px[#no_bounds o] = u8(res[0])
+            s^.px[#no_bounds o + 1] = u8(res[1])
+            s^.px[#no_bounds o + 2] = u8(res[2])
+            s^.px[#no_bounds o + 3] = u8(res[3])
+
+// Porter-Duff factor codes: 0 zero, 1 one, 2 αd, 3 1−αd, 4 αs, 5 1−αs.
+private (u8 fa, u8 fb) pd_factors(Op op):
+    if op == Op.SourceOver:
+        return (1, 5)
+    if op == Op.SourceIn:
+        return (2, 0)
+    if op == Op.SourceOut:
+        return (3, 0)
+    if op == Op.SourceAtop:
+        return (2, 5)
+    if op == Op.DestinationOver:
+        return (3, 1)
+    if op == Op.DestinationIn:
+        return (0, 4)
+    if op == Op.DestinationOut:
+        return (0, 5)
+    if op == Op.DestinationAtop:
+        return (3, 4)
+    if op == Op.Lighter:
+        return (1, 1)
+    if op == Op.Copy:
+        return (1, 0)
+    if op == Op.Xor:
+        return (3, 5)
+    return (1, 5)
+
+private u32 factor(u8 f, u32 sa, u32 da):
+    if f == 0:
+        return 0
+    if f == 1:
+        return 255
+    if f == 2:
+        return da
+    if f == 3:
+        return 255 - da
+    if f == 4:
+        return sa
+    return 255 - sa
+
+// A separable blend mode, composited source-over (Compositing 1 §5.8, in
+// premultiplied form): Cr = (1 − αb)·Cs + (1 − αs)·Cb + αs·αb·B(cb, cs).
+private [4]u32 blend_px(Op op, u32 sr, u32 sg, u32 sb, u32 sa, u32 dr, u32 dg, u32 db, u32 da):
+    f32 as = f32(sa) / 255.0
+    f32 ab = f32(da) / 255.0
+    [4]u32 out
+    [3]u32 sc = [sr, sg, sb]
+    [3]u32 dc = [dr, dg, db]
+    for i in 0..<3:
+        f32 cs_p = f32(sc[i]) / 255.0
+        f32 cb_p = f32(dc[i]) / 255.0
+        f32 cs = cs_p / as if as > 0.0 else 0.0
+        f32 cb = cb_p / ab if ab > 0.0 else 0.0
+        f32 bl = blend_fn(op, math.clamp(cb, 0.0, 1.0), math.clamp(cs, 0.0, 1.0))
+        f32 r = (1.0 - ab) * cs_p + (1.0 - as) * cb_p + as * ab * bl
+        out[i] = u32(unit_byte(r))
+    out[3] = u32(unit_byte(as + ab - as * ab))
+    return out
+
+private f32 blend_fn(Op op, f32 cb, f32 cs):
+    if op == Op.Multiply:
+        return cb * cs
+    if op == Op.Screen:
+        return cb + cs - cb * cs
+    if op == Op.Overlay:
+        return hard_light(cs, cb)
+    if op == Op.Darken:
+        return math.min(cb, cs)
+    if op == Op.Lighten:
+        return math.max(cb, cs)
+    if op == Op.ColorDodge:
+        if cb == 0.0:
+            return 0.0
+        if cs >= 1.0:
+            return 1.0
+        return math.min(1.0, cb / (1.0 - cs))
+    if op == Op.ColorBurn:
+        if cb >= 1.0:
+            return 1.0
+        if cs <= 0.0:
+            return 0.0
+        return 1.0 - math.min(1.0, (1.0 - cb) / cs)
+    if op == Op.HardLight:
+        return hard_light(cb, cs)
+    if op == Op.SoftLight:
+        if cs <= 0.5:
+            return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+        f32 d = 0.0
+        if cb <= 0.25:
+            d = ((16.0 * cb - 12.0) * cb + 4.0) * cb
+        else:
+            d = f32(math.root(f64(cb)))
+        return cb + (2.0 * cs - 1.0) * (d - cb)
+    if op == Op.Difference:
+        return absf(cb - cs)
+    if op == Op.Exclusion:
+        return cb + cs - 2.0 * cb * cs
+    return cs
+
+private f32 hard_light(f32 cb, f32 cs):
+    if cs <= 0.5:
+        return cb * 2.0 * cs
+    f32 t = 2.0 * cs - 1.0
+    return cb + t - cb * t
+
+// Draws surface `src` with its top-left at (dx, dy) into `dst`, source-over,
+// times `alpha` (a group drawn into a layer, then composited with opacity).
+void composite_surface(^Surface dst, ^Surface src, i32 dx, i32 dy, f32 alpha):
+    u32 ga = u32(unit_byte(alpha))
+    if ga == 0:
+        return
+    IRect reg = irect_intersect(surface_rect(dst), IRect(dx, dy, src^.w, src^.h))
+    for y in reg.y..<(reg.y + reg.h):
+        for x in reg.x..<(reg.x + reg.w):
+            int so = (int(y - dy) * int(src^.w) + int(x - dx)) * 4
+            u32 a = div255(u32(src^.px[#no_bounds so + 3]) * ga)
+            if a == 0:
+                continue
+            int o = (int(y) * int(dst^.w) + int(x)) * 4
+            u32 ia = 255 - a
+            for c in 0..<3:
+                u32 sv = div255(u32(src^.px[#no_bounds so + c]) * ga)
+                dst^.px[#no_bounds o + c] = u8(math.min(sv + div255(u32(dst^.px[#no_bounds o + c]) * ia), u32(255)))
+            dst^.px[#no_bounds o + 3] = u8(math.min(a + div255(u32(dst^.px[#no_bounds o + 3]) * ia), u32(255)))

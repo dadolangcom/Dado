@@ -1,0 +1,1024 @@
+package layout
+
+// Table layout: CSS 2.1 §17 as Blink's TablesNG lays it out
+// (column widths from the cells' min/max-content, then rows). The grid comes from
+// box generation (table_boxgen.dado, table_grid.dado). `layout_block`
+// dispatches a BOX_TABLE box here (`layout_table`) after `block_widths`
+// gave it its width (`table_used_width`); intrinsic sizes go through
+// `table_intrinsic`.
+//
+// Coordinates: as everywhere in layout, a fragment's rect is relative to its
+// container's border box. The table's fragment includes its captions (as
+// Chrome's box does): captions at the top and bottom, the grid's border box
+// between them. Row group fragments are children of the table's, rows of
+// their group's, cells of their row's (a row-spanning cell of its first
+// row's); columns and column groups get fragments that are not linked into
+// the fragment tree (paint reads them for column backgrounds).
+
+import "vendor:veneer/base"
+import "vendor:veneer/css/computed"
+
+// The tables of one layout pass (Ctx.tables).
+type TableCache:
+    // Per box: its TableInfo index (table boxes only), -1 when not built yet.
+    ref []i32 info_of
+    ref []TableInfo infos
+    // Per box: a cell's used border in the collapsing model (`cell_border_set`).
+    ref []base.Edges cell_border
+    ref []bool cell_border_set
+
+// One column's width constraints (auto layout).
+type ColC:
+    // Border-box min-/max-content widths.
+    f32 min
+    f32 max
+    // Its percentage, or < 0.
+    f32 percent
+    // A length width applies (a "fixed" column).
+    bool constrained
+    // No cell starts in it and no column width applies: it takes no width.
+    bool mergeable
+    // Fixed layout: border and padding added to a percentage cell's share.
+    f32 extra
+
+// What one table's layout keeps between calls of a pass.
+type TableInfo:
+    i32 table
+    Grid g
+    bool collapse
+    // border-spacing (0 when collapsing).
+    f32 sh
+    f32 sv
+    // The table's used border (collapsing: half of its outer edges).
+    base.Edges border
+    // table-layout: fixed applies (and the width is not auto).
+    bool fixed
+    bool cons_done
+    ref []ColC cols
+    // The grid's min-/max-content widths with the spacing (the table's content box, captions aside).
+    f32 grid_min
+    f32 grid_max
+    // The captions' widest min-content contribution (margin box).
+    f32 caption_min
+
+// Truncation to Blink's LayoutUnit (1/64 px), for non-negative values.
+private f32 lu(f32 x):
+    if x <= 0.0:
+        return 0.0 - f32(i64((0.0 - x) * 64.0)) / 64.0
+    return f32(i64(x * 64.0)) / 64.0
+
+// The TableInfo of table box `t` in this pass (built on first use).
+i32 table_info(^Ctx c, i32 t):
+    for i32(#len(c.tables.info_of)) <= t:
+        c.tables.info_of = #append(c.tables.info_of, -1)
+    i32 have = c.tables.info_of[t]
+    if have >= 0:
+        return have
+    TableInfo ti
+    ti.table = t
+    ti.g = grid_of(c.out.boxes[:], t)
+    computed.ComputedStyle s = st(c, c.out.boxes[t].style)
+    ti.collapse = s.table.border_collapse == computed.BorderCollapse.Collapse
+    ti.sh = 0.0 if ti.collapse else s.table.spacing_h
+    ti.sv = 0.0 if ti.collapse else s.table.spacing_v
+    ti.fixed = s.table.table_layout == computed.TableLayout.Fixed && s.box.width.kind != computed.SizeKind.Auto
+    ti.border = border_of(c, c.out.boxes[t].style)
+    if ti.collapse:
+        Collapsed k = collapse_borders(c.out.boxes[:], c.ss, &ti.g)
+        if ti.g.ncols > 0 && ti.g.nrows > 0:
+            ti.border = table_collapsed_border(&k)
+        else:
+            ti.border = base.Edges(ti.border.top / 2.0, ti.border.right / 2.0, ti.border.bottom / 2.0, ti.border.left / 2.0)
+        i32 nb = i32(#len(c.out.boxes))
+        for i32(#len(c.tables.cell_border)) < nb:
+            c.tables.cell_border = #append(c.tables.cell_border, base.Edges(0.0, 0.0, 0.0, 0.0))
+            c.tables.cell_border_set = #append(c.tables.cell_border_set, false)
+        for cell in ti.g.cells:
+            c.tables.cell_border[cell] = cell_collapsed_border(c.out.boxes[:], &k, cell)
+            c.tables.cell_border_set[cell] = true
+    i32 id = i32(#len(c.tables.infos))
+    c.tables.infos = #append(c.tables.infos, ti)
+    c.tables.info_of[t] = id
+    return id
+
+private base.Edges zero_edges():
+    return base.Edges(0.0, 0.0, 0.0, 0.0)
+
+// The used border of `box`: its style's, except for table parts (rows,
+// groups and columns have none; cells and tables in the collapsing model
+// take their share of the collapsed borders).
+base.Edges used_border(^Ctx c, i32 box):
+    Box b = c.out.boxes[box]
+    if (b.flags & (BOX_TABLE | BOX_TABLE_PART)) == 0:
+        return border_of(c, b.style)
+    if (b.flags & BOX_TABLE) != 0:
+        return c.tables.infos[table_info(c, box)].border
+    if b.tpart != TP_CELL:
+        return zero_edges()
+    i32 t = table_of_part(c.out.boxes[:], box)
+    if t >= 0:
+        i32 k = table_info(c, t)
+        if c.tables.infos[k].collapse && box < i32(#len(c.tables.cell_border_set)) && c.tables.cell_border_set[box]:
+            return c.tables.cell_border[box]
+    return border_of(c, b.style)
+
+// The used padding of `box` against `cbw`: its style's, except that rows,
+// groups and columns have none, and a collapsing table's is 0.
+base.Edges used_padding(^Ctx c, i32 box, f32 cbw):
+    Box b = c.out.boxes[box]
+    if (b.flags & (BOX_TABLE | BOX_TABLE_PART)) == 0:
+        return padding_of(c, b.style, cbw)
+    if (b.flags & BOX_TABLE) != 0:
+        if c.tables.infos[table_info(c, box)].collapse:
+            return zero_edges()
+        return padding_of(c, b.style, cbw)
+    if b.tpart != TP_CELL:
+        return zero_edges()
+    return padding_of(c, b.style, cbw)
+
+// ---------------------------------------------------------------------------
+// Column constraints (auto layout)
+
+private bool pure_percent(computed.Size z):
+    return z.kind == computed.SizeKind.Lp && z.lp.percent && z.lp.calc < 0 && z.lp.px == 0.0
+
+private bool fixed_length(computed.Size z):
+    return z.kind == computed.SizeKind.Lp && computed.is_fixed(z.lp)
+
+// A cell's constraint: (min, max, percent, constrained), border-box widths.
+private (f32, f32, f32, bool) cell_constraint(^Ctx c, i32 cell):
+    Box b = c.out.boxes[cell]
+    computed.ComputedStyle s = st(c, b.style)
+    base.Edges bd = used_border(c, cell)
+    base.Edges pd = padding_of(c, b.style, -1.0)
+    f32 bp = bd.left + bd.right + pd.left + pd.right
+    f32 mn = min_content(c, cell) + bp
+    f32 mx = max_content(c, cell) + bp
+    if fixed_length(s.box.min_width):
+        f32 m = s.box.min_width.lp.px
+        if s.box.box_sizing == computed.BoxSizing.ContentBox:
+            m += bp
+        mn = maxf(mn, m)
+    f32 pct = -1.0
+    bool cons = false
+    if fixed_length(s.box.width):
+        f32 w = s.box.width.lp.px
+        if s.box.box_sizing == computed.BoxSizing.ContentBox:
+            w += bp
+        cons = true
+        mx = maxf(mn, w)
+    else if pure_percent(s.box.width):
+        pct = s.box.width.lp.pct
+    mx = maxf(mx, mn)
+    return (mn, mx, pct, cons)
+
+// Blink's NGTableTypes::Column::Encompass: a column takes in one cell.
+private void encompass(^ColC col, f32 mn, f32 mx, f32 pct, bool cons):
+    if col^.constrained:
+        if cons:
+            col^.max = maxf(col^.max, mx)
+        col^.min = maxf(col^.min, mn)
+    else if cons:
+        col^.max = mx
+        col^.constrained = true
+        col^.min = maxf(col^.min, mn)
+    else:
+        col^.min = maxf(col^.min, mn)
+        col^.max = maxf(col^.max, mx)
+    if pct > col^.percent:
+        col^.percent = pct
+    col^.max = maxf(col^.max, col^.min)
+
+// A percent column's size in `size`: its percentage, at least its min.
+private f32 pct_size(ColC col, f32 size):
+    return maxf(col.min, lu(col.percent * size / 100.0))
+
+// CSS Tables 3 §3.9.3, as Blink's DistributeInlineSizeToComputedInlineSizeAuto:
+// the widths of `cols` that share `target_in`.
+ref []f32 distribute_widths([]ColC cols, f32 target_in, bool treat_constrained):
+    i32 n = i32(#len(cols))
+    ref []f32 out = #make([]f32, n)
+    f32 g_min = 0.0
+    f32 g_pct = 0.0
+    f32 g_spec = 0.0
+    f32 g_max = 0.0
+    f32 inc_pct = 0.0
+    f32 inc_spec = 0.0
+    f32 inc_max = 0.0
+    f32 total_percent = 0.0
+    f32 total_auto_max = 0.0
+    f32 total_fixed_max = 0.0
+    i32 npct = 0
+    i32 nfixed = 0
+    i32 nauto = 0
+    f32 target = target_in
+    for col in cols:
+        if col.mergeable:
+            continue
+        if col.percent >= 0.0:
+            npct += 1
+            total_percent += col.percent
+            f32 p = pct_size(col, target)
+            g_min += col.min
+            g_pct += p
+            g_spec += p
+            g_max += p
+            inc_pct += p - col.min
+        else if col.constrained:
+            nfixed += 1
+            total_fixed_max += col.max
+            g_min += col.min
+            g_pct += col.min
+            g_spec += col.max
+            g_max += col.max
+            inc_spec += col.max - col.min
+        else:
+            nauto += 1
+            total_auto_max += col.max
+            g_min += col.min
+            g_pct += col.min
+            g_spec += col.min
+            g_max += col.max
+            inc_max += col.max - col.min
+    target = maxf(target, g_min)
+    i32 guess = 4
+    if g_min >= target:
+        guess = 0
+    else if g_pct >= target:
+        guess = 1
+    else if g_spec >= target:
+        guess = 2
+    else if g_max >= target:
+        guess = 3
+    i32 last = -1
+    f32 given = 0.0
+    if guess == 0:
+        for i in 0..<n:
+            if !cols[i].mergeable:
+                out[i] = cols[i].min
+        return out
+    if guess == 1:
+        // Percent columns grow by their share of (percent size - min).
+        f32 extra = target - g_min
+        for i in 0..<n:
+            ColC col = cols[i]
+            if col.mergeable:
+                continue
+            if col.percent >= 0.0:
+                last = i32(i)
+                f32 d = 0.0
+                if inc_pct != 0.0:
+                    d = lu((pct_size(col, target) - col.min) * extra / inc_pct)
+                given += d
+                out[i] = col.min + d
+            else:
+                out[i] = col.min
+        if last >= 0:
+            out[last] += extra - given
+        return out
+    if guess == 2:
+        // Constrained columns grow; percent columns at their percentage.
+        f32 extra = target - g_pct
+        for i in 0..<n:
+            ColC col = cols[i]
+            if col.mergeable:
+                continue
+            if col.percent >= 0.0:
+                out[i] = pct_size(col, target)
+            else if col.constrained:
+                last = i32(i)
+                f32 d = 0.0
+                if inc_spec != 0.0:
+                    d = lu((col.max - col.min) * extra / inc_spec)
+                given += d
+                out[i] = col.min + d
+            else:
+                out[i] = col.min
+        if last >= 0:
+            out[last] += extra - given
+        return out
+    if guess == 3:
+        // Auto columns grow; constrained at max, percent at their percentage.
+        f32 extra = target - g_spec
+        for i in 0..<n:
+            ColC col = cols[i]
+            if col.mergeable:
+                continue
+            if col.percent >= 0.0:
+                out[i] = pct_size(col, target)
+            else if col.constrained:
+                out[i] = col.max
+            else:
+                last = i32(i)
+                f32 d = 0.0
+                if inc_max != 0.0:
+                    d = lu((col.max - col.min) * extra / inc_max)
+                given += d
+                out[i] = col.min + d
+        if last >= 0:
+            out[last] += extra - given
+        return out
+    // Above every column's max.
+    f32 avail = target - g_max
+    if nauto > 0:
+        for i in 0..<n:
+            ColC col = cols[i]
+            if col.mergeable:
+                continue
+            if col.percent >= 0.0:
+                out[i] = pct_size(col, target)
+            else if col.constrained:
+                out[i] = col.max
+            else:
+                last = i32(i)
+                f32 d = lu(col.max * avail / total_auto_max) if total_auto_max > 0.0 else lu(avail / f32(nauto))
+                given += d
+                out[i] = col.max + d
+    else if nfixed > 0 && (treat_constrained || npct == 0):
+        for i in 0..<n:
+            ColC col = cols[i]
+            if col.mergeable:
+                continue
+            if col.percent >= 0.0:
+                out[i] = pct_size(col, target)
+            else:
+                last = i32(i)
+                f32 d = lu(col.max * avail / total_fixed_max) if total_fixed_max > 0.0 else lu(avail / f32(nfixed))
+                given += d
+                out[i] = col.max + d
+    else if npct > 0:
+        for i in 0..<n:
+            ColC col = cols[i]
+            if col.mergeable:
+                continue
+            if col.percent >= 0.0:
+                last = i32(i)
+                f32 d = lu(avail * col.percent / total_percent) if total_percent > 0.0 else lu(avail / f32(npct))
+                given += d
+                out[i] = pct_size(col, target) + d
+            else:
+                out[i] = col.max
+    if last >= 0:
+        out[last] += avail - given
+    return out
+
+// The column constraints of table `k` (auto layout), and its grid min/max.
+private void build_constraints(^Ctx c, i32 k):
+    if c.tables.infos[k].cons_done:
+        return
+    Grid g = c.tables.infos[k].g
+    f32 sh = c.tables.infos[k].sh
+    bool fixed = c.tables.infos[k].fixed
+    i32 nc = g.ncols
+    ref []ColC cols = #make([]ColC, nc)
+    for i in 0..<nc:
+        cols[i].min = 0.0
+        cols[i].max = 0.0
+        cols[i].percent = -1.0
+        cols[i].constrained = false
+        cols[i].mergeable = true
+        cols[i].extra = 0.0
+    // Column elements: their widths (a column's, else its group's).
+    for i in 0..<nc:
+        computed.Size w = computed.SIZE_AUTO
+        if g.col_box[i] >= 0:
+            w = st(c, c.out.boxes[g.col_box[i]].style).box.width
+        if w.kind == computed.SizeKind.Auto && g.colgroup_box[i] >= 0:
+            w = st(c, c.out.boxes[g.colgroup_box[i]].style).box.width
+        if fixed_length(w):
+            cols[i].constrained = true
+            cols[i].max = w.lp.px
+            cols[i].mergeable = false
+        else if pure_percent(w):
+            cols[i].percent = w.lp.pct
+            cols[i].mergeable = false
+    if fixed:
+        fixed_constraints(c, &g, &cols, sh)
+    else:
+        ref []i32 spanning
+        for cell in g.cells:
+            Box b = c.out.boxes[cell]
+            if b.tcol < 0 || b.tcol >= nc:
+                continue
+            cols[b.tcol].mergeable = false
+            if b.tcol_span <= 1:
+                (f32 mn, f32 mx, f32 pct, bool cons) = cell_constraint(c, cell)
+                encompass(&cols[b.tcol], mn, mx, pct, cons)
+            else:
+                spanning = #append(spanning, cell)
+        // By span, then in order (insertion sort: stable).
+        for i in 1..<#len(spanning):
+            i32 v = spanning[i]
+            i32 j = i32(i) - 1
+            for j >= 0 && c.out.boxes[spanning[j]].tcol_span > c.out.boxes[v].tcol_span:
+                spanning[j + 1] = spanning[j]
+                j -= 1
+            spanning[j + 1] = v
+        for cell in spanning:
+            Box b = c.out.boxes[cell]
+            i32 c0 = b.tcol
+            i32 c1 = b.tcol + b.tcol_span
+            if c1 > nc:
+                c1 = nc
+            (f32 mn, f32 mx, f32 pct, bool cons) = cell_constraint(c, cell)
+            f32 inner = sh * f32(c1 - c0 - 1)
+            f32 cmin = maxf(0.0, mn - inner)
+            f32 cmax = maxf(0.0, mx - inner)
+            if pct >= 0.0:
+                f32 have = 0.0
+                i32 all = 0
+                i32 npct = 0
+                i32 nnon = 0
+                f32 nonmax = 0.0
+                for j in c0..<c1:
+                    if cols[j].mergeable:
+                        continue
+                    all += 1
+                    if cols[j].percent >= 0.0:
+                        npct += 1
+                        have += cols[j].percent
+                    else:
+                        nnon += 1
+                        nonmax += cols[j].max
+                f32 surplus = pct - have
+                if surplus > 0.0 && all > npct:
+                    for j in c0..<c1:
+                        if cols[j].percent >= 0.0 || cols[j].mergeable:
+                            continue
+                        cols[j].percent = surplus * cols[j].max / nonmax if nonmax != 0.0 else surplus / f32(nnon)
+            ref []f32 dmin = distribute_widths(cols[c0..<c1], cmin, true)
+            for j in c0..<c1:
+                cols[j].min = maxf(cols[j].min, dmin[j - c0])
+            ref []f32 dmax = distribute_widths(cols[c0..<c1], cmax, cons)
+            for j in c0..<c1:
+                cols[j].max = maxf(maxf(cols[j].min, cols[j].max), dmax[j - c0])
+            #delete(dmin)
+            #delete(dmax)
+        #delete(spanning)
+    // The grid's min-/max-content (Blink's ComputeGridInlineMinMax).
+    f32 smin = 0.0
+    f32 smax = 0.0
+    f32 total_pct = 0.0
+    f32 pct_est = 0.0
+    f32 non_pct_max = 0.0
+    for col in cols:
+        if col.mergeable:
+            continue
+        smin += col.min
+        smax += col.max
+        if col.percent >= 0.0:
+            total_pct += col.percent
+            if col.percent > 0.0:
+                pct_est = maxf(pct_est, col.max * 100.0 / col.percent)
+        else:
+            non_pct_max += col.max
+    if !fixed && total_pct > 0.0:
+        f32 rest = 100.0 - total_pct
+        f32 est2 = 0.0
+        if rest > 0.0:
+            est2 = non_pct_max * 100.0 / rest
+        else if non_pct_max > 0.0:
+            est2 = TABLE_HUGE
+        smax = maxf(smax, maxf(pct_est, est2))
+    smax = maxf(smax, smin)
+    f32 spacing = sh * f32(nc + 1) if nc > 0 else 0.0
+    c.tables.infos[k].cols = cols
+    c.tables.infos[k].grid_min = smin + spacing
+    c.tables.infos[k].grid_max = smax + spacing
+    f32 cap = 0.0
+    for cp in g.captions:
+        cap = maxf(cap, contribution(c, cp, true))
+    c.tables.infos[k].caption_min = cap
+    c.tables.infos[k].cons_done = true
+
+// A width that stands for "as wide as the space allows" (100% of percent columns).
+private const f32 TABLE_HUGE = 1000000.0
+
+// Fixed layout (CSS 2.1 §17.5.2.1): column widths from the columns and the
+// first row's cells; min = max = the constrained width.
+private void fixed_constraints(^Ctx c, ^Grid g, ^ref []ColC cols, f32 sh):
+    i32 nc = g^.ncols
+    for cell in g^.cells:
+        Box b = c.out.boxes[cell]
+        if b.trow != 0:
+            continue
+        computed.ComputedStyle s = st(c, b.style)
+        i32 span = b.tcol_span if b.tcol_span > 0 else 1
+        if fixed_length(s.box.width):
+            base.Edges bd = used_border(c, cell)
+            base.Edges pd = padding_of(c, b.style, -1.0)
+            f32 w = s.box.width.lp.px
+            if s.box.box_sizing == computed.BoxSizing.ContentBox:
+                w += bd.left + bd.right + pd.left + pd.right
+            f32 each = maxf(0.0, w - sh * f32(span - 1)) / f32(span)
+            for j in b.tcol..<b.tcol + span:
+                if j < nc && !cols^[j].constrained && cols^[j].percent < 0.0:
+                    cols^[j].constrained = true
+                    cols^[j].max = each
+        else if pure_percent(s.box.width):
+            // A cell's percentage is of its content box (Blink adds its border and padding).
+            base.Edges bd = used_border(c, cell)
+            base.Edges pd = padding_of(c, b.style, -1.0)
+            f32 bp = 0.0
+            if s.box.box_sizing == computed.BoxSizing.ContentBox:
+                bp = bd.left + bd.right + pd.left + pd.right
+            for j in b.tcol..<b.tcol + span:
+                if j < nc && !cols^[j].constrained && cols^[j].percent < 0.0:
+                    cols^[j].percent = s.box.width.lp.pct / f32(span)
+                    cols^[j].extra = bp / f32(span)
+        for j in b.tcol..<b.tcol + span:
+            if j < nc:
+                cols^[j].mergeable = false
+    for j in 0..<nc:
+        cols^[j].mergeable = false
+        if cols^[j].constrained:
+            cols^[j].min = cols^[j].max
+
+// Fixed layout's column widths in `target` (Blink's fixed distribution):
+// lengths as given, percentages of the target, the rest shared equally by
+// the auto columns (or, with none, by the others in proportion).
+private ref []f32 fixed_widths([]ColC cols, f32 target):
+    i32 n = i32(#len(cols))
+    ref []f32 out = #make([]f32, n)
+    f32 used = 0.0
+    i32 nauto = 0
+    f32 fixed_total = 0.0
+    for i in 0..<n:
+        if cols[i].percent >= 0.0:
+            out[i] = lu(cols[i].percent * target / 100.0) + cols[i].extra
+            used += out[i]
+        else if cols[i].constrained:
+            out[i] = cols[i].max
+            used += out[i]
+            fixed_total += out[i]
+        else:
+            nauto += 1
+    f32 rest = target - used
+    if rest <= 0.0:
+        return out
+    if nauto > 0:
+        f32 each = lu(rest / f32(nauto))
+        i32 last = -1
+        for i in 0..<n:
+            if cols[i].percent < 0.0 && !cols[i].constrained:
+                out[i] = each
+                last = i32(i)
+        if last >= 0:
+            out[last] += rest - each * f32(nauto)
+        return out
+    if n == 0:
+        return out
+    f32 total = used
+    f32 given = 0.0
+    for i in 0..<n:
+        f32 d = lu(rest * out[i] / total) if total > 0.0 else lu(rest / f32(n))
+        out[i] += d
+        given += d
+    out[n - 1] += rest - given
+    return out
+
+// ---------------------------------------------------------------------------
+// The table's width
+
+// The table's min-content (`min`) or max-content content-box width.
+f32 table_intrinsic(^Ctx c, i32 t, bool min):
+    i32 k = table_info(c, t)
+    build_constraints(c, k)
+    TableInfo ti = c.tables.infos[k]
+    base.Edges bd = ti.border
+    base.Edges pd = used_padding(c, t, -1.0)
+    f32 bph = bd.left + bd.right + pd.left + pd.right
+    f32 mn = maxf(ti.grid_min, ti.caption_min - bph)
+    if min:
+        return mn
+    return maxf(ti.grid_max, mn)
+
+// The used content-box width of table box `t` (block_widths): `width`
+// (never below the table's min-content), fit-content when auto, min/max-width
+// (never below min-content either), or the forced width (a flex item's).
+f32 table_used_width(^Ctx c, i32 t, ^const computed.ComputedStyle s, f32 cbw, f32 bph, bool border_box, f32 avail, f32 forced):
+    f32 mn = min_content(c, t)
+    f32 mx = max_content(c, t)
+    if forced >= 0.0:
+        return maxf(forced, mn)
+    f32 w = resolve_width(c, t, s^.box.width, cbw, bph, border_box, avail)
+    if w < 0.0:
+        w = minf(mx, maxf(mn, avail))
+    f32 xw = resolve_width(c, t, s^.box.max_width, cbw, bph, border_box, avail)
+    if xw >= 0.0:
+        w = minf(w, xw)
+    f32 nw = resolve_width(c, t, s^.box.min_width, cbw, bph, border_box, avail)
+    if nw >= 0.0:
+        w = maxf(w, nw)
+    return maxf(w, mn)
+
+// ---------------------------------------------------------------------------
+// Layout
+
+// A cell's vertical alignment: 0 top, 1 middle, 2 bottom, 3 baseline.
+private i32 cell_valign(^Ctx c, i32 cell):
+    computed.VerticalAlignKind k = st(c, c.out.boxes[cell].style).box.vertical_align.kind
+    if k == computed.VerticalAlignKind.Top:
+        return 0
+    if k == computed.VerticalAlignKind.Middle:
+        return 1
+    if k == computed.VerticalAlignKind.Bottom:
+        return 2
+    return 3
+
+// Moves the content of cell fragment `f` (laid out since mark `m`) down by `dy`.
+private void shift_cell(^Ctx c, i32 f, FragMark m, f32 dy):
+    for i in f + 1..<#len(c.out.fragments):
+        if c.out.fragments[i].container == f:
+            c.out.fragments[i].rect.y += dy
+    for i in m.lines..<#len(c.out.lines):
+        if c.out.lines[i].parent == f:
+            c.out.lines[i].rect.y += dy
+            c.out.lines[i].baseline += dy
+    for i in m.texts..<#len(c.out.texts):
+        if c.out.texts[i].container == f:
+            c.out.texts[i].origin.y += dy
+    for i in m.markers..<#len(c.out.markers):
+        if c.out.markers[i].parent == f:
+            c.out.markers[i].rect.y += dy
+    if c.out.fragments[f].first_baseline != NO_BASELINE:
+        c.out.fragments[f].first_baseline += dy
+    if c.out.fragments[f].last_baseline != NO_BASELINE:
+        c.out.fragments[f].last_baseline += dy
+
+// Grows `sizes[b ..< e]` (skipping collapsed rows) by `extra`, in
+// proportion to their sizes (equally when all are 0); the last takes the rounding.
+private void grow_rows(^ref []f32 sizes, ^ref []bool collapsed, i32 b, i32 e, f32 extra, ^ref []bool eligible):
+    f32 total = 0.0
+    i32 n = 0
+    for r in b..<e:
+        if collapsed^[r] || !eligible^[r]:
+            continue
+        total += sizes^[r]
+        n += 1
+    if n == 0 || extra <= 0.0:
+        return
+    f32 given = 0.0
+    i32 last = -1
+    for r in b..<e:
+        if collapsed^[r] || !eligible^[r]:
+            continue
+        f32 d = lu(extra * sizes^[r] / total) if total > 0.0 else lu(extra / f32(n))
+        sizes^[r] += d
+        given += d
+        last = r
+    if last >= 0:
+        sizes^[last] += extra - given
+
+// An unlinked fragment for a column or column group (paint reads it).
+private void column_fragment(^Ctx c, i32 box, i32 frag, base.Rect r):
+    i32 f = reserve_frag(c, box, frag, true)
+    c.out.fragments[f].flags &= ~FRAG_ON_LINE
+    c.out.fragments[f].rect = r
+    c.out.fragments[f].margin = zero_edges()
+    c.out.fragments[f].border = zero_edges()
+    c.out.fragments[f].padding = zero_edges()
+
+// Lays out table box `box` (fragment `frag`, content width `cw`) whose used
+// border and padding are `bd`, `pd`: captions, the grid, the parts'
+// fragments. `cbh` is a definite height for the grid's content box (the
+// table's `height`), `min_h` its min-height, `forced_ch` a height imposed
+// on the whole content box (a stretched flex item), each -1 when none.
+// Answers the content height (captions + grid) and baselines.
+FlowResult layout_table(^Ctx c, i32 box, i32 frag, f32 cw, f32 cbh, base.Edges bd, base.Edges pd, f32 min_h, f32 forced_ch):
+    i32 k = table_info(c, box)
+    build_constraints(c, k)
+    TableInfo ti = c.tables.infos[k]
+    Grid g = ti.g
+    i32 nc = g.ncols
+    i32 nr = g.nrows
+    f32 sh = ti.sh
+    f32 sv = ti.sv
+    f32 ox = bd.left + pd.left
+    f32 bph = bd.left + bd.right + pd.left + pd.right
+    FlowResult res
+    res.first_baseline = NO_BASELINE
+    res.last_baseline = NO_BASELINE
+    // Column widths.
+    f32 target = maxf(0.0, cw - (sh * f32(nc + 1) if nc > 0 else 0.0))
+    ref []f32 widths
+    if ti.fixed:
+        widths = fixed_widths(ti.cols[:], target)
+    else:
+        widths = distribute_widths(ti.cols[:], target, true)
+    ref []f32 col_x = #make([]f32, nc + 1)
+    f32 x = ox + sh
+    for i in 0..<nc:
+        col_x[i] = x
+        x += widths[i] + sh
+    col_x[nc] = x
+    // Captions: all laid out now (top ones placed), bottom ones placed after the grid.
+    f32 y = 0.0
+    ref []i32 bottom_caps
+    ref []BlockResult bottom_res
+    for cp in g.captions:
+        BlockResult r = layout_block(c, cp, cw + bph, -1.0, frag, -1.0, 0)
+        if st(c, c.out.boxes[cp].style).table.caption_side == computed.CaptionSide.Bottom:
+            bottom_caps = #append(bottom_caps, cp)
+            bottom_res = #append(bottom_res, r)
+            continue
+        place(c, r, r.margin_left, y + r.margin_top)
+        y += r.margin_top + r.height + r.margin_bottom
+    f32 caps_top = y
+    f32 caps_bottom = 0.0
+    for r in bottom_res:
+        caps_bottom += r.margin_top + r.height + r.margin_bottom
+    f32 gy0 = caps_top + bd.top + pd.top
+    // Cells at their columns' widths: heights and baselines.
+    i32 ncell = i32(#len(g.cells))
+    ref []f32 cell_w = #make([]f32, ncell)
+    ref []f32 cell_h = #make([]f32, ncell)
+    ref []f32 cell_bl = #make([]f32, ncell)
+    ref []i32 cell_al = #make([]i32, ncell)
+    for i in 0..<ncell:
+        i32 cell = g.cells[i]
+        Box b = c.out.boxes[cell]
+        i32 c0 = b.tcol
+        i32 c1 = b.tcol + b.tcol_span
+        if c1 > nc:
+            c1 = nc
+        f32 wd = 0.0
+        for j in c0..<c1:
+            wd += widths[j]
+        if c1 - c0 > 1:
+            wd += sh * f32(c1 - c0 - 1)
+        cell_w[i] = wd
+        base.Edges cbd = used_border(c, cell)
+        base.Edges cpd = padding_of(c, b.style, wd)
+        f32 cbph = cbd.left + cbd.right + cpd.left + cpd.right
+        f32 cbpv = cbd.top + cbd.bottom + cpd.top + cpd.bottom
+        Measured m = measure(c, cell, wd, -1.0, frag, maxf(0.0, wd - cbph), -1.0, LB_AUTO_HEIGHT)
+        f32 h = m.height
+        computed.ComputedStyle cs = st(c, b.style)
+        f32 spec = resolve_height(c, cs.box.height, -1.0, cbpv, cs.box.box_sizing == computed.BoxSizing.BorderBox)
+        cell_h[i] = h
+        if spec >= 0.0:
+            cell_h[i] = maxf(h, spec + cbpv)
+        cell_bl[i] = m.first_baseline if m.first_baseline != NO_BASELINE else h - cbd.bottom - cpd.bottom
+        cell_al[i] = cell_valign(c, cell)
+    // Rows.
+    ref []f32 row_h = #make([]f32, nr)
+    ref []f32 asc = #make([]f32, nr)
+    ref []f32 desc = #make([]f32, nr)
+    ref []bool has_bl = #make([]bool, nr)
+    ref []bool collapsed = #make([]bool, nr)
+    ref []bool body = #make([]bool, nr)
+    ref []bool all_rows = #make([]bool, nr)
+    bool any_body = false
+    for r in 0..<nr:
+        all_rows[r] = true
+        i32 rb = g.rows[r]
+        if rb < 0:
+            continue
+        computed.ComputedStyle rs = st(c, c.out.boxes[rb].style)
+        collapsed[r] = rs.text.visibility == computed.Visibility.Collapse
+        i32 grp = g.row_group[r]
+        body[r] = grp < 0 || c.out.boxes[grp].tpart == TP_GROUP
+        if body[r]:
+            any_body = true
+        if rs.box.height.kind == computed.SizeKind.Lp:
+            if computed.is_fixed(rs.box.height.lp):
+                row_h[r] = maxf(row_h[r], rs.box.height.lp.px)
+            else if cbh >= 0.0:
+                row_h[r] = maxf(row_h[r], lp(c, rs.box.height.lp, cbh))
+    for i in 0..<ncell:
+        Box b = c.out.boxes[g.cells[i]]
+        i32 r = b.trow
+        if r < 0 || r >= nr:
+            continue
+        if cell_al[i] == 3:
+            has_bl[r] = true
+            asc[r] = maxf(asc[r], cell_bl[i])
+            if b.trow_span <= 1:
+                desc[r] = maxf(desc[r], cell_h[i] - cell_bl[i])
+        if b.trow_span <= 1:
+            row_h[r] = maxf(row_h[r], cell_h[i])
+    for r in 0..<nr:
+        if has_bl[r]:
+            row_h[r] = maxf(row_h[r], asc[r] + desc[r])
+    // Row-spanning cells, by span then in order.
+    ref []i32 spanning
+    for i in 0..<ncell:
+        if c.out.boxes[g.cells[i]].trow_span > 1:
+            spanning = #append(spanning, i32(i))
+    for i in 1..<#len(spanning):
+        i32 v = spanning[i]
+        i32 j = i32(i) - 1
+        for j >= 0 && c.out.boxes[g.cells[spanning[j]]].trow_span > c.out.boxes[g.cells[v]].trow_span:
+            spanning[j + 1] = spanning[j]
+            j -= 1
+        spanning[j + 1] = v
+    for i in spanning:
+        Box b = c.out.boxes[g.cells[i]]
+        i32 r0 = b.trow
+        i32 r1 = minf_i(b.trow + b.trow_span, nr)
+        f32 have = 0.0
+        i32 live = 0
+        for r in r0..<r1:
+            if !collapsed[r]:
+                have += row_h[r]
+                live += 1
+        if live > 1:
+            have += sv * f32(live - 1)
+        f32 need = cell_h[i]
+        if cell_al[i] == 3:
+            // Its baseline sits on its first row's.
+            need = maxf(need, asc[r0] - cell_bl[i] + cell_h[i])
+        if need > have:
+            grow_rows(&row_h, &collapsed, r0, r1, need - have, &all_rows)
+    for r in 0..<nr:
+        if collapsed[r]:
+            row_h[r] = 0.0
+    // A definite table height grows the body rows (all rows when there is no body).
+    f32 inner = 0.0
+    i32 live_rows = 0
+    for r in 0..<nr:
+        if !collapsed[r]:
+            inner += row_h[r]
+            live_rows += 1
+    if live_rows > 0:
+        inner += sv * f32(live_rows + 1)
+    f32 want = maxf(cbh, min_h)
+    if forced_ch >= 0.0:
+        // A forced height is the whole content box's, captions included.
+        want = maxf(want, forced_ch - caps_top - caps_bottom)
+    if want > inner && nr > 0:
+        grow_rows(&row_h, &collapsed, 0, nr, want - inner, &body if any_body else &all_rows)
+        inner = want
+    // Row positions.
+    ref []f32 row_y = #make([]f32, nr)
+    f32 ry = gy0
+    if live_rows > 0:
+        ry += sv
+    for r in 0..<nr:
+        row_y[r] = ry
+        if !collapsed[r]:
+            ry += row_h[r] + sv
+    f32 grid_h = maxf(ry - gy0, inner) if live_rows > 0 else maxf(0.0, want)
+    // Fragments: row groups, rows, cells.
+    f32 gx = ox + sh
+    f32 gw = maxf(0.0, cw - 2.0 * sh)
+    // Cells come in the grid's order (grid_of walks groups, rows and cells alike).
+    i32 next_cell = 0
+    f32 cursor = gy0 + (sv if live_rows > 0 else 0.0)
+    for grp in g.groups:
+        Box gb = c.out.boxes[grp]
+        f32 gy = cursor
+        f32 gh = 0.0
+        if gb.trow_span > 0 && gb.trow < nr:
+            i32 lr = minf_i(gb.trow + gb.trow_span, nr) - 1
+            gy = row_y[gb.trow]
+            gh = row_y[lr] + row_h[lr] - gy
+            cursor = row_y[lr] + row_h[lr] + (0.0 if collapsed[lr] else sv)
+        i32 gf = reserve_frag(c, grp, frag, false)
+        c.out.fragments[gf].rect = base.Rect(gx, gy, gw, maxf(gh, 0.0))
+        c.out.fragments[gf].margin = zero_edges()
+        c.out.fragments[gf].border = zero_edges()
+        c.out.fragments[gf].padding = zero_edges()
+        i32 rw = gb.first_child
+        for rw >= 0:
+            Box rb = c.out.boxes[rw]
+            if (rb.flags & BOX_OUT_OF_FLOW) != 0:
+                defer_positioned(c, rw, gf, StaticKind.Block, base.Rect(0.0, 0.0, gw, 0.0), -1)
+                rw = rb.next_sibling
+                continue
+            if rb.tpart != TP_ROW || rb.trow < 0 || rb.trow >= nr:
+                rw = rb.next_sibling
+                continue
+            i32 r = rb.trow
+            i32 rf = reserve_frag(c, rw, gf, false)
+            c.out.fragments[rf].rect = base.Rect(0.0, row_y[r] - gy, gw, row_h[r])
+            c.out.fragments[rf].margin = zero_edges()
+            c.out.fragments[rf].border = zero_edges()
+            c.out.fragments[rf].padding = zero_edges()
+            i32 cl = rb.first_child
+            for cl >= 0:
+                Box cb = c.out.boxes[cl]
+                if (cb.flags & BOX_OUT_OF_FLOW) != 0:
+                    defer_positioned(c, cl, rf, StaticKind.Block, base.Rect(0.0, 0.0, gw, 0.0), -1)
+                    cl = cb.next_sibling
+                    continue
+                if cb.tpart != TP_CELL:
+                    cl = cb.next_sibling
+                    continue
+                i32 ci = next_cell
+                if ci >= ncell || g.cells[ci] != cl:
+                    ci = index_of(&g.cells, cl)
+                next_cell = ci + 1
+                if ci >= 0:
+                    lay_out_cell(c, cl, rf, gx, row_h, collapsed, col_x, cell_w[ci], cell_h[ci], cell_bl[ci], cell_al[ci], asc[r], has_bl[r], sv)
+                cl = cb.next_sibling
+            rw = rb.next_sibling
+    // Bottom captions, below the grid's border box.
+    f32 by = gy0 + grid_h + pd.bottom + bd.bottom
+    for i in 0..<#len(bottom_caps):
+        BlockResult r = bottom_res[i]
+        place(c, r, r.margin_left, by + r.margin_top)
+        by += r.margin_top + r.height + r.margin_bottom
+    // Columns and column groups (unlinked fragments, for paint).
+    f32 rows_top = gy0 + (sv if live_rows > 0 else 0.0)
+    f32 rows_h = maxf(0.0, grid_h - (2.0 * sv if live_rows > 0 else 0.0))
+    i32 ch = c.out.boxes[box].first_child
+    for ch >= 0:
+        Box b = c.out.boxes[ch]
+        if b.tpart == TP_COLGROUP || b.tpart == TP_COL:
+            column_fragment(c, ch, frag, col_rect(b, col_x, nc, sh, rows_top, rows_h))
+            if b.tpart == TP_COLGROUP:
+                i32 x2 = b.first_child
+                for x2 >= 0:
+                    column_fragment(c, x2, frag, col_rect(c.out.boxes[x2], col_x, nc, sh, rows_top, rows_h))
+                    x2 = c.out.boxes[x2].next_sibling
+        ch = b.next_sibling
+    // Absolutely positioned children: static position at the grid's content box.
+    for o in g.oof:
+        if c.out.boxes[o].parent == box:
+            defer_positioned(c, o, frag, StaticKind.Block, base.Rect(ox, gy0, cw, 0.0), -1)
+    // Baselines: the first and last rows'.
+    if nr > 0:
+        res.first_baseline = row_baseline(c, &g, 0, row_y, row_h, asc, has_bl)
+        // No last baseline: a block holding a table gets none from it (an
+        // inline-block around a table sits on its bottom margin edge, as in Chrome).
+    res.y = caps_top + grid_h + caps_bottom
+    res.at_top = false
+    #delete(col_x)
+    #delete(widths)
+    return res
+
+private i32 minf_i(i32 a, i32 b):
+    return a if a < b else b
+
+private i32 index_of(^ref []i32 xs, i32 v):
+    for i in 0..<#len(xs^):
+        if xs^[i] == v:
+            return i32(i)
+    return -1
+
+// A column's (or column group's) rect in the table: its columns, the rows' height.
+private base.Rect col_rect(Box b, []f32 col_x, i32 nc, f32 sh, f32 top, f32 h):
+    i32 c0 = b.tcol
+    i32 c1 = b.tcol + b.tcol_span
+    if c0 >= nc || c1 <= c0:
+        f32 xe = col_x[nc] - sh if nc > 0 else col_x[0]
+        return base.Rect(xe, top, 0.0, h)
+    if c1 > nc:
+        c1 = nc
+    f32 x0 = col_x[c0]
+    f32 x1 = col_x[c1] - sh
+    return base.Rect(x0, top, maxf(0.0, x1 - x0), h)
+
+// A row's baseline (relative to the table's border box): its
+// baseline-aligned cells' shared baseline, else its first cell's, else its bottom.
+private f32 row_baseline(^Ctx c, ^Grid g, i32 r, []f32 row_y, []f32 row_h, []f32 asc, []bool has_bl):
+    if has_bl[r]:
+        return row_y[r] + asc[r]
+    i32 rb = g^.rows[r]
+    if rb >= 0:
+        i32 cl = c.out.boxes[rb].first_child
+        for cl >= 0:
+            if c.out.boxes[cl].tpart == TP_CELL && c.out.boxes[cl].first_frag >= 0:
+                BoxFragment f = c.out.fragments[c.out.boxes[cl].first_frag]
+                if f.first_baseline != NO_BASELINE:
+                    return row_y[r] + f.rect.y + f.first_baseline
+            cl = c.out.boxes[cl].next_sibling
+    return row_y[r] + row_h[r]
+
+// The final layout of one cell (index `ci` in the grid's cells) in row
+// fragment `rf`: its rows' height, its content moved by vertical-align.
+private void lay_out_cell(^Ctx c, i32 cell, i32 rf, f32 gx, []f32 row_h, []bool collapsed, []f32 col_x, f32 wd, f32 h0, f32 bl, i32 al, f32 row_asc, bool row_has_bl, f32 sv):
+    Box b = c.out.boxes[cell]
+    i32 nr = i32(#len(row_h))
+    i32 r0 = b.trow
+    i32 r1 = minf_i(b.trow + b.trow_span, nr)
+    f32 hh = 0.0
+    i32 live = 0
+    for r in r0..<r1:
+        if !collapsed[r]:
+            hh += row_h[r]
+            live += 1
+    if live > 1:
+        hh += sv * f32(live - 1)
+    base.Edges cbd = used_border(c, cell)
+    base.Edges cpd = padding_of(c, b.style, wd)
+    f32 cbph = cbd.left + cbd.right + cpd.left + cpd.right
+    f32 cbpv = cbd.top + cbd.bottom + cpd.top + cpd.bottom
+    FragMark m = frag_mark(c)
+    BlockResult r = layout_block(c, cell, wd, -1.0, rf, maxf(0.0, wd - cbph), 0, maxf(0.0, hh - cbpv))
+    place(c, r, col_x[b.tcol] - gx, 0.0)
+    // The cell's margins do not apply (CSS 2.1 §17.5).
+    c.out.fragments[r.frag].margin = zero_edges()
+    f32 dy = 0.0
+    if al == 1:
+        dy = lu((hh - h0) / 2.0)
+    else if al == 2:
+        dy = hh - h0
+    else if al == 3 && row_has_bl:
+        dy = row_asc - bl
+    if dy < 0.0 && al != 3:
+        dy = 0.0
+    if dy != 0.0:
+        shift_cell(c, r.frag, m, dy)

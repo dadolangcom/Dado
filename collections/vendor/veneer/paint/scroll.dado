@@ -1,0 +1,361 @@
+package paint
+
+// Scrolling at paint time: scroll offsets, `position: fixed`, `position:
+// sticky`, and overlay scrollbars.
+//
+// Layout places everything at scroll position 0 (layout/scroll.dado).
+// A `Placement` holds the current scroll offsets — the viewport's and one
+// per scroll container (`layout.Layout.scrollers`) — and answers where each
+// fragment really is: `box_offset(f)` is the translation T(f) of f's own
+// painting, `content_offset(x)` the translation C(x) of what fragment x
+// contains (x = -1: the initial containing block, i.e. the document):
+//
+//     C(-1)  = -viewport scroll
+//     C(x)   = T(x) - x's scroll offset    (x a scroll container)
+//     C(x)   = T(x)                         (otherwise)
+//     T(f)   = C(cb_parent(f)) + sticky(f)  (0 for a fixed-position box:
+//                                            the viewport, never scrolled)
+//
+// `cb_parent` is the containing-block chain paint's clips follow too
+// (clip.dado), so a box scrolls with exactly the scroll containers that
+// clip it, and an absolutely positioned box whose containing block is
+// outside a scroll container neither scrolls nor is clipped with it.
+// `sticky(f)` is the difference between the sticky shift for the current
+// offset of f's scrollport and the one layout applied for offset 0
+// (`layout.sticky_shift`).
+//
+// Painting translates through `Shift`, a backend adapter: before each
+// fragment's (or text's) drawing, `enter_box`/`enter_content` bring the clip
+// stack to its chain and set the shift to its T (or its container's C); each
+// clip rect is pushed with its own clipping fragment's T. The cost of
+// scrolling is a repaint: nothing is restyled or laid out again, and
+// T(f) is memoised per fragment.
+//
+// Overlay scrollbars (SUBSET.md "Scrolling"): drawn last, on top of
+// everything, for each scroll container (and the viewport) whose host-set
+// opacity (`bars`, `viewport_bar`) is above 0 and that can scroll on that
+// axis: a rounded thumb (an opaque capsule composited at the bar's opacity
+// through push_layer) 6 px thick, 2 px from the scrollport's edge, at least
+// 18 px long, in Chrome's overlay colour (black at 50%), clipped as the
+// container's own border box is.
+
+import "vendor:veneer/base"
+import "vendor:veneer/backend"
+import "vendor:veneer/images"
+import "vendor:veneer/svg"
+import "vendor:veneer/masks"
+import "vendor:veneer/text"
+import "vendor:veneer/layout"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+
+// The scroll offsets of one paint (or hit test): see the file comment.
+type Placement:
+    ^layout.Layout l
+    // The viewport's scroll position.
+    base.Point viewport
+    // Per `l.scrollers` entry: its scroll offset, and its overlay
+    // scrollbar's opacity (0: hidden).
+    ref []base.Point offsets
+    ref []f32 bars
+    f32 viewport_bar
+    // Memo: T(f) per fragment, and whether it is known.
+    ref []base.Point memo
+    ref []bool known
+    // Per fragment: its sticky box's entry in `l.stickies`, or -1.
+    ref []i32 frag_sticky
+    // The document's images (veneer sets them; nil: no image is drawn) and
+    // the device scale gradients are rasterised for.
+    ^images.Library lib
+    ^images.Store store
+    f32 scale
+    // What the content looks like (veneer: Damage.content_serial and the
+    // scroll serial; 0: unknown, nothing is cached): passed to
+    // Backend.push_transform for animated transforms.
+    i64 serial
+    // What was invalidated since the last paint (viewport coordinates): an
+    // animated transform's kept layer that meets it is drawn again.
+    base.Rect content_rect
+
+// A placement for layout `l` with every offset 0 and no scrollbar shown
+// (allocated from the current allocator).
+Placement new_placement(^layout.Layout l):
+    Placement pl
+    pl.l = l
+    i32 ns = i32(#len(l^.scrollers))
+    i32 nf = i32(#len(l^.fragments))
+    pl.offsets = #make([]base.Point, ns)
+    pl.bars = #make([]f32, ns)
+    pl.memo = #make([]base.Point, nf)
+    pl.known = #make([]bool, nf)
+    pl.frag_sticky = #make([]i32, nf)
+    ref []i32 box_sticky = #make([]i32, #len(l^.boxes))
+    for i in 0..<#len(box_sticky):
+        box_sticky[i] = -1
+    for k in 0..<#len(l^.stickies):
+        i32 b = l^.stickies[k].box
+        if b >= 0 && b < i32(#len(box_sticky)):
+            box_sticky[b] = i32(k)
+    for i in 0..<nf:
+        i32 b = l^.fragments[i].box
+        pl.frag_sticky[i] = box_sticky[b] if b >= 0 && b < i32(#len(box_sticky)) else -1
+    #delete(box_sticky)
+    return pl
+
+// Forgets the memoised translations (call after changing offsets).
+void invalidate(^Placement pl):
+    for i in 0..<#len(pl^.known):
+        pl^.known[i] = false
+
+// The scroll offset of scroller `k` (an index in `l.scrollers`; -1: the viewport).
+base.Point offset_of(^Placement pl, i32 k):
+    if k < 0:
+        return pl^.viewport
+    if k >= #len(pl^.offsets):
+        return base.Point(0.0, 0.0)
+    return pl^.offsets[k]
+
+// T(f): where fragment `f` is painted, relative to where layout put it.
+base.Point box_offset(^Placement pl, i32 f):
+    if f < 0 || f >= #len(pl^.memo):
+        return base.Point(0.0, 0.0)
+    if pl^.known[f]:
+        return pl^.memo[f]
+    ^layout.Layout l = pl^.l
+    base.Point r = base.Point(0.0, 0.0)
+    i32 cb = layout.cb_parent(l, f)
+    if cb != layout.CB_FIXED:
+        r = content_offset(pl, cb)
+    i32 si = pl^.frag_sticky[f]
+    if si >= 0:
+        layout.StickyInfo s = l^.stickies[si]
+        i32 k = -1
+        if s.scroll_frag >= 0:
+            k = layout.scroller_of_fragment(l, s.scroll_frag)
+        base.Point sh = layout.sticky_shift(s, offset_of(pl, k))
+        r.x += sh.x - s.shift0.x
+        r.y += sh.y - s.shift0.y
+    pl^.memo[f] = r
+    pl^.known[f] = true
+    return r
+
+// C(x): where the content of fragment `x` is painted (x = -1: the document).
+base.Point content_offset(^Placement pl, i32 x):
+    if x == layout.CB_FIXED:
+        return base.Point(0.0, 0.0)
+    if x < 0:
+        return base.Point(0.0 - pl^.viewport.x, 0.0 - pl^.viewport.y)
+    base.Point t = box_offset(pl, x)
+    i32 k = layout.scroller_of_fragment(pl^.l, x)
+    if k >= 0:
+        base.Point o = offset_of(pl, k)
+        t.x -= o.x
+        t.y -= o.y
+    return t
+
+// The translation of a text fragment (its containing fragment's content).
+base.Point text_offset(^Placement pl, i32 ti):
+    return content_offset(pl, pl^.l^.texts[ti].parent)
+
+// A Backend that forwards every call to `inner`, moved by (`dx`, `dy`) CSS px.
+// Glyph positions are relative to their origin, so only origins move.
+type Shift using backend.Backend:
+    backend.Backend inner
+    f32 dx
+    f32 dy
+
+    void fill_rect(^self, base.Rect r, base.Color c):
+        self.inner.fill_rect(base.translate(r, self.dx, self.dy), c)
+
+    void fill_quad(^self, base.Point a, base.Point b, base.Point c, base.Point d, base.Color col):
+        self.inner.fill_quad(base.Point(a.x + self.dx, a.y + self.dy), base.Point(b.x + self.dx, b.y + self.dy), base.Point(c.x + self.dx, c.y + self.dy), base.Point(d.x + self.dx, d.y + self.dy), col)
+
+    void fill_ellipse(^self, base.Rect bounds, base.Color c):
+        self.inner.fill_ellipse(base.translate(bounds, self.dx, self.dy), c)
+
+    // The mask's shapes are relative to `dst`: only `dst` moves.
+    void fill_mask(^self, base.Rect dst, masks.Mask m, base.Color c):
+        self.inner.fill_mask(base.translate(dst, self.dx, self.dy), m, c)
+
+    void draw_glyphs(^self, []text.PlacedGlyph glyphs, base.Point origin, base.Color c):
+        self.inner.draw_glyphs(glyphs, base.Point(origin.x + self.dx, origin.y + self.dy), c)
+
+    void draw_image(^self, base.Rect dst, images.Image img, base.Rect src, f32 opacity):
+        self.inner.draw_image(base.translate(dst, self.dx, self.dy), img, src, opacity)
+
+    void push_clip(^self, base.Rect r):
+        self.inner.push_clip(base.translate(r, self.dx, self.dy))
+
+    void pop_clip(^self):
+        self.inner.pop_clip()
+
+    void push_layer(^self, f32 opacity):
+        self.inner.push_layer(opacity)
+
+    void pop_layer(^self):
+        self.inner.pop_layer()
+
+    // The matrix as seen by the inner backend, which receives every
+    // coordinate moved by (dx, dy): T(d) · m · T(-d); `bounds` is moved too.
+    bool push_transform(^self, base.Affine m, base.Rect bounds, u64 key, i64 serial):
+        return self.inner.push_transform(base.conjugate(m, self.dx, self.dy), base.translate(bounds, self.dx, self.dy), key, serial)
+
+    void pop_transform(^self):
+        self.inner.pop_transform()
+
+// Paints a laid-out document scrolled as `pl` says (see `paint`, which is
+// this with every offset 0): `viewport_rect` is the viewport in document
+// coordinates (its origin is `pl.viewport`).
+void paint_placed(^layout.Layout l, ^computed.StyleStore ss, ^styletree.Tree t, ^backend.Backend b, base.Rect viewport_rect, ^Placement pl, bool caret_on = true):
+    paint_placed_in(l, ss, t, b, viewport_rect, pl, caret_on, false, base.Rect(0.0, 0.0, 0.0, 0.0))
+
+// `paint_placed`, culled when `cull` (paint.dado "Culling"): only what can
+// draw inside `area` — in the coordinates the backend receives, i.e. the
+// viewport's ((0, 0) is the viewport's top-left corner) — is painted. Without
+// ink bounds in `l` everything is painted. The canvas and the overlay
+// scrollbars are never culled.
+// `svgs`: where inline <svg> elements are rasterized (svg/), into
+// `svg_store` (the document's images); nil: they are not drawn.
+void paint_placed_in(^layout.Layout l, ^computed.StyleStore ss, ^styletree.Tree t, ^backend.Backend b, base.Rect viewport_rect, ^Placement pl, bool caret_on, bool cull, base.Rect area, ^svg.Host svgs = nil, ^images.Store svg_store = nil):
+    Shift sh
+    sh.inner = b
+    Painter p
+    p.l = l
+    p.ss = ss
+    p.t = t
+    p.be = sh
+    p.shift = &sh
+    p.pl = pl
+    p.canvas_node = -1
+    p.caret_on = caret_on
+    p.svgs = svgs
+    p.svg_store = svg_store
+    p.cull = area
+    p.culling = cull && #len(l^.ink) == #len(l^.fragments) && #len(l^.line_ink) == #len(l^.lines) && #len(l^.text_ink) == #len(l^.texts)
+    prepare(&p)
+    if pl^.lib != nil:
+        images.begin_paint(pl^.lib, pl^.store)
+    edit_overlay_begin(l)
+    set_shift(&p, content_offset(pl, -1))
+    paint_canvas(&p, viewport_rect)
+    if #len(p.layers) > 0:
+        paint_layer(&p, 0)
+    // A contenteditable caret (editing.dado), on top of the content.
+    paint_edit_caret(&p)
+    paint_scrollbars(&p)
+    // The top layer: an open select's popup (controls.dado).
+    paint_popup(&p)
+    unwind_clips(&p)
+
+// Sets the translation of the next drawing calls.
+void set_shift(^Painter p, base.Point o):
+    if p.shift == nil:
+        return
+    p.shift^.dx = o.x
+    p.shift^.dy = o.y
+
+// Before drawing fragment `f` itself: its clip chain and its translation.
+void enter_box(^Painter p, i32 f):
+    sync_clip(p, own_clip(p, f))
+    if p.pl != nil:
+        set_shift(p, box_offset(p.pl, f))
+
+// Before drawing content of fragment `f` (its text, its marker): the clip
+// and translation of what `f` contains.
+void enter_content(^Painter p, i32 f):
+    sync_clip(p, inner_clip(p, f))
+    if p.pl != nil:
+        set_shift(p, content_offset(p.pl, f))
+
+// Before pushing clipping fragment `c`'s clip rect: c's own translation.
+void enter_clip(^Painter p, i32 c):
+    if p.pl != nil:
+        set_shift(p, box_offset(p.pl, c))
+
+// ---------------------------------------------------------------------------
+// Overlay scrollbars
+
+// Thickness, inset from the scrollport's edges, minimum length (CSS px), opacity of the thumb.
+const f32 BAR_THICKNESS = 6.0
+const f32 BAR_INSET = 2.0
+const f32 BAR_MIN_LENGTH = 18.0
+const f32 BAR_ALPHA = 0.5
+
+// One overlay scrollbar thumb's rectangle (in layout coordinates of the
+// scrollport `port`), for scroll offset `off` on a range `max` along
+// `vertical` (y) or horizontal (x); empty when that axis cannot scroll.
+base.Rect thumb_rect(base.Rect port, f32 off, f32 max, bool vertical):
+    if max <= 0.0:
+        return base.Rect(0.0, 0.0, 0.0, 0.0)
+    f32 track = (port.h if vertical else port.w) - 2.0 * BAR_INSET
+    f32 total = (port.h if vertical else port.w) + max
+    f32 len = track * ((port.h if vertical else port.w) / total)
+    if len < BAR_MIN_LENGTH:
+        len = BAR_MIN_LENGTH
+    if len > track:
+        return base.Rect(0.0, 0.0, 0.0, 0.0)
+    f32 k = off / max
+    if k < 0.0:
+        k = 0.0
+    if k > 1.0:
+        k = 1.0
+    f32 at = BAR_INSET + (track - len) * k
+    if vertical:
+        return base.Rect(port.x + port.w - BAR_INSET - BAR_THICKNESS, port.y + at, BAR_THICKNESS, len)
+    return base.Rect(port.x + at, port.y + port.h - BAR_INSET - BAR_THICKNESS, len, BAR_THICKNESS)
+
+private void paint_scrollbars(^Painter p):
+    if p.pl == nil:
+        return
+    for k in 0..<#len(p.l^.scrollers):
+        f32 a = p.pl^.bars[k] if k < #len(p.pl^.bars) else 0.0
+        if a <= 0.0:
+            continue
+        layout.ScrollBox sb = p.l^.scrollers[k]
+        computed.ComputedStyle s = frag_style(p, sb.frag)
+        if s.text.visibility != computed.Visibility.Visible:
+            continue
+        enter_box(p, sb.frag)
+        base.Point o = offset_of(p.pl, i32(k))
+        draw_thumb(p, thumb_rect(sb.port, o.y, sb.max_y, true), a)
+        draw_thumb(p, thumb_rect(sb.port, o.x, sb.max_x, false), a)
+    if p.pl^.viewport_bar > 0.0:
+        sync_clip(p, -1)
+        layout.ScrollBox vp = p.l^.viewport_scroller
+        // The viewport's bars are in viewport coordinates.
+        set_shift(p, base.Point(0.0, 0.0))
+        base.Rect port = base.Rect(0.0, 0.0, vp.port.w, vp.port.h)
+        draw_thumb(p, thumb_rect(port, p.pl^.viewport.y, vp.max_y, true), p.pl^.viewport_bar)
+        draw_thumb(p, thumb_rect(port, p.pl^.viewport.x, vp.max_x, false), p.pl^.viewport_bar)
+
+// A capsule: opaque inside a layer at the bar's opacity, so the caps and
+// the body do not double-blend where they overlap.
+private void draw_thumb(^Painter p, base.Rect r, f32 alpha):
+    if base.is_empty(r):
+        return
+    p.be.push_layer(alpha * BAR_ALPHA)
+    base.Color c = base.BLACK
+    if r.h >= r.w:
+        f32 d = r.w
+        p.be.fill_ellipse(base.Rect(r.x, r.y, d, d), c)
+        p.be.fill_ellipse(base.Rect(r.x, r.y + r.h - d, d, d), c)
+        p.be.fill_rect(base.Rect(r.x, r.y + d * 0.5, d, r.h - d), c)
+    else:
+        f32 d = r.h
+        p.be.fill_ellipse(base.Rect(r.x, r.y, d, d), c)
+        p.be.fill_ellipse(base.Rect(r.x + r.w - d, r.y, d, d), c)
+        p.be.fill_rect(base.Rect(r.x + d * 0.5, r.y, r.w - d, d), c)
+    p.be.pop_layer()
+
+// Draws overlay scrollbar thumbs for a scrolling area that is not a CSS
+// scroll container (a `<select>` popup): `port` is the visible rect (in the
+// coordinates the painter currently draws in), `content` the size of what
+// scrolls in it, `offset` its scroll offset, `alpha` the bar's opacity
+// (0..1). A thumb is drawn on each axis whose content is larger than the port.
+void paint_overlay_scrollbar(^Painter p, base.Rect port, base.Size content, base.Point offset, f32 alpha):
+    if alpha <= 0.0:
+        return
+    f32 mx = content.w - port.w
+    f32 my = content.h - port.h
+    draw_thumb(p, thumb_rect(port, offset.y, my if my > 0.0 else 0.0, true), alpha)
+    draw_thumb(p, thumb_rect(port, offset.x, mx if mx > 0.0 else 0.0, false), alpha)

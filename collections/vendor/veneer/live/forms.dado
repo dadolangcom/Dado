@@ -1,0 +1,1810 @@
+package live
+
+// Form controls in a live page (FORMS.md): the
+// FormHost, keyboard and pointer editing, clipboard, caret blink, select
+// popup and list box, number spin, range drag, invalidation levels,
+// submissions and validation reports for the host.
+//
+// # State and invalidation
+//
+// Control state lives in the DOM layer's `forms.Store` (`dom.form_store()`);
+// changing it never bumps the DOM generation, the store records the
+// changed controls with CHG_* bits instead. Once per frame (and before any
+// key or press that needs the layout of a control the queue already
+// changed), `forms_sync` takes them:
+//
+// - a change whose kind the page's own selectors depend on
+//   (`Styled.form_deps`: CHG_VALUE/VALIDITY → DEP_VALUE, CHG_CHECKED →
+//   DEP_CHECKED, a select's value → DEP_CHECKED too, CHG_OPEN → DEP_OPEN)
+//   is reported to style (invalidate.dado `invalidate_state_deps`), whose
+//   incremental restyle touches only what such a rule can reach; with no
+//   such selector nothing is reported and nothing restyles;
+// - every changed control's island is rebuilt at once
+//   (`veneer.relayout_control`) and only its box is damaged
+//   (`veneer.invalidate_rect`): no style, no document layout, so
+//   `p.restyles` and `p.layouts` do not move (`fui.control_relayouts`
+//   does). A control whose border box would change (an input button's
+//   label under an auto width) lays the document out instead (no restyle).
+//   If the frame's restyle then needs a layout, that rebuilds the islands
+//   again (correct, rarely needed).
+
+// The caret blink is paint-only: `frame` flips `p.caret_on` every 500 ms
+// (restarted visible by every edit or caret move) and damages the caret's
+// rect; the host paints with `veneer.paint_view(&doc, &b, page.caret_on)`.
+// A host that sleeps between inputs should call `frame` at least every
+// `CARET_BLINK_MS` while `wants_keyboard` answers true.
+//
+// # Popup
+//
+// The open select's popup is drawn by paint in the top layer at its
+// layout position moved by the viewport's scroll (paint/controls.dado
+// `paint_popup`); hit-testing places it the same way and before anything
+// else. A press, move or release over it reaches no page element (it is
+// not part of the page, as Chrome's popup widget is not). A press outside,
+// Escape, Tab (which chooses the highlighted row first), a wheel turn
+// outside it, the window losing focus, and the select losing focus close it.
+//
+// # Validation bubble
+//
+// Decision: no bubble is drawn. Interactive validation focuses the first
+// invalid control (dom/) and hands its message to the host
+// (`take_validation_reports`), which shows it as it likes (FORMS.md
+// "no bubble is drawn"). Drawing one would put a page-made tooltip into
+// goldens that Chrome draws as a separate widget anyway.
+
+import "core:strings"
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/layout"
+import "vendor:veneer/styletree"
+import "vendor:veneer/paint"
+import "vendor:veneer"
+import "vendor:veneer/dom"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/css/selectors"
+import forms "vendor:veneer/forms"
+import "vendor:veneer/editing"
+import lexbor "vendor:lexbor"
+
+// The caret blink half period (FORMS.md: 500 ms on, 500 ms off).
+const f64 CARET_BLINK_MS = 500.0
+// Number spin: first repeat after, then every.
+const f64 SPIN_DELAY_MS = 250.0
+const f64 SPIN_REPEAT_MS = 50.0
+// Clicks closer than this (ms, px) count as a double/triple click.
+const f64 MULTI_CLICK_MS = 500.0
+const f32 MULTI_CLICK_PX = 4.0
+// Type-ahead in a select forgets the typed prefix after this long.
+const f64 TYPEAHEAD_MS = 1000.0
+
+// The host's clipboard (plain text), passed to `frame` per call, never stored.
+trait Clipboard:
+    ref []char8 read_text(^self)
+    void write_text(^self, []const char8 text)
+
+// How a Clipboard is passed to `frame`: a pointer to this record, so the
+// parameter can default to nil (no clipboard). A `^Clipboard` parameter is a
+// binder, which cannot default to nil (ERR0504). Make the trait value from
+// the implementer itself: `live.ClipboardRef c; c.clipboard = my_clipboard`.
+type ClipboardRef:
+    Clipboard clipboard
+
+// A page-local clipboard: what the page uses when the host passes none.
+type LocalClipboard using Clipboard:
+    ref []char8 text
+
+    ref []char8 read_text(^self):
+        []const char8 t = self.text
+        return strings.clone(t)
+
+    void write_text(^self, []const char8 t):
+        using #heap:
+            #delete(self.text)
+            self.text = strings.clone(t)
+
+// What a pointer drag is doing.
+enum i32 Drag: (None, Text, Range, Spin, Popup, Grip, List)
+
+// The page's form-control interaction state (Page.fui).
+type FormUi:
+    // lexbor element → island index (Layout.controls) for the layout of
+    // `island_layouts` (p.layouts); rebuilt lazily.
+    {u64: i32} islands
+    i32 island_layouts
+    bool islands_ok
+    // How many control islands were rebuilt without a document layout.
+    i32 control_relayouts
+    // Islands to rebuild at the next sync besides the store's dirty ones
+    // (native part hover/press changes).
+    ref []lexbor.Node extra
+    // Keep this control's caret (or `reveal_row`, a select row) visible
+    // after the next sync (nil: none).
+    lexbor.Node reveal
+    i32 reveal_row
+    // Pointer drag.
+    Drag drag
+    lexbor.Node drag_el
+    // Text drag granularity (1 char, 2 word, 3 line) and its anchor range.
+    i32 drag_unit
+    // Multi-click counting.
+    f64 click_time
+    base.Point click_at
+    lexbor.Node click_el
+    i32 clicks
+    // The popup was opened by the current press (a release over a row chooses).
+    bool popup_by_press
+    base.Point press_at
+    // Spin repeat: next time, direction (+1/-1, 0 none).
+    f64 spin_next
+    i32 spin_dir
+    // Range drag / spin: the value at the press (for `change` on release).
+    ref []char8 press_value
+    // Resize grip drag: the pointer and the border box at the press.
+    base.Point grip_at
+    base.Size grip_size
+    // List box: the anchor row of Shift ranges.
+    i32 list_anchor
+    // Type-ahead.
+    ref []char8 typed
+    f64 typed_time
+    // Native part under the pointer (or pressed).
+    lexbor.Node part_el
+    u16 part_state
+    // Focus came from sequential navigation (Tab): a text field selects all.
+    bool tab_focus
+    // The host's clipboard for the current frame (nil: the local one).
+    ^ClipboardRef clip
+    LocalClipboard local_clip
+    // For the host.
+    ref []Submission submissions
+    ref []ValidationReport reports
+    // Autofocus ran.
+    bool autofocused
+
+// A submission the page made (FORMS.md); strings owned by the caller after take.
+type Submission:
+    dom.Node form
+    dom.Node submitter
+    ref []char8 action
+    ref []char8 method
+    ref []char8 enctype
+    ref []char8 target
+    ref []forms.FormEntry entries
+
+type ValidationReport:
+    dom.Node control
+    ref []char8 message
+
+// ── the FormHost (registered per document; package-level as PageQueries) ────
+
+// The form host of every live page's document: it finds the open Page of
+// the document dom/ has selected (queries.dado `page_of_current`).
+type PageFormHost using dom.FormHost:
+    i32 unused
+
+    void focus_element(^self, dom.Node n, bool visible):
+        PagePtr p = page_of_current()
+        if p == nil || i64(n) == 0:
+            return
+        lexbor.Node el = dom.lexbor_of(n)
+        if el == nil || !focusable(el) || !dom.is_connected(n):
+            return
+        // HTML focusing steps: the focused element stays as it is.
+        if i64(p^.focus) == i64(n):
+            return
+        // `visible`: it takes keyboard input (an editing host too); else Chrome's modality rule.
+        set_focus(p, n, visible || editing.is_host(el) || script_focus_visible(p))
+
+    void blur_element(^self, dom.Node n):
+        PagePtr p = page_of_current()
+        if p != nil && i64(p^.focus) == i64(n):
+            set_focus(p, dom.Node(0), false)
+
+    dom.Node focused_element(^self):
+        PagePtr p = page_of_current()
+        if p == nil:
+            return dom.Node(0)
+        return p^.focus
+
+    void control_changed(^self, dom.Node n, u32 what):
+        // The store records it for forms_sync (forms.take_dirty).
+        pass
+
+    void submitted(^self, dom.Node form, dom.Node submitter):
+        PagePtr p = page_of_current()
+        if p == nil:
+            return
+        lexbor.Node f = dom.lexbor_of(form)
+        lexbor.Node s = dom.lexbor_of(submitter)
+        using #heap:
+            forms.Submission fs = forms.submission(dom.form_store(), f, s)
+            Submission out
+            out.form = form
+            out.submitter = submitter
+            out.action = fs.action
+            out.method = fs.method
+            out.enctype = fs.enctype
+            out.target = fs.target
+            out.entries = fs.entries
+            p^.fui.submissions = #append(p^.fui.submissions, out)
+
+    void report_invalid(^self, dom.Node n, []const char8 message):
+        PagePtr p = page_of_current()
+        if p == nil:
+            return
+        using #heap:
+            ValidationReport r
+            r.control = n
+            r.message = strings.clone(message)
+            p^.fui.reports = #append(p^.fui.reports, r)
+
+private PageFormHost g_form_host
+
+// On open, the page's document gets the form host and the window starts focused.
+private void forms_open(^Page p):
+    dom.set_form_host(&g_form_host)
+    p^.window_focused = true
+    p^.caret_on = true
+    p^.fui.reveal_row = -1
+    p^.fui.list_anchor = -1
+    when #OS == #DARWIN:
+        p^.mac_keys = true
+    if p^.opts.mac_keys:
+        p^.mac_keys = true
+
+// On close, everything the page's form side holds is freed.
+private void forms_close(^Page p):
+    dom.clear_form_host()
+    using #heap:
+        #delete(p^.fui.islands)
+        #delete(p^.fui.extra)
+        #delete(p^.fui.press_value)
+        #delete(p^.fui.typed)
+        #delete(p^.fui.local_clip.text)
+        free_submissions(&p^.fui.submissions)
+        free_reports(&p^.fui.reports)
+    p^.fui.islands = {}
+    p^.fui.islands_ok = false
+
+private void free_submissions(^ref []Submission xs):
+    for i in 0..<#len(xs^):
+        #delete(xs^[i].action)
+        #delete(xs^[i].method)
+        #delete(xs^[i].enctype)
+        #delete(xs^[i].target)
+        forms.free_entries(&xs^[i].entries)
+    #delete(xs^)
+    xs^ = nil
+
+private void free_reports(^ref []ValidationReport xs):
+    for i in 0..<#len(xs^):
+        #delete(xs^[i].message)
+    #delete(xs^)
+    xs^ = nil
+
+// The submissions made since the last call (oldest first); the caller owns
+// them (heap: `#delete` each string and `forms.free_entries`).
+ref []Submission take_submissions(^Page p):
+    ref []Submission out = p^.fui.submissions
+    p^.fui.submissions = nil
+    if out == nil:
+        return #make([]Submission, 0)
+    return out
+
+// The validation problems reported since the last call (interactive
+// validation, reportValidity()): the control and Chrome's message. The
+// control is already focused; showing the message is the host's.
+ref []ValidationReport take_validation_reports(^Page p):
+    ref []ValidationReport out = p^.fui.reports
+    p^.fui.reports = nil
+    if out == nil:
+        return #make([]ValidationReport, 0)
+    return out
+
+// ── autofocus (HTML §6.6.6) ─────────────────────────────────────────────────
+
+// The first connected focusable element with `autofocus` is focused when the
+// page has loaded (`:focus-visible` for text controls only).
+private void forms_autofocus(^Page p):
+    if p^.fui.autofocused:
+        return
+    p^.fui.autofocused = true
+    if i64(p^.focus) != 0:
+        return
+    lexbor.Document d = dom.document()
+    lexbor.Node root = lexbor.document_node(&d)
+    lexbor.Node n = lexbor.next_in_tree(root, root)
+    for n != nil:
+        if lexbor.is_element(n) && lexbor.has_attribute(n, "autofocus") && focusable(n):
+            forms.Kind k = forms.kind_of(n)
+            // Script focus at load (Chrome: autofocus shows the ring).
+            set_focus(p, dom.node_of(n), forms.is_editable_kind(k) || script_focus_visible(p))
+            return
+        n = lexbor.next_in_tree(n, root)
+
+// ── helpers ─────────────────────────────────────────────────────────────────
+
+private bool primary_mod(^Page p, u8 mods):
+    return (mods & (MOD_META if p^.mac_keys else MOD_CTRL)) != 0
+
+private bool word_mod(^Page p, u8 mods):
+    return (mods & (MOD_ALT if p^.mac_keys else MOD_CTRL)) != 0
+
+private bool is_html(lexbor.Node el, []const char8 name):
+    if el == nil || !lexbor.is_element(el) || lexbor.namespace_of(el) != lexbor.Namespace.Html:
+        return false
+    return lexbor.local_name(el) == name
+
+// The focused element as a lexbor node (nil: none).
+private lexbor.Node focus_el(^Page p):
+    if i64(p^.focus) == 0:
+        return nil
+    return dom.lexbor_of(p^.focus)
+
+// Whether `k` is a single-line text field (text kinds, number).
+private bool single_line(forms.Kind k):
+    return forms.is_text_field(k)
+
+// The island index of `el` in the layout on screen, or -1.
+private i32 island_of(^Page p, lexbor.Node el):
+    if el == nil || !p^.doc.laid_out:
+        return -1
+    ^FormUi u = &p^.fui
+    if !u^.islands_ok || u^.island_layouts != p^.layouts:
+        using #heap:
+            #delete(u^.islands)
+            u^.islands = {}
+            ^layout.Layout l = &p^.doc.frags
+            for i in 0..<#len(l^.controls):
+                i32 f = l^.controls[i].fragment
+                if f < 0:
+                    continue
+                i32 node = l^.fragments[f].node
+                if node < 0 || node >= #len(p^.doc.styled.tree.nodes):
+                    continue
+                lexbor.Node dp = p^.doc.styled.tree.nodes[node].dom
+                if dp != nil:
+                    u^.islands[lexbor.node_key(dp)] = i32(i)
+        u^.islands_ok = true
+        u^.island_layouts = p^.layouts
+    i32 ci = -1
+    try ci = u^.islands[lexbor.node_key(el)] else:
+        ci = -1
+    if ci >= #len(p^.doc.frags.controls):
+        return -1
+    return ci
+
+// The element of island `ci` (nil for the popup or none).
+private lexbor.Node island_element(^Page p, i32 ci):
+    ^layout.Layout l = &p^.doc.frags
+    if ci < 0 || ci >= #len(l^.controls):
+        return nil
+    i32 f = l^.controls[ci].fragment
+    if f < 0:
+        return nil
+    i32 node = l^.fragments[f].node
+    if node < 0:
+        return nil
+    return lexbor.Node(p^.doc.styled.tree.nodes[node].dom)
+
+// Viewport point `at` in island `ci`'s coordinates (where paint draws its content).
+private base.Point island_point(^Page p, i32 ci, base.Point at):
+    ^paint.Placement pl = placement_now(p)
+    i32 f = p^.doc.frags.controls[ci].fragment
+    base.Point o = paint.content_offset(pl, f if f >= 0 else -1)
+    return base.Point(at.x - o.x, at.y - o.y)
+
+// Damages island `ci`'s control box (and focus ring) where it is painted.
+private void damage_island(^Page p, i32 ci):
+    ^layout.Layout l = &p^.doc.frags
+    if ci < 0 || ci >= #len(l^.controls):
+        return
+    i32 f = l^.controls[ci].fragment
+    if f < 0:
+        veneer.invalidate_all(&p^.doc)
+        p^.needs_paint = true
+        return
+    ^paint.Placement pl = placement_now(p)
+    base.Point o = paint.box_offset(pl, f)
+    base.Rect r = base.outset(l^.fragments[f].rect, base.Edges(4.0, 4.0, 4.0, 4.0))
+    veneer.invalidate_rect(&p^.doc, base.translate(r, o.x, o.y))
+    p^.needs_paint = true
+
+// The forms.Store and the user-action state layout shows (restyle and
+// relayout call it before laying out).
+private ^forms.Store forms_prepare(^Page p):
+    veneer.ControlUi ui
+    if p^.window_focused:
+        ui.focus = focus_el(p)
+    if i64(p^.hover) != 0:
+        ui.hover = dom.lexbor_of(p^.hover)
+    if i64(p^.active) != 0:
+        ui.active = dom.lexbor_of(p^.active)
+    ui.part_el = p^.fui.part_el
+    ui.part_state = p^.fui.part_state
+    p^.doc.form_ui = ui
+    return dom.form_store()
+
+// The selector dependencies (selectors.DEP_*) a change of `bits` at `el` touches.
+private u32 deps_of(lexbor.Node el, u32 bits):
+    u32 d = 0
+    if (bits & (forms.CHG_VALUE | forms.CHG_VALIDITY)) != 0:
+        d |= selectors.DEP_VALUE
+    if (bits & forms.CHG_CHECKED) != 0:
+        d |= selectors.DEP_CHECKED | selectors.DEP_VALUE
+    if (bits & forms.CHG_VALUE) != 0 && is_html(el, "select"):
+        d |= selectors.DEP_CHECKED
+    if (bits & forms.CHG_OPEN) != 0:
+        d |= selectors.DEP_OPEN
+    return d
+
+// ── the sync: dirty controls → restyle or island relayout ───────────────────
+
+// Takes the store's changed controls (see the file comment): reports the
+// form-state pseudo-classes the page's selectors depend on to style
+// (invalidate.dado: restyles only what such a rule can reach), and
+// rebuilds each changed island now (a document layout, if the frame's
+// restyle needs one, rebuilds them again). Answers whether anything was rebuilt.
+private bool forms_sync(^Page p, ^text.TextSystem ts):
+    ^forms.Store s = dom.form_store()
+    if s == nil:
+        return false
+    ref [](lexbor.Node, u32) dirty = forms.take_dirty(s)
+    u32 deps = p^.doc.styled.form_deps
+    ref []lexbor.Node todo = #make([]lexbor.Node, 0)
+    for kv in dirty:
+        lexbor.Node el = kv[0]
+        u32 bits = kv[1]
+        u32 d = deps_of(el, bits) & deps
+        if d != 0:
+            invalidate_state_deps(p, dom.node_of(el), d)
+        todo = #append(todo, el)
+    for x in p^.fui.extra:
+        todo = #append(todo, x)
+    bool did = false
+    if p^.doc.laid_out && #len(todo) > 0:
+        did = relayout_els(p, ts, s, todo[:])
+    #delete(todo)
+    using #heap:
+        #truncate(p^.fui.extra, 0)
+    #delete(dirty)
+    return did
+
+// Rebuilds the islands of elements `els` (and the popup with its select).
+private bool relayout_els(^Page p, ^text.TextSystem ts, ^forms.Store s, []lexbor.Node els):
+    bool did = false
+    _ = forms_prepare(p)
+    for el in els:
+        i32 ci = island_of(p, el)
+        if ci < 0:
+            continue
+        bool had_popup = p^.doc.frags.popup >= 0
+        bool ok = false
+        using arena.allocator(current_arena(p)):
+            ok = veneer.relayout_control(&p^.doc, ts, ci, s)
+        if !ok:
+            // Its box would change: lay the document out (no restyle).
+            _ = restyle(p, ts, false)
+            return true
+        p^.fui.control_relayouts += 1
+        did = true
+        if had_popup || p^.doc.frags.popup >= 0:
+            veneer.invalidate_all(&p^.doc)
+            p^.needs_paint = true
+        else:
+            damage_island(p, ci)
+    return did
+
+// Brings the controls' islands up to date before a key or press that
+// needs them (the queue may have changed a control already this frame).
+private void forms_flush(^Page p):
+    if !p^.relay_live:
+        return
+    _ = forms_sync(p, &p^.relay)
+    flush_for_query(p)
+
+// After the frame's style/layout: keeps the caret (or a row) of
+// `fui.reveal` visible: a text field's or the popup's internal scroll, a
+// textarea's or list box's own scroll, then the scroll containers around
+// and the viewport.
+private void forms_reveal(^Page p, ^text.TextSystem ts):
+    lexbor.Node el = p^.fui.reveal
+    if el == nil:
+        return
+    i32 row = p^.fui.reveal_row
+    p^.fui.reveal = nil
+    p^.fui.reveal_row = -1
+    ^forms.Store s = dom.form_store()
+    i32 ci = island_of(p, el)
+    if ci < 0 || s == nil:
+        return
+    ^layout.Layout l = &p^.doc.frags
+    styletree.ControlKind kind = l^.controls[ci].kind
+    if kind == styletree.ControlKind.SelectMenu:
+        i32 pi = l^.popup
+        if pi < 0 || row < 0:
+            return
+        base.Point sp = layout.scroll_to_show(l, pi, row)
+        (f32 _, f32 oy) = forms.scroll(s, el)
+        if sp.y != oy:
+            forms.set_scroll(s, el, 0.0, sp.y)
+            _ = forms_sync(p, ts)
+        return
+    if kind == styletree.ControlKind.SelectList:
+        if row < 0:
+            return
+        base.Point sp = layout.scroll_to_show(l, ci, row)
+        if veneer.set_scroll_offset(&p^.doc, el, sp):
+            p^.needs_paint = true
+        return
+    if !veneer.is_editor_kind(kind):
+        return
+    (i32 a, i32 b, forms.Direction d) = forms.selection(s, el)
+    i32 off = forms.display_offset(s, el, a if d == forms.Direction.Backward else b)
+    if kind != styletree.ControlKind.TextArea:
+        base.Point sp = layout.scroll_to_show(l, ci, off)
+        (f32 ox, f32 _) = forms.scroll(s, el)
+        if sp.x != ox:
+            forms.set_scroll(s, el, sp.x, 0.0)
+            _ = forms_sync(p, ts)
+            ci = island_of(p, el)
+            if ci < 0:
+                return
+    base.Rect r = layout.caret_rect(&p^.doc.frags, ci, off)
+    if veneer.scroll_caret_into_view(&p^.doc, el, r):
+        p^.needs_paint = true
+
+// Keeps `el`'s caret visible after the next sync, and restarts the blink.
+private void reveal_caret(^Page p, lexbor.Node el):
+    p^.fui.reveal = el
+    p^.fui.reveal_row = -1
+    restart_blink(p)
+
+private void reveal_row(^Page p, lexbor.Node el, i32 row):
+    p^.fui.reveal = el
+    p^.fui.reveal_row = row
+
+private void restart_blink(^Page p):
+    p^.caret_epoch = p^.now
+    if !p^.caret_on:
+        p^.caret_on = true
+        damage_caret(p)
+
+// ── the caret blink ─────────────────────────────────────────────────────────
+
+// Whether the focused element shows a caret (a mutable text control, the window focused).
+private bool caret_shown(^Page p):
+    lexbor.Node el = focus_el(p)
+    if el == nil || !p^.window_focused:
+        return false
+    if editing_caret_shown(p):
+        return true
+    ^forms.Store s = dom.form_store()
+    return forms.mutable_text(s, el)
+
+private void damage_caret(^Page p):
+    editing_damage_caret(p)
+    lexbor.Node el = focus_el(p)
+    i32 ci = island_of(p, el)
+    if ci < 0:
+        return
+    ^layout.ControlLayout cl = &p^.doc.frags.controls[ci]
+    if !cl^.has_caret:
+        return
+    ^paint.Placement pl = placement_now(p)
+    base.Point o = paint.content_offset(pl, cl^.fragment)
+    base.Rect r = base.outset(cl^.caret, base.Edges(1.0, 1.0, 1.0, 1.0))
+    veneer.invalidate_rect(&p^.doc, base.translate(r, o.x, o.y))
+    p^.needs_paint = true
+
+// Flips the caret on the clock; answers whether it flipped (paint only).
+private bool forms_blink(^Page p, f64 now):
+    if !caret_shown(p):
+        return false
+    f64 t = now - p^.caret_epoch
+    if t < 0.0:
+        t = 0.0
+    i64 phase = i64(t / CARET_BLINK_MS)
+    bool on = (phase % 2) == 0
+    if on == p^.caret_on:
+        return false
+    p^.caret_on = on
+    damage_caret(p)
+    return true
+
+// ── frame hooks ─────────────────────────────────────────────────────────────
+
+// Timers that run on the frame clock: spin repeat.
+private bool forms_tick(^Page p, f64 now):
+    ^FormUi u = &p^.fui
+    if u^.drag == Drag.Spin && u^.spin_dir != 0 && u^.drag_el != nil && now >= u^.spin_next:
+        spin_step(p, u^.drag_el, u^.spin_dir)
+        u^.spin_next = now + SPIN_REPEAT_MS
+    return u^.drag == Drag.Spin && u^.spin_dir != 0
+
+// One frame's form work after the runtimes and before the style decision:
+// queued `select` events, then the dirty controls.
+private bool forms_before_style(^Page p, ^text.TextSystem ts):
+    dom.flush_form_events()
+    return forms_sync(p, ts)
+
+// ── focus hooks (input.dado set_focus) ──────────────────────────────────────
+
+// `old` loses focus: `change` if its value changed since it gained focus
+// (and its user validity is set), its popup closes, drags end.
+private void forms_blur(^Page p, dom.Node old):
+    lexbor.Node el = dom.lexbor_of(old)
+    if el == nil:
+        return
+    ^forms.Store s = dom.form_store()
+    forms.Kind k = forms.kind_of(el)
+    if k == forms.Kind.Select && forms.is_open(s, el):
+        forms.set_open(s, el, false)
+    if p^.fui.drag_el == el:
+        end_drag(p)
+    if forms.is_editable_kind(k) || k == forms.Kind.Range:
+        if forms.changed_since_focus(s, el):
+            if forms.will_validate(el):
+                forms.set_user_validity(s, el, true)
+            try dom.fire_change(old) else:
+                pass
+            forms.note_focus(s, el)
+
+// `n` gained focus: remember its value (for `change`); a text field focused
+// by Tab selects all (Chrome); the caret blinks from visible.
+private void forms_focused(^Page p, dom.Node n):
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil:
+        return
+    ^forms.Store s = dom.form_store()
+    forms.Kind k = forms.kind_of(el)
+    if forms.is_editable_kind(k) || k == forms.Kind.Range:
+        forms.note_focus(s, el)
+    if forms.is_editable_kind(k) && p^.fui.tab_focus:
+        _ = forms.edit(s, el, forms.Edit.SelectAll)
+        reveal_caret(p, el)
+    restart_blink(p)
+
+// ── text editing ────────────────────────────────────────────────────────────
+
+// Runs editing command `cmd` on `el` with Chrome's events: `beforeinput`
+// (cancelable, for edits that would change the value), the change, then
+// `input`. `input_type` overrides the command's ("insertFromPaste").
+private void run_edit(^Page p, lexbor.Node el, forms.Edit cmd, []const char8 txt = "", i32 offset = 0, bool extend = false, []const char8 input_type = "", i32 line_start = -1, i32 line_end = -1):
+    ^forms.Store s = dom.form_store()
+    dom.Node n = dom.node_of(el)
+    bool history = cmd == forms.Edit.Undo || cmd == forms.Edit.Redo
+    if !history && forms.would_edit(s, el, cmd, txt):
+        []const char8 bt = input_type if #len(input_type) > 0 else before_type(cmd)
+        bool canceled = false
+        try canceled = dom.fire_beforeinput(n, bt, txt) else:
+            canceled = false
+        if canceled:
+            return
+    forms.EditResult r = forms.edit(s, el, cmd, txt, offset, extend, line_start, line_end)
+    if r.value_changed:
+        []const char8 it = input_type if #len(input_type) > 0 else r.input_type
+        []const char8 data = r.data
+        try dom.fire_input(n, it, data) else:
+            pass
+    #delete(r.data)
+    if r.value_changed || r.selection_changed:
+        reveal_caret(p, el)
+
+// The inputType a command's beforeinput reports.
+private []const char8 before_type(forms.Edit cmd):
+    if cmd == forms.Edit.InsertText:
+        return "insertText"
+    if cmd == forms.Edit.InsertLineBreak:
+        return "insertLineBreak"
+    if cmd == forms.Edit.DeleteBackward:
+        return "deleteContentBackward"
+    if cmd == forms.Edit.DeleteForward:
+        return "deleteContentForward"
+    if cmd == forms.Edit.DeleteWordBackward:
+        return "deleteWordBackward"
+    if cmd == forms.Edit.DeleteWordForward:
+        return "deleteWordForward"
+    return "deleteByCut"
+
+private void clip_write(^Page p, []const char8 t):
+    if p^.fui.clip != nil:
+        p^.fui.clip^.clipboard.write_text(t)
+    else:
+        p^.fui.local_clip.write_text(t)
+
+private ref []char8 clip_read(^Page p):
+    if p^.fui.clip != nil:
+        return p^.fui.clip^.clipboard.read_text()
+    return p^.fui.local_clip.read_text()
+
+// The caret's (selection focus) display offset in `el`.
+private i32 caret_offset(^forms.Store s, lexbor.Node el):
+    (i32 a, i32 b, forms.Direction d) = forms.selection(s, el)
+    return forms.display_offset(s, el, a if d == forms.Direction.Backward else b)
+
+// A key at a focused text control (FORMS.md key table); answers whether it was handled.
+private bool editor_key(^Page p, lexbor.Node el, forms.Kind k, []const char8 key, []const char8 txt, u8 mods):
+    ^forms.Store s = dom.form_store()
+    bool shift = (mods & MOD_SHIFT) != 0
+    bool prim = primary_mod(p, mods)
+    bool word = word_mod(p, mods)
+    bool ctrl_meta = (mods & (MOD_CTRL | MOD_META)) != 0
+    bool area = k == forms.Kind.TextArea
+    []const char8 lk = key
+    if prim && #len(key) == 1:
+        char8 c = key[0]
+        if c >= 'A' && c <= 'Z':
+            c = char8(i32(c) + 32)
+        if c == 'a':
+            run_edit(p, el, forms.Edit.SelectAll)
+            return true
+        if c == 'c' || c == 'x':
+            if k == forms.Kind.Password:
+                return true
+            ref []char8 sel = forms.selected_text(s, el)
+            if #len(sel) > 0:
+                []const char8 st = sel
+                clip_write(p, st)
+                if c == 'x':
+                    run_edit(p, el, forms.Edit.DeleteSelection, "", 0, false, "deleteByCut")
+            #delete(sel)
+            return true
+        if c == 'v':
+            ref []char8 t = clip_read(p)
+            []const char8 ts = t
+            if #len(ts) > 0:
+                run_edit(p, el, forms.Edit.InsertText, ts, 0, false, "insertFromPaste")
+            #delete(t)
+            return true
+        if c == 'z':
+            run_edit(p, el, forms.Edit.Redo if shift else forms.Edit.Undo)
+            return true
+        if c == 'y' && !p^.mac_keys:
+            run_edit(p, el, forms.Edit.Redo)
+            return true
+        return false
+    if lk == "Backspace":
+        run_edit(p, el, forms.Edit.DeleteWordBackward if word else forms.Edit.DeleteBackward)
+        return true
+    if lk == "Delete":
+        run_edit(p, el, forms.Edit.DeleteWordForward if word else forms.Edit.DeleteForward)
+        return true
+    if lk == "ArrowLeft" || lk == "ArrowRight":
+        bool left = lk == "ArrowLeft"
+        if p^.mac_keys && (mods & MOD_META) != 0:
+            line_move(p, el, k, left, shift)
+        else if word:
+            run_edit(p, el, forms.Edit.MoveWordLeft if left else forms.Edit.MoveWordRight, "", 0, shift)
+        else:
+            run_edit(p, el, forms.Edit.MoveLeft if left else forms.Edit.MoveRight, "", 0, shift)
+        return true
+    if lk == "Home" || lk == "End":
+        bool start = lk == "Home"
+        if prim:
+            run_edit(p, el, forms.Edit.MoveStart if start else forms.Edit.MoveEnd, "", 0, shift)
+        else:
+            line_move(p, el, k, start, shift)
+        return true
+    if lk == "ArrowUp" || lk == "ArrowDown":
+        bool up = lk == "ArrowUp"
+        if p^.mac_keys && (mods & MOD_META) != 0:
+            run_edit(p, el, forms.Edit.MoveStart if up else forms.Edit.MoveEnd, "", 0, shift)
+            return true
+        if k == forms.Kind.Number:
+            spin_step(p, el, 1 if up else -1)
+            return true
+        if area:
+            vertical_move(p, el, -1 if up else 1, shift)
+            return true
+        if p^.mac_keys:
+            run_edit(p, el, forms.Edit.MoveStart if up else forms.Edit.MoveEnd, "", 0, shift)
+        return true
+    if lk == "PageUp" || lk == "PageDown":
+        if !area:
+            return false
+        forms_flush(p)
+        i32 ci = island_of(p, el)
+        i32 n = layout.page_lines(&p^.doc.frags, ci)
+        vertical_move(p, el, -n if lk == "PageUp" else n, shift)
+        return true
+    if lk == "Enter":
+        if area && !ctrl_meta:
+            run_edit(p, el, forms.Edit.InsertLineBreak)
+            return true
+        if single_line(k):
+            commit_and_submit(p, el)
+            return true
+        return false
+    if lk == "Escape":
+        if k == forms.Kind.Search:
+            ref []char8 v = forms.value(s, el)
+            bool empty = #len(v) == 0
+            #delete(v)
+            if !empty:
+                try forms.set_value(s, el, "") else:
+                    pass
+                try dom.fire_input(dom.node_of(el), "", "") else:
+                    pass
+                reveal_caret(p, el)
+            return true
+        return false
+    if lk == "Tab":
+        return false
+    if #len(txt) > 0 && (!ctrl_meta || ((mods & MOD_CTRL) != 0 && (mods & MOD_ALT) != 0)):
+        if txt == "\r" || txt == "\n" || txt == "\t":
+            return false
+        run_edit(p, el, forms.Edit.InsertText, txt)
+        return true
+    return false
+
+// Home/End (or mac Cmd+Left/Right): the start/end of the (visual) line.
+private void line_move(^Page p, lexbor.Node el, forms.Kind k, bool start, bool shift):
+    if k != forms.Kind.TextArea:
+        run_edit(p, el, forms.Edit.MoveLineStart if start else forms.Edit.MoveLineEnd, "", 0, shift)
+        return
+    forms_flush(p)
+    ^forms.Store s = dom.form_store()
+    i32 ci = island_of(p, el)
+    if ci < 0:
+        run_edit(p, el, forms.Edit.MoveLineStart if start else forms.Edit.MoveLineEnd, "", 0, shift)
+        return
+    i32 off = caret_offset(s, el)
+    (i32 b, i32 e) = layout.line_bounds(&p^.doc.frags, ci, off)
+    // A wrapped line's end is before the next line's first byte: stay on it.
+    ref []char8 v = forms.value(s, el)
+    if e > b && e < i32(#len(v)) && v[e] != '\n' && v[e - 1] == ' ' && !start:
+        e -= 1
+    #delete(v)
+    run_edit(p, el, forms.Edit.MoveLineStart if start else forms.Edit.MoveLineEnd, "", 0, shift, "", b, e)
+
+// ArrowUp/Down, PageUp/Down in a textarea: `dir` lines at the remembered x.
+private void vertical_move(^Page p, lexbor.Node el, i32 dir, bool shift):
+    forms_flush(p)
+    ^forms.Store s = dom.form_store()
+    i32 ci = island_of(p, el)
+    if ci < 0:
+        return
+    i32 off = caret_offset(s, el)
+    f32 gx = forms.goal_x(s, el)
+    if gx < 0.0:
+        gx = layout.caret_rect(&p^.doc.frags, ci, off).x
+    i32 to = layout.offset_vertical(&p^.doc.frags, ci, off, gx, dir)
+    if to < 0:
+        run_edit(p, el, forms.Edit.MoveStart if dir < 0 else forms.Edit.MoveEnd, "", 0, shift)
+    else:
+        run_edit(p, el, forms.Edit.MoveTo, "", to, shift)
+    forms.set_goal_x(s, el, gx)
+
+// Enter in a single-line field: `change` when the value changed, then
+// implicit submission (HTML §4.10.21.2).
+private void commit_and_submit(^Page p, lexbor.Node el):
+    ^forms.Store s = dom.form_store()
+    dom.Node n = dom.node_of(el)
+    if forms.changed_since_focus(s, el):
+        try dom.fire_change(n) else:
+            pass
+        forms.note_focus(s, el)
+    try bool _ = dom.implicit_submit(n) else:
+        pass
+
+// ── number spin and range ───────────────────────────────────────────────────
+
+// Steps a number or range by `dir` steps (Chrome: an empty number starts
+// from 0 clamped to min/max), with `input`; a number's `change` waits for
+// blur or the spin button's release.
+private void spin_step(^Page p, lexbor.Node el, i32 dir):
+    ^forms.Store s = dom.form_store()
+    if forms.actually_disabled(el) || forms.is_readonly(el):
+        return
+    ref []char8 before = forms.value(s, el)
+    forms.NumberRead r = forms.value_as_number(s, el)
+    if !r.ok:
+        forms.StepInfo si = forms.step_info(el)
+        f64 v = 0.0
+        if si.has_min && v < si.min:
+            v = si.min
+        if si.has_max && v > si.max:
+            v = si.max
+        try forms.set_value_as_number(s, el, v) else:
+            pass
+    else:
+        try forms.step_up(s, el, dir) else:
+            pass
+    ref []char8 after = forms.value(s, el)
+    []const char8 b = before
+    []const char8 a = after
+    if a != b:
+        try dom.fire_input(dom.node_of(el), "", "") else:
+            pass
+        // The caret goes to the end (Chrome).
+        _ = forms.edit(s, el, forms.Edit.MoveEnd)
+        reveal_caret(p, el)
+    #delete(before)
+    #delete(after)
+
+// Range: sets the value from position `pos` (0..1), with `input` when it changed.
+private void range_to(^Page p, lexbor.Node el, f32 pos):
+    forms.StepInfo si = forms.step_info(el)
+    f64 lo = si.min if si.has_min else 0.0
+    f64 hi = si.max if si.has_max else 100.0
+    if hi < lo:
+        hi = lo
+    set_number(p, el, lo + f64(pos) * (hi - lo))
+
+// Sets a number/range value with `input` when it changed; answers whether it did.
+private bool set_number(^Page p, lexbor.Node el, f64 v):
+    ^forms.Store s = dom.form_store()
+    ref []char8 before = forms.value(s, el)
+    try forms.set_value_as_number(s, el, v) else:
+        pass
+    ref []char8 after = forms.value(s, el)
+    []const char8 b = before
+    []const char8 a = after
+    bool changed = a != b
+    if changed:
+        try dom.fire_input(dom.node_of(el), "", "") else:
+            pass
+    #delete(before)
+    #delete(after)
+    return changed
+
+// Range keys: arrows ±step, PageUp/Down ±10 %, Home/End; `input` and `change` per key.
+private bool range_key(^Page p, lexbor.Node el, []const char8 key):
+    if forms.actually_disabled(el):
+        return false
+    ^forms.Store s = dom.form_store()
+    forms.StepInfo si = forms.step_info(el)
+    f64 lo = si.min if si.has_min else 0.0
+    f64 hi = si.max if si.has_max else 100.0
+    forms.NumberRead cur = forms.value_as_number(s, el)
+    f64 v = cur.value if cur.ok else lo
+    ref []char8 before = forms.value(s, el)
+    if key == "ArrowRight" || key == "ArrowUp":
+        try forms.step_up(s, el, 1) else:
+            pass
+    else if key == "ArrowLeft" || key == "ArrowDown":
+        try forms.step_up(s, el, -1) else:
+            pass
+    else if key == "PageUp":
+        try forms.set_value_as_number(s, el, v + (hi - lo) / 10.0) else:
+            pass
+    else if key == "PageDown":
+        try forms.set_value_as_number(s, el, v - (hi - lo) / 10.0) else:
+            pass
+    else if key == "Home":
+        try forms.set_value_as_number(s, el, lo) else:
+            pass
+    else if key == "End":
+        try forms.set_value_as_number(s, el, hi) else:
+            pass
+    else:
+        #delete(before)
+        return false
+    ref []char8 after = forms.value(s, el)
+    []const char8 b = before
+    []const char8 a = after
+    if a != b:
+        dom.Node n = dom.node_of(el)
+        try dom.fire_input(n, "", "") else:
+            pass
+        try dom.fire_change(n) else:
+            pass
+        forms.note_focus(s, el)
+    #delete(before)
+    #delete(after)
+    return true
+
+// ── radios ──────────────────────────────────────────────────────────────────
+
+// Arrow keys in a radio group: the next (previous) enabled radio is focused
+// and clicked (checked, `input` + `change`), wrapping.
+private bool radio_key(^Page p, lexbor.Node el, []const char8 key):
+    bool next = key == "ArrowDown" || key == "ArrowRight"
+    bool prev = key == "ArrowUp" || key == "ArrowLeft"
+    if !next && !prev:
+        return false
+    ref []lexbor.Node g = forms.radio_group_of(dom.form_store(), el)
+    i32 n = i32(#len(g))
+    i32 at = -1
+    for i in 0..<n:
+        if g[i] == el:
+            at = i32(i)
+    lexbor.Node target = nil
+    if at >= 0 && n > 1:
+        for step in 1..<n:
+            i32 j = (at + step) % n if next else (at - step + n * 2) % n
+            if !forms.actually_disabled(g[j]):
+                target = g[j]
+                break
+    #delete(g)
+    if target != nil:
+        dom.Node t = dom.node_of(target)
+        p^.mouse_focused = false
+        set_focus(p, t, true)
+        InputInfo ci = info_at(p, p^.pointer, 0, 0)
+        ci.detail = 0
+        _ = send(t, "click", true, true, ci)
+    return true
+
+// ── select ──────────────────────────────────────────────────────────────────
+
+// Whether row `r` of a select is a choosable option.
+private bool row_choosable(lexbor.Node r):
+    if !is_html(r, "option") || lexbor.has_attribute(r, "disabled"):
+        return false
+    lexbor.Node par = lexbor.parent(r)
+    if is_html(par, "optgroup") && lexbor.has_attribute(par, "disabled"):
+        return false
+    return true
+
+// The row of `sel`'s first selected option, -1.
+private i32 selected_row(^forms.Store s, []lexbor.Node rows):
+    for j in 0..<#len(rows):
+        if is_html(rows[j], "option") && forms.option_selected(s, rows[j]):
+            return i32(j)
+    return -1
+
+// The next choosable row from `from` by `dir` (±1, or ±n for pages), clamped; -1 when none.
+private i32 step_row(^ref []lexbor.Node rows, i32 from, i32 dir):
+    i32 n = i32(#len(rows^))
+    if n == 0:
+        return -1
+    i32 unit = 1 if dir > 0 else -1
+    i32 count = dir if dir > 0 else -dir
+    i32 at = from
+    i32 best = -1
+    if from < 0:
+        at = -1 if dir > 0 else n
+    for count > 0:
+        i32 j = at + unit
+        for j >= 0 && j < n && !row_choosable(rows^[j]):
+            j += unit
+        if j < 0 || j >= n:
+            break
+        at = j
+        best = j
+        count -= 1
+    if best < 0 && from >= 0 && from < n && row_choosable(rows^[from]):
+        return from
+    return best
+
+// The first or last choosable row.
+private i32 edge_row(^ref []lexbor.Node rows, bool first):
+    i32 n = i32(#len(rows^))
+    if first:
+        return step_row(rows, -1, 1)
+    return step_row(rows, n, -1)
+
+// Chooses row `row` of drop-down `sel`: selected, `input` + `change` when it changed.
+private void choose_row(^Page p, lexbor.Node sel, ^ref []lexbor.Node rows, i32 row):
+    if row < 0 || row >= #len(rows^) || !row_choosable(rows^[row]):
+        return
+    ^forms.Store s = dom.form_store()
+    lexbor.Node opt = rows^[row]
+    if forms.option_selected(s, opt):
+        return
+    forms.set_option_selected(s, opt, true)
+    dom.Node n = dom.node_of(sel)
+    try dom.fire_input(n, "", "") else:
+        pass
+    try dom.fire_change(n) else:
+        pass
+
+// Opens or closes `sel`'s popup.
+private void set_popup(^Page p, lexbor.Node sel, bool open):
+    ^forms.Store s = dom.form_store()
+    if forms.is_open(s, sel) == open:
+        return
+    if open:
+        ref []lexbor.Node rows = veneer.select_rows(sel)
+        i32 r = selected_row(s, rows[:])
+        #delete(rows)
+        forms.set_highlighted(s, sel, r)
+        forms.set_scroll(s, sel, 0.0, 0.0)
+        forms.set_open(s, sel, true)
+        reveal_row(p, sel, r)
+    else:
+        forms.set_open(s, sel, false)
+        forms.set_highlighted(s, sel, -1)
+
+// The open popup's select (nil: none open).
+private lexbor.Node open_select(^Page p):
+    lexbor.Node el = focus_el(p)
+    if el != nil && is_html(el, "select") && forms.is_open(dom.form_store(), el):
+        return el
+    return nil
+
+// Type-ahead: the typed prefix (collected over TYPEAHEAD_MS) chooses the
+// next row whose label starts with it (case-insensitive ASCII); -1 none.
+private i32 typeahead_row(^Page p, ^ref []lexbor.Node rows, i32 from, []const char8 txt):
+    ^FormUi u = &p^.fui
+    using #heap:
+        if p^.now - u^.typed_time > TYPEAHEAD_MS:
+            #truncate(u^.typed, 0)
+        u^.typed_time = p^.now
+        for c in txt:
+            u^.typed = #append(u^.typed, c)
+    []const char8 pre = u^.typed
+    // One repeated character cycles through the rows starting with it.
+    bool cycle = #len(pre) > 1
+    for i in 1..<#len(pre):
+        if pre[i] != pre[0]:
+            cycle = false
+    if cycle:
+        pre = pre[0..<1]
+    i32 n = i32(#len(rows^))
+    i32 start = from + 1 if #len(pre) == 1 || cycle else from
+    if start < 0:
+        start = 0
+    for k in 0..<n:
+        i32 j = (start + k) % n
+        if !row_choosable(rows^[j]):
+            continue
+        ref []char8 lab = forms.option_label(rows^[j])
+        bool hit = starts_with_ci(lab, pre)
+        #delete(lab)
+        if hit:
+            return j
+    return -1
+
+private bool starts_with_ci([]const char8 s, []const char8 pre):
+    if #len(pre) > #len(s):
+        return false
+    for i in 0..<#len(pre):
+        char8 a = s[i]
+        char8 b = pre[i]
+        if a >= 'A' && a <= 'Z':
+            a = char8(i32(a) + 32)
+        if b >= 'A' && b <= 'Z':
+            b = char8(i32(b) + 32)
+        if a != b:
+            return false
+    return true
+
+// Keys at a focused drop-down select (open or closed).
+private bool menu_key(^Page p, lexbor.Node sel, []const char8 key, []const char8 txt, u8 mods):
+    ^forms.Store s = dom.form_store()
+    bool open = forms.is_open(s, sel)
+    bool alt = (mods & MOD_ALT) != 0
+    ref []lexbor.Node rows = veneer.select_rows(sel)
+    bool handled = true
+    if open:
+        i32 h = forms.highlighted(s, sel)
+        i32 to = -2
+        if key == "ArrowDown":
+            to = step_row(&rows, h, 1)
+        else if key == "ArrowUp":
+            to = step_row(&rows, h, -1)
+        else if key == "Home":
+            to = edge_row(&rows, true)
+        else if key == "End":
+            to = edge_row(&rows, false)
+        else if key == "PageDown":
+            to = step_row(&rows, h, layout.POPUP_MAX_ROWS - 1)
+        else if key == "PageUp":
+            to = step_row(&rows, h, -(layout.POPUP_MAX_ROWS - 1))
+        else if key == "Enter" || key == " " || (alt && (key == "ArrowDown" || key == "ArrowUp")) || key == "F4":
+            set_popup(p, sel, false)
+            choose_row(p, sel, &rows, h)
+        else if key == "Escape":
+            set_popup(p, sel, false)
+        else if key == "Tab":
+            set_popup(p, sel, false)
+            choose_row(p, sel, &rows, h)
+            handled = false
+        else if #len(txt) > 0 && (mods & (MOD_CTRL | MOD_META)) == 0:
+            to = typeahead_row(p, &rows, h, txt)
+        else:
+            handled = false
+        if to >= 0:
+            forms.set_highlighted(s, sel, to)
+            reveal_row(p, sel, to)
+    else:
+        i32 cur = selected_row(s, rows[:])
+        i32 to = -2
+        if (alt && (key == "ArrowDown" || key == "ArrowUp")) || key == "F4" || key == " ":
+            if !forms.actually_disabled(sel):
+                set_popup(p, sel, true)
+        else if key == "ArrowDown" || key == "ArrowRight":
+            to = step_row(&rows, cur, 1)
+        else if key == "ArrowUp" || key == "ArrowLeft":
+            to = step_row(&rows, cur, -1)
+        else if key == "Home" || key == "PageUp":
+            to = edge_row(&rows, true)
+        else if key == "End" || key == "PageDown":
+            to = edge_row(&rows, false)
+        else if #len(txt) > 0 && txt != " " && (mods & (MOD_CTRL | MOD_META)) == 0:
+            to = typeahead_row(p, &rows, cur, txt)
+        else:
+            handled = false
+        if to >= 0:
+            choose_row(p, sel, &rows, to)
+    #delete(rows)
+    return handled
+
+// Selects list-box rows: only `row` (toggle: flips it; range: anchor..row
+// with `multiple`); `input` + `change` when the selection changed.
+private void list_select(^Page p, lexbor.Node sel, ^ref []lexbor.Node rows, i32 row, bool toggle, bool range):
+    if row < 0 || row >= #len(rows^):
+        return
+    ^forms.Store s = dom.form_store()
+    bool multiple = lexbor.has_attribute(sel, "multiple")
+    i32 n = i32(#len(rows^))
+    ref []bool before = #make([]bool, n)
+    for j in 0..<n:
+        before[j] = is_html(rows^[j], "option") && forms.option_selected(s, rows^[j])
+    if multiple && toggle:
+        if row_choosable(rows^[row]):
+            forms.set_option_selected(s, rows^[row], !before[row])
+        p^.fui.list_anchor = row
+    else if multiple && range && p^.fui.list_anchor >= 0:
+        i32 a = p^.fui.list_anchor if p^.fui.list_anchor < n else n - 1
+        i32 lo = a if a < row else row
+        i32 hi = row if a < row else a
+        for j in 0..<n:
+            if is_html(rows^[j], "option"):
+                bool want = j >= lo && j <= hi && row_choosable(rows^[j])
+                if want != before[j]:
+                    forms.set_option_selected(s, rows^[j], want)
+    else:
+        if !row_choosable(rows^[row]):
+            #delete(before)
+            return
+        for j in 0..<n:
+            if is_html(rows^[j], "option") && i32(j) != row && before[j]:
+                forms.set_option_selected(s, rows^[j], false)
+        if !before[row]:
+            forms.set_option_selected(s, rows^[row], true)
+        p^.fui.list_anchor = row
+    forms.set_highlighted(s, sel, row)
+    reveal_row(p, sel, row)
+    bool changed = false
+    for j in 0..<n:
+        bool now = is_html(rows^[j], "option") && forms.option_selected(s, rows^[j])
+        if now != before[j]:
+            changed = true
+    #delete(before)
+    if changed:
+        dom.Node nn = dom.node_of(sel)
+        try dom.fire_input(nn, "", "") else:
+            pass
+        try dom.fire_change(nn) else:
+            pass
+
+// Keys at a focused list box.
+private bool list_key(^Page p, lexbor.Node sel, []const char8 key, []const char8 txt, u8 mods):
+    ^forms.Store s = dom.form_store()
+    bool shift = (mods & MOD_SHIFT) != 0
+    bool multiple = lexbor.has_attribute(sel, "multiple")
+    ref []lexbor.Node rows = veneer.select_rows(sel)
+    i32 h = forms.highlighted(s, sel)
+    if h < 0:
+        h = selected_row(s, rows[:])
+    i32 to = -2
+    bool handled = true
+    if key == "ArrowDown":
+        to = step_row(&rows, h, 1)
+    else if key == "ArrowUp":
+        to = step_row(&rows, h, -1)
+    else if key == "Home":
+        to = edge_row(&rows, true)
+    else if key == "End":
+        to = edge_row(&rows, false)
+    else if key == "PageDown" || key == "PageUp":
+        forms_flush(p)
+        i32 ci = island_of(p, sel)
+        i32 page = 1
+        if ci >= 0:
+            ^layout.ControlLayout cl = &p^.doc.frags.controls[ci]
+            if #len(cl^.row_rects) > 0 && cl^.row_rects[0].h > 0.0:
+                page = i32(cl^.viewport.h / cl^.row_rects[0].h) - 1
+        if page < 1:
+            page = 1
+        to = step_row(&rows, h, page if key == "PageDown" else -page)
+    else if key == " " && multiple:
+        if h >= 0:
+            list_select(p, sel, &rows, h, true, false)
+    else if #len(txt) > 0 && txt != " " && (mods & (MOD_CTRL | MOD_META)) == 0:
+        to = typeahead_row(p, &rows, h, txt)
+    else:
+        handled = false
+    if to >= 0:
+        list_select(p, sel, &rows, to, false, shift && multiple)
+    #delete(rows)
+    return handled
+
+// ── key routing (input.dado: after an uncanceled keydown) ───────────────────
+
+// The default action of a key at the focused control; answers whether one ran.
+private bool forms_key(^Page p, []const char8 key, []const char8 txt, u8 mods):
+    lexbor.Node el = focus_el(p)
+    if el == nil:
+        return false
+    forms.Kind k = forms.kind_of(el)
+    if forms.is_editable_kind(k):
+        return editor_key(p, el, k, key, txt, mods)
+    if k == forms.Kind.Select:
+        if forms.actually_disabled(el):
+            return false
+        if forms.is_list_box(el):
+            return list_key(p, el, key, txt, mods)
+        return menu_key(p, el, key, txt, mods)
+    if k == forms.Kind.Range:
+        return range_key(p, el, key)
+    if k == forms.Kind.Radio:
+        return radio_key(p, el, key)
+    return false
+
+// Text committed by the host (IME, dictation) for the focused control.
+private void deliver_text(^Page p, []const char8 txt):
+    lexbor.Node el = focus_el(p)
+    if el == nil || #len(txt) == 0:
+        return
+    forms.Kind k = forms.kind_of(el)
+    if forms.is_editable_kind(k):
+        run_edit(p, el, forms.Edit.InsertText, txt)
+    else:
+        _ = editing_text(p, txt)
+
+// Whether keyup/Enter activates `el` by a click: buttons, input buttons; Space also checkbox and radio.
+private bool button_like(lexbor.Node el, bool space):
+    if is_html(el, "button"):
+        return true
+    if !is_html(el, "input"):
+        return false
+    forms.Kind k = forms.kind_of(el)
+    if k == forms.Kind.Submit || k == forms.Kind.Reset || k == forms.Kind.InputButton || k == forms.Kind.Image:
+        return true
+    return space && (k == forms.Kind.Checkbox || k == forms.Kind.Radio)
+
+// ── pointer (input.dado) ────────────────────────────────────────────────────
+
+// The open popup's island and whether viewport point `at` is over it.
+private (i32 ci, bool over) popup_at(^Page p, base.Point at):
+    ^layout.Layout l = &p^.doc.frags
+    i32 pi = l^.popup
+    if pi < 0 || pi >= #len(l^.controls) || !p^.doc.laid_out:
+        return (-1, false)
+    base.Point q = island_point(p, pi, at)
+    base.Rect r = base.outset(l^.controls[pi].viewport, base.Edges(1.0, 1.0, 1.0, 1.0))
+    for pt in l^.controls[pi].parts:
+        if pt.kind == layout.PartKind.PopupFrame:
+            r = pt.rect
+    bool over = q.x >= r.x && q.x < r.x + r.w && q.y >= r.y && q.y < r.y + r.h
+    return (pi, over)
+
+// The select whose popup island is `pi`.
+private lexbor.Node popup_select(^Page p, i32 pi):
+    ^layout.Layout l = &p^.doc.frags
+    i32 ctl = l^.controls[pi].control
+    for i in 0..<#len(l^.controls):
+        if l^.controls[i].fragment >= 0 && l^.controls[i].control == ctl:
+            return island_element(p, i32(i))
+    return nil
+
+// A primary press at `at` while a popup is open: over it, the row under the
+// pointer is highlighted (chosen on release) and the press is consumed;
+// elsewhere the popup closes (a press on its own select is consumed too,
+// so the select does not open again). Answers whether it was consumed.
+private bool forms_popup_down(^Page p, base.Point at):
+    (i32 pi, bool over) = popup_at(p, at)
+    if pi < 0:
+        return false
+    lexbor.Node sel = popup_select(p, pi)
+    if sel == nil:
+        return false
+    if over:
+        i32 row = layout.row_at(&p^.doc.frags, pi, island_point(p, pi, at))
+        if row >= 0:
+            forms.set_highlighted(dom.form_store(), sel, row)
+        p^.fui.drag = Drag.Popup
+        p^.fui.drag_el = sel
+        return true
+    set_popup(p, sel, false)
+    dom.Node t = hit_test(p, at)
+    if dom.lexbor_of(t) == sel:
+        p^.fui.drag = Drag.Popup
+        p^.fui.drag_el = nil
+        return true
+    return false
+
+// Pointer moves while a popup is open or a drag runs; answers whether the
+// move is consumed (over the popup: the page sees nothing).
+private bool forms_move(^Page p, base.Point at):
+    ^FormUi u = &p^.fui
+    if u^.drag == Drag.Text && u^.drag_el != nil:
+        drag_text(p, at)
+        return false
+    if u^.drag == Drag.Range && u^.drag_el != nil:
+        i32 ci = island_of(p, u^.drag_el)
+        if ci >= 0:
+            range_to(p, u^.drag_el, layout.range_position_at(&p^.doc.frags, ci, island_point(p, ci, at).x))
+        return false
+    if u^.drag == Drag.Grip && u^.drag_el != nil:
+        drag_grip(p, at)
+        return false
+    (i32 pi, bool over) = popup_at(p, at)
+    if pi >= 0:
+        lexbor.Node sel = popup_select(p, pi)
+        if over && sel != nil:
+            i32 row = layout.row_at(&p^.doc.frags, pi, island_point(p, pi, at))
+            if row >= 0:
+                ref []lexbor.Node rows = veneer.select_rows(sel)
+                if row < #len(rows) && row_choosable(rows[row]):
+                    forms.set_highlighted(dom.form_store(), sel, row)
+                #delete(rows)
+            return true
+        if u^.drag == Drag.Popup:
+            return true
+    part_hover(p, at)
+    return false
+
+// The native part under the pointer (spin halves, range thumb) for hover state.
+private void part_hover(^Page p, base.Point at):
+    if p^.fui.drag != Drag.None:
+        return
+    lexbor.Node el = nil
+    u16 st = 0
+    i32 f = hit_fragment(p, at)
+    if f >= 0 && f < #len(p^.doc.frags.control_of_fragment):
+        i32 ci = p^.doc.frags.control_of_fragment[f]
+        if ci >= 0:
+            (layout.PartKind pk, base.Rect _) = layout.part_at(&p^.doc.frags, ci, island_point(p, ci, at))
+            if pk == layout.PartKind.SpinUp:
+                st = layout.ST_SPIN_UP
+            else if pk == layout.PartKind.SpinDown:
+                st = layout.ST_SPIN_DOWN
+            else if pk == layout.PartKind.Thumb:
+                st = layout.ST_THUMB
+            if st != 0:
+                el = island_element(p, ci)
+    set_part(p, el, st)
+
+// Sets the native part state, scheduling the islands it changes.
+private void set_part(^Page p, lexbor.Node el, u16 st):
+    ^FormUi u = &p^.fui
+    if u^.part_el == el && u^.part_state == st:
+        return
+    using #heap:
+        if u^.part_el != nil:
+            u^.extra = #append(u^.extra, u^.part_el)
+        if el != nil && el != u^.part_el:
+            u^.extra = #append(u^.extra, el)
+    u^.part_el = el
+    u^.part_state = st
+
+// A primary press at `at` on `target` (after pointerdown/mousedown, not
+// canceled, focus moved): caret placement and selection, spin, range,
+// select popup toggle, list box selection, the resize grip.
+private void forms_down(^Page p, dom.Node target, base.Point at, u8 mods):
+    lexbor.Node el = dom.lexbor_of(target)
+    if el == nil || !p^.doc.laid_out:
+        return
+    forms_flush(p)
+    i32 f = hit_fragment(p, at)
+    i32 ci = -1
+    if f >= 0 && f < #len(p^.doc.frags.control_of_fragment):
+        ci = p^.doc.frags.control_of_fragment[f]
+    if ci < 0:
+        return
+    lexbor.Node cel = island_element(p, ci)
+    if cel == nil || forms.actually_disabled(cel):
+        return
+    ^forms.Store s = dom.form_store()
+    ^FormUi u = &p^.fui
+    ^layout.Layout l = &p^.doc.frags
+    base.Point q = island_point(p, ci, at)
+    styletree.ControlKind kind = l^.controls[ci].kind
+    (layout.PartKind pk, base.Rect _) = layout.part_at(l, ci, q)
+    u^.press_at = at
+    if pk == layout.PartKind.ResizeGrip:
+        u^.drag = Drag.Grip
+        u^.drag_el = cel
+        u^.grip_at = at
+        base.Rect r = l^.fragments[l^.controls[ci].fragment].rect
+        u^.grip_size = base.Size(r.w, r.h)
+        return
+    if pk == layout.PartKind.SpinUp || pk == layout.PartKind.SpinDown:
+        if forms.is_readonly(cel):
+            return
+        i32 dir = 1 if pk == layout.PartKind.SpinUp else -1
+        set_press_value(p, cel)
+        u^.drag = Drag.Spin
+        u^.drag_el = cel
+        u^.spin_dir = dir
+        u^.spin_next = p^.now + SPIN_DELAY_MS
+        set_part(p, cel, (layout.ST_SPIN_UP if dir > 0 else layout.ST_SPIN_DOWN) | layout.ST_ACTIVE)
+        spin_step(p, cel, dir)
+        return
+    if veneer.is_editor_kind(kind):
+        press_text(p, cel, ci, q, mods)
+        return
+    if kind == styletree.ControlKind.Range:
+        set_press_value(p, cel)
+        u^.drag = Drag.Range
+        u^.drag_el = cel
+        set_part(p, cel, layout.ST_THUMB | layout.ST_ACTIVE)
+        range_to(p, cel, layout.range_position_at(l, ci, q.x))
+        return
+    if kind == styletree.ControlKind.SelectMenu:
+        bool open = forms.is_open(s, cel)
+        set_popup(p, cel, !open)
+        u^.popup_by_press = !open
+        return
+    if kind == styletree.ControlKind.SelectList:
+        i32 row = layout.row_at(l, ci, q)
+        if row < 0:
+            return
+        ref []lexbor.Node rows = veneer.select_rows(cel)
+        list_select(p, cel, &rows, row, primary_mod(p, mods), (mods & MOD_SHIFT) != 0)
+        #delete(rows)
+        u^.drag = Drag.List
+        u^.drag_el = cel
+
+private void set_press_value(^Page p, lexbor.Node el):
+    using #heap:
+        #delete(p^.fui.press_value)
+        p^.fui.press_value = forms.value(dom.form_store(), el)
+
+// A press in an editor: caret at the nearest cluster boundary (Shift:
+// extend); a double press selects a word, a triple the line (single-line:
+// all); a drag extends.
+private void press_text(^Page p, lexbor.Node el, i32 ci, base.Point q, u8 mods):
+    ^FormUi u = &p^.fui
+    ^forms.Store s = dom.form_store()
+    base.Point at = u^.press_at
+    f32 dx = at.x - u^.click_at.x
+    f32 dy = at.y - u^.click_at.y
+    bool near = dx * dx + dy * dy <= MULTI_CLICK_PX * MULTI_CLICK_PX
+    if u^.click_el == el && near && p^.now - u^.click_time <= MULTI_CLICK_MS:
+        u^.clicks = u^.clicks + 1 if u^.clicks < 3 else 1
+    else:
+        u^.clicks = 1
+    u^.click_el = el
+    u^.click_at = at
+    u^.click_time = p^.now
+    i32 off = layout.offset_at(&p^.doc.frags, ci, q)
+    bool shift = (mods & MOD_SHIFT) != 0
+    if u^.clicks == 2:
+        _ = forms.edit(s, el, forms.Edit.SelectWord, "", off)
+    else if u^.clicks == 3:
+        if forms.kind_of(el) == forms.Kind.TextArea:
+            (i32 b, i32 e) = layout.line_bounds(&p^.doc.frags, ci, off)
+            forms.set_selection(s, el, b, e, forms.Direction.Forward)
+        else:
+            _ = forms.edit(s, el, forms.Edit.SelectAll)
+    else:
+        _ = forms.edit(s, el, forms.Edit.MoveTo, "", off, shift)
+    u^.drag = Drag.Text
+    u^.drag_el = el
+    u^.drag_unit = u^.clicks
+    reveal_caret(p, el)
+
+// A text drag: the selection's focus follows the pointer.
+private void drag_text(^Page p, base.Point at):
+    lexbor.Node el = p^.fui.drag_el
+    i32 ci = island_of(p, el)
+    if ci < 0:
+        return
+    i32 off = layout.offset_at(&p^.doc.frags, ci, island_point(p, ci, at))
+    ^forms.Store s = dom.form_store()
+    forms.EditResult r = forms.edit(s, el, forms.Edit.MoveTo, "", off, true)
+    #delete(r.data)
+    if r.selection_changed:
+        reveal_caret(p, el)
+
+// The resize grip: the textarea's inline width/height follow the pointer (as Chrome sets them).
+private void drag_grip(^Page p, base.Point at):
+    lexbor.Node el = p^.fui.drag_el
+    i32 ci = island_of(p, el)
+    if ci < 0:
+        return
+    i32 f = p^.doc.frags.controls[ci].fragment
+    layout.BoxFragment bf = p^.doc.frags.fragments[f]
+    computed.ComputedStyle cs = p^.doc.styled.store.styles[bf.style]
+    f32 w = p^.fui.grip_size.w + (at.x - p^.fui.grip_at.x)
+    f32 h = p^.fui.grip_size.h + (at.y - p^.fui.grip_at.y)
+    if cs.box.box_sizing != computed.BoxSizing.BorderBox:
+        w -= bf.border.left + bf.border.right + bf.padding.left + bf.padding.right
+        h -= bf.border.top + bf.border.bottom + bf.padding.top + bf.padding.bottom
+    w = w if w > 0.0 else 0.0
+    h = h if h > 0.0 else 0.0
+    dom.Node n = dom.node_of(el)
+    if cs.ui.resize == computed.Resize.Both || cs.ui.resize == computed.Resize.Horizontal:
+        try bool _ = dom.set_style_property(n, "width", px_text(w), "") else:
+            pass
+    if cs.ui.resize == computed.Resize.Both || cs.ui.resize == computed.Resize.Vertical:
+        try bool _ = dom.set_style_property(n, "height", px_text(h), "") else:
+            pass
+
+// "12px" for a whole number of px (heap-free: the frame allocator).
+private []const char8 px_text(f32 v):
+    i64 n = i64(v + 0.5)
+    ref []char8 out = #format(n, "px")
+    return out
+
+// The primary button went up: drags end (range: `change`; spin: `change`
+// and the repeat stops; popup: a release over a row chooses it). Answers
+// whether the release is consumed (popup presses: no events for the page).
+private bool forms_up(^Page p, base.Point at):
+    ^FormUi u = &p^.fui
+    Drag d = u^.drag
+    lexbor.Node el = u^.drag_el
+    if d == Drag.Popup:
+        u^.drag = Drag.None
+        u^.drag_el = nil
+        if el == nil:
+            return true
+        (i32 pi, bool over) = popup_at(p, at)
+        if pi >= 0 && over:
+            i32 row = layout.row_at(&p^.doc.frags, pi, island_point(p, pi, at))
+            ref []lexbor.Node rows = veneer.select_rows(el)
+            if row >= 0 && row < #len(rows) && row_choosable(rows[row]):
+                set_popup(p, el, false)
+                choose_row(p, el, &rows, row)
+            #delete(rows)
+        return true
+    if u^.popup_by_press:
+        u^.popup_by_press = false
+        lexbor.Node sel = open_select(p)
+        (i32 pi, bool over) = popup_at(p, at)
+        f32 mx = at.x - u^.press_at.x
+        f32 my = at.y - u^.press_at.y
+        if sel != nil && pi >= 0 && over && mx * mx + my * my > 16.0:
+            i32 row = layout.row_at(&p^.doc.frags, pi, island_point(p, pi, at))
+            ref []lexbor.Node rows = veneer.select_rows(sel)
+            if row >= 0 && row < #len(rows) && row_choosable(rows[row]):
+                set_popup(p, sel, false)
+                choose_row(p, sel, &rows, row)
+            #delete(rows)
+            return true
+    end_drag(p)
+    return false
+
+// Ends a drag (range/spin: `change` when the value moved since the press).
+private void end_drag(^Page p):
+    ^FormUi u = &p^.fui
+    Drag d = u^.drag
+    lexbor.Node el = u^.drag_el
+    u^.drag = Drag.None
+    u^.drag_el = nil
+    u^.spin_dir = 0
+    if (d == Drag.Range || d == Drag.Spin) && el != nil:
+        ^forms.Store s = dom.form_store()
+        ref []char8 v = forms.value(s, el)
+        []const char8 a = v
+        []const char8 b = u^.press_value
+        if a != b:
+            try dom.fire_change(dom.node_of(el)) else:
+                pass
+            forms.note_focus(s, el)
+        #delete(v)
+        set_part(p, nil, 0)
+
+// ── wheel ───────────────────────────────────────────────────────────────────
+
+// The wheel at `at`: over the popup it scrolls the popup; elsewhere an open
+// popup closes; a focused number field under the pointer steps (Chrome).
+// Answers whether the page's own scrolling is skipped.
+private bool forms_wheel(^Page p, base.Point at, f32 dx, f32 dy):
+    (i32 pi, bool over) = popup_at(p, at)
+    if pi >= 0:
+        lexbor.Node sel = popup_select(p, pi)
+        if over && sel != nil:
+            ^forms.Store s = dom.form_store()
+            ^layout.ControlLayout cl = &p^.doc.frags.controls[pi]
+            f32 my = cl^.content_size.h - cl^.viewport.h
+            my = my if my > 0.0 else 0.0
+            (f32 _, f32 y) = forms.scroll(s, sel)
+            f32 ny = y + dy
+            ny = ny if ny < my else my
+            ny = ny if ny > 0.0 else 0.0
+            forms.set_scroll(s, sel, 0.0, ny)
+            return true
+        if sel != nil:
+            set_popup(p, sel, false)
+    lexbor.Node fe = focus_el(p)
+    if fe != nil && forms.kind_of(fe) == forms.Kind.Number && dy != 0.0:
+        if dom.lexbor_of(hit_test(p, at)) == fe:
+            spin_step(p, fe, 1 if dy < 0.0 else -1)
+            return true
+    return false
+
+// ── host API ────────────────────────────────────────────────────────────────
+
+// Text typed by the user (an IME commit or a printable key's text) for the
+// focused control (queued; delivered by the next `frame`).
+void text_input(^Page p, []const char8 text):
+    enqueue(p, InputKind.Text, p^.pointer, 0, 0, "", text, 0.0, 0.0)
+
+// The host window gained or lost focus (caret blink, selection, popup).
+void set_window_focus(^Page p, bool focused):
+    if p^.window_focused == focused:
+        return
+    p^.window_focused = focused
+    if !p^.is_open:
+        return
+    _ = dom.select(p^.dom_id)
+    lexbor.Node el = focus_el(p)
+    if el == nil:
+        return
+    if !focused:
+        lexbor.Node sel = open_select(p)
+        if sel != nil:
+            set_popup(p, sel, false)
+        end_drag(p)
+    using #heap:
+        p^.fui.extra = #append(p^.fui.extra, el)
+    p^.caret_epoch = p^.now
+    p^.caret_on = true
+    // Applied by the next frame (an island relayout: no restyle).
+    p^.needs_paint = true
+
+// Whether the page wants keys the host would otherwise use itself (a text
+// control, select or range has focus, or a popup is open): the host then
+// sends them to the page first.
+bool wants_keyboard(^Page p):
+    if !p^.is_open:
+        return false
+    _ = dom.select(p^.dom_id)
+    lexbor.Node el = focus_el(p)
+    if el == nil:
+        return false
+    forms.Kind k = forms.kind_of(el)
+    return forms.is_editable_kind(k) || k == forms.Kind.Select || k == forms.Kind.Range || k == forms.Kind.Radio || editing.is_host(el)
+
+// Whether a wheel event at `at` (viewport coordinates) is taken by the page
+// (a scrollable control or a focused number input under the pointer).
+bool consumes_wheel(^Page p, base.Point at, f32 dx, f32 dy):
+    if !p^.is_open || !p^.doc.laid_out:
+        return false
+    _ = dom.select(p^.dom_id)
+    (i32 pi, bool over) = popup_at(p, at)
+    if pi >= 0 && over:
+        return true
+    lexbor.Node fe = focus_el(p)
+    if fe != nil && forms.kind_of(fe) == forms.Kind.Number && dom.lexbor_of(hit_test(p, at)) == fe:
+        return true
+    (dom.Node n, bool _) = wheel_target(p, at, dx, dy)
+    lexbor.Node el = dom.lexbor_of(n)
+    return is_html(el, "textarea") || is_html(el, "select")
+
+// The CSS cursor keyword names (computed.Cursor order).
+private const [36][]const char8 CURSOR_NAMES = ["auto", "default", "none", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text", "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out"]
+
+// The CSS cursor keyword for the pointer's position ("default", "text",
+// "pointer", …): the hovered box's computed `cursor`; `auto` is "text"
+// over a text control's editor (and a link's "pointer"), else "default".
+ref []char8 cursor_at(^Page p):
+    if !p^.is_open || !p^.doc.laid_out || !p^.pointer_in:
+        return strings.clone("default")
+    _ = dom.select(p^.dom_id)
+    (i32 pi, bool over) = popup_at(p, p^.pointer)
+    if pi >= 0 && over:
+        return strings.clone("default")
+    i32 f = hit_fragment(p, p^.pointer)
+    if f < 0:
+        return strings.clone("default")
+    layout.BoxFragment bf = p^.doc.frags.fragments[f]
+    computed.ComputedStyle cs = p^.doc.styled.store.styles[bf.style]
+    i32 c = i32(cs.ui.cursor)
+    if c != 0 && c < 36:
+        return strings.clone(CURSOR_NAMES[c])
+    if f < #len(p^.doc.frags.control_of_fragment):
+        i32 ci = p^.doc.frags.control_of_fragment[f]
+        if ci >= 0 && veneer.is_editor_kind(p^.doc.frags.controls[ci].kind):
+            (layout.PartKind pk, base.Rect _) = layout.part_at(&p^.doc.frags, ci, island_point(p, ci, p^.pointer))
+            if pk == layout.PartKind.Frame:
+                return strings.clone("text")
+            return strings.clone("default")
+    lexbor.Node el = dom.lexbor_of(p^.hover)
+    // Editable content: the I-beam (FORMS.md "contenteditable").
+    if el != nil && editing.is_editable(el):
+        return strings.clone("text")
+    for el != nil:
+        if is_html(el, "a") && lexbor.has_attribute(el, "href"):
+            return strings.clone("pointer")
+        el = lexbor.parent(el)
+    return strings.clone("default")

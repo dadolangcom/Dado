@@ -1,0 +1,307 @@
+// The glyph cache: glyph images from the TextSystem, packed into RGBA8
+// premultiplied texture atlases, and drawing placed glyphs from them.
+//
+// A glyph is cached per (font handle, glyph id, device scale, subpixel
+// bucket, luminance bucket): the text colour's luminance bucket picks the
+// Skia-style coverage table (mask_gamma.dado) applied when the coverage is
+// copied into the atlas (LUM_RAW: none, with Options.text_gamma off); a
+// colour glyph is registered under every luminance bucket at once. The pen's fractional device x is rounded to a quarter pixel and
+// the glyph is rasterised for that fraction, then placed at the whole-pixel
+// pen (`text.image_rect`). Coverage glyphs (GlyphFormat.Alpha) are stored as
+// (v, v, v, v) — a premultiplied white of coverage v — and drawn tinted with
+// the premultiplied text colour; colour glyphs (BGRA premultiplied) are
+// stored as RGBA and drawn untinted, modulated by the colour's alpha only.
+// (A one-channel texture would not do: raylib's GRAYSCALE format samples as
+// opaque grey, so coverage is replicated into all four channels.)
+//
+// Atlases are shelf-packed, ATLAS_W wide, growing downwards up to
+// ATLAS_MAX_H; a glyph that does not fit starts a new atlas. Every glyph of
+// a draw is resolved (rasterised and packed) before any atlas is uploaded and
+// before anything is drawn, so an atlas never changes under queued draws.
+package raylib_backend
+
+import "core:math"
+import "vendor:raylib"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+
+// Atlas width, and the height an atlas may grow to, in pixels.
+const i32 ATLAS_W = 1024
+const i32 ATLAS_MAX_H = 2048
+
+// Empty pixels around every packed glyph.
+private const i32 PAD = 1
+
+// Subpixel positions per device pixel.
+const i32 SUBPIXEL_STEPS = 4
+
+// A glyph atlas: an RGBA8 premultiplied image and its texture.
+type Atlas:
+    i32 width
+    i32 height
+    ref []u8 pixels
+    i32 pen_x
+    i32 pen_y
+    i32 row_h
+    raylib.Texture2D tex
+    bool has_tex
+    i32 tex_height
+    bool dirty
+    // The rows changed since the last upload, [dirty_y0, dirty_y1): only
+    // that band is uploaded (atlas rows are contiguous, so no copy).
+    i32 dirty_y0
+    i32 dirty_y1
+    // No more glyphs go into it.
+    bool full
+
+// A cached glyph: where it is (`atlas` -1: nothing to draw), and its image's
+// offsets from the whole-pixel pen (text.GlyphImage's `left`, `top`).
+type GlyphSlot:
+    i32 atlas
+    i32 x
+    i32 y
+    i32 w
+    i32 h
+    f32 left
+    f32 top
+    bool color
+
+// The index of device scale `scale` in `b.scales`, added when new.
+private i32 scale_index(^RaylibBackend b, f32 scale):
+    for i in 0..<i32(#len(b.scales)):
+        if b.scales[i] == scale:
+            return i
+    using #heap:
+        b.scales = #append(b.scales, scale)
+    return i32(#len(b.scales)) - 1
+
+// The cache key of a glyph: scale index (6 bits), font handle (20 bits),
+// glyph id (32 bits), luminance bucket (4 bits: 0..7, LUM_RAW), subpixel
+// bucket (2 bits).
+u64 glyph_key(i32 scale_idx, i32 font, u32 id, i32 lum, i32 bucket):
+    return (u64(scale_idx & 63) << 58) | (u64(font & 0xFFFFF) << 38) | (u64(id) << 6) | (u64(lum & 15) << 2) | u64(bucket & 3)
+
+// The slot of glyph `id` of font `font` at device scale `scale`, pen
+// fraction `bucket` / SUBPIXEL_STEPS, coverage corrected for luminance
+// bucket `lum` (`text_lum`): from the cache, or rasterised through the text
+// system and packed now.
+i32 glyph_slot(^RaylibBackend b, i32 font, u32 id, f32 scale, i32 bucket, i32 lum):
+    i32 si = scale_index(b, scale)
+    u64 key = glyph_key(si, font, id, lum, bucket)
+    try i32 have = b.slot_of[key] else:
+        return add_glyph(b, key, si, font, id, scale, bucket, lum)
+    return have
+
+private i32 add_glyph(^RaylibBackend b, u64 key, i32 si, i32 font, u32 id, f32 scale, i32 bucket, i32 lum):
+    using #heap:
+        GlyphSlot sl
+        sl.atlas = -1
+        if b.has_ts:
+            text.GlyphImage img = b.ts.rasterize(font, id, scale, f32(bucket) / f32(SUBPIXEL_STEPS))
+            sl = pack_image(b, img, lum)
+            if img.pixels != nil:
+                #delete(img.pixels)
+        i32 idx = i32(#len(b.slots))
+        b.slots = #append(b.slots, sl)
+        b.slot_of[key] = idx
+        if sl.color:
+            // Colour glyphs are not corrected: one copy for every bucket.
+            for l in 0..<LUM_BUCKETS:
+                b.slot_of[glyph_key(si, font, id, l, bucket)] = idx
+        return idx
+
+// Copies glyph image `img` into an atlas, coverage corrected for luminance
+// bucket `lum` (LUM_RAW: as is), and answers its slot.
+GlyphSlot pack_image(^RaylibBackend b, text.GlyphImage img, i32 lum):
+    GlyphSlot sl
+    sl.atlas = -1
+    sl.left = img.left
+    sl.top = img.top
+    sl.color = img.format == text.GlyphFormat.Color
+    i32 w = img.width
+    i32 h = img.height
+    i64 bpp = 4 if sl.color else 1
+    if w <= 0 || h <= 0 || i64(#len(img.pixels)) < i64(w) * i64(h) * bpp:
+        return sl
+    if w + 2 * PAD > ATLAS_W || h + 2 * PAD > ATLAS_MAX_H:
+        // Larger than an atlas: not drawn.
+        return sl
+    (i32 a, i32 ax, i32 ay) = place(b, w, h)
+    ^Atlas at = &b.atlases[a]
+    for r in 0..<h:
+        i64 row = (i64(ay + r) * i64(at.width) + i64(ax)) * 4
+        i64 src = i64(r) * i64(w) * bpp
+        for c in 0..<w:
+            i64 o = row + i64(c) * 4
+            if sl.color:
+                i64 sp = src + i64(c) * 4
+                at.pixels[o] = img.pixels[sp + 2]
+                at.pixels[o + 1] = img.pixels[sp + 1]
+                at.pixels[o + 2] = img.pixels[sp]
+                at.pixels[o + 3] = img.pixels[sp + 3]
+            else:
+                u8 v = correct_coverage(b, lum, img.pixels[src + i64(c)])
+                at.pixels[o] = v
+                at.pixels[o + 1] = v
+                at.pixels[o + 2] = v
+                at.pixels[o + 3] = v
+    mark_dirty(at, ay, ay + h)
+    sl.atlas = a
+    sl.x = ax
+    sl.y = ay
+    sl.w = w
+    sl.h = h
+    return sl
+
+// Rows [y0, y1) of `at` changed: widen its dirty band.
+void mark_dirty(^Atlas at, i32 y0, i32 y1):
+    if !at^.dirty:
+        at^.dirty = true
+        at^.dirty_y0 = y0
+        at^.dirty_y1 = y1
+        return
+    if y0 < at^.dirty_y0:
+        at^.dirty_y0 = y0
+    if y1 > at^.dirty_y1:
+        at^.dirty_y1 = y1
+
+// A new empty atlas at the end of `list`.
+private i32 new_atlas(^ref []Atlas list):
+    using #heap:
+        Atlas a
+        a.width = ATLAS_W
+        a.height = 128
+        a.pixels = #make([]u8, i64(a.width) * i64(a.height) * 4)
+        a.pen_x = PAD
+        a.pen_y = PAD
+        a.row_h = 0
+        a.dirty = true
+        a.dirty_y0 = 0
+        a.dirty_y1 = a.height
+        list^ = #append(list^, a)
+    return i32(#len(list^)) - 1
+
+// Whether a `w` × `h` box fits atlas `at` (shelf packing), growing it if it may.
+private bool fits(^Atlas at, i32 w, i32 h):
+    if at^.full:
+        return false
+    i32 x = at^.pen_x
+    i32 y = at^.pen_y
+    if x + w + PAD > at^.width:
+        y += at^.row_h + PAD
+    return y + h + PAD <= ATLAS_MAX_H
+
+// Room for a `w` × `h` box in the glyph atlases (`place_in`).
+private (i32 atlas, i32 x, i32 y) place(^RaylibBackend b, i32 w, i32 h):
+    return place_in(&b.atlases, w, h)
+
+// Room for a `w` × `h` box in the atlases of `list`: the atlas and the box's
+// top-left. The last atlas is used while it fits; else it is marked full and
+// a new one starts.
+(i32 atlas, i32 x, i32 y) place_in(^ref []Atlas list, i32 w, i32 h):
+    i32 a = i32(#len(list^)) - 1
+    if a < 0 || !fits(&list^[a], w, h):
+        if a >= 0:
+            list^[a].full = true
+        a = new_atlas(list)
+    ^Atlas at = &list^[a]
+    if at.pen_x + w + PAD > at.width:
+        at.pen_x = PAD
+        at.pen_y += at.row_h + PAD
+        at.row_h = 0
+    i32 need = at.pen_y + h + PAD
+    if need > at.height:
+        i32 nh = at.height
+        for nh < need:
+            nh *= 2
+        if nh > ATLAS_MAX_H:
+            nh = ATLAS_MAX_H
+        i64 old = i64(at.width) * i64(at.height) * 4
+        i64 n = i64(at.width) * i64(nh) * 4
+        using #heap:
+            at.pixels = #resize(at.pixels, n)
+        for i in old..<n:
+            at.pixels[i] = 0
+        at.height = nh
+    i32 x = at.pen_x
+    i32 y = at.pen_y
+    at.pen_x += w + PAD
+    if h > at.row_h:
+        at.row_h = h
+    return (a, x, y)
+
+// Upload atlas `a`'s pixels when they changed (`atlas_upload_at`).
+void atlas_upload(^RaylibBackend b, i32 a):
+    atlas_upload_at(b, &b.atlases[a])
+
+// Upload atlas `at` (a glyph or a mask atlas) when its pixels changed: only
+// the band of rows packed since the last upload when the texture has the
+// atlas's size, else the whole atlas as a new texture (the old one is freed
+// at the end of the frame: queued draws may still use it). Atlases only gain
+// pixels, so updating a texture that queued draws use is safe. Nothing is
+// uploaded when nothing was packed.
+void atlas_upload_at(^RaylibBackend b, ^Atlas at):
+    if !at.dirty:
+        return
+    if at.has_tex && at.tex_height == at.height:
+        i32 y0 = at.dirty_y0 if at.dirty_y0 > 0 else 0
+        i32 y1 = at.dirty_y1 if at.dirty_y1 < at.height else at.height
+        if y1 > y0:
+            i64 off = i64(y0) * i64(at.width) * 4
+            raylib.UpdateTextureRec(at.tex, raylib.Rectangle(0.0, f32(y0), f32(at.width), f32(y1 - y0)), rawptr(&at.pixels[off]))
+            b.uploads += 1
+            b.upload_bytes += i64(y1 - y0) * i64(at.width) * 4
+    else:
+        if at.has_tex:
+            using #heap:
+                b.graveyard = #append(b.graveyard, at.tex)
+        raylib.Image img = raylib.Image(rawptr(&at.pixels[0]), at.width, at.height, 1, i32(raylib.pixel_format.UNCOMPRESSED_R8G8B8A8))
+        at.tex = raylib.LoadTextureFromImage(img)
+        at.has_tex = true
+        at.tex_height = at.height
+        b.uploads += 1
+        b.upload_bytes += i64(at.height) * i64(at.width) * 4
+    at.dirty = false
+
+// The pen for a glyph at device x `px`: its whole pixel plus the quarter
+// pixel it is rasterised for, and that quarter (0..3).
+(f32 pen, i32 bucket) subpixel_pen(f32 px):
+    f32 fl = f32(math.down(f64(px)))
+    i32 q = i32(math.down(f64((px - fl) * f32(SUBPIXEL_STEPS)) + 0.5))
+    if q >= SUBPIXEL_STEPS:
+        fl += 1.0
+        q = 0
+    return (fl + f32(q) / f32(SUBPIXEL_STEPS), q)
+
+// Draw placed glyphs (CSS px from `origin`, the left end of the baseline).
+void glyphs_draw(^RaylibBackend b, []text.PlacedGlyph glyphs, base.Point origin, base.Color c):
+    if !b.in_frame || c.a <= 0.0 || !b.has_ts || #len(glyphs) == 0:
+        return
+    f32 s = device_scale(b)
+    i32 lum = text_lum(b, c)
+    using #heap:
+        #truncate(b.draw_slots, 0)
+        #truncate(b.draw_pens, 0)
+        for g in glyphs:
+            (f32 pen_x, i32 q) = subpixel_pen((origin.x + g.x - b.view_x) * s)
+            f32 pen_y = f32(math.down(f64((origin.y + g.y - b.view_y) * s) + 0.5))
+            b.draw_slots = #append(b.draw_slots, glyph_slot(b, g.font, g.id, s, q, lum))
+            b.draw_pens = #append(b.draw_pens, base.Point(pen_x, pen_y))
+        for a in 0..<i32(#len(b.atlases)):
+            atlas_upload(b, a)
+    raylib.Color tint = premul(c)
+    f32 al = c.a if c.a < 1.0 else 1.0
+    u8 ab = base.to_byte(al)
+    raylib.Color ctint = raylib.Color(ab, ab, ab, ab)
+    for i in 0..<#len(b.draw_slots):
+        GlyphSlot sl = b.slots[b.draw_slots[i]]
+        if sl.atlas < 0:
+            continue
+        text.GlyphImage gi
+        gi.width = sl.w
+        gi.height = sl.h
+        gi.left = sl.left
+        gi.top = sl.top
+        base.Rect dst = text.image_rect(gi, b.draw_pens[i])
+        raylib.Texture2D tex = b.atlases[sl.atlas].tex
+        draw_texture_clipped(b, tex, base.Rect(f32(sl.x), f32(sl.y), f32(sl.w), f32(sl.h)), dst, ctint if sl.color else tint)

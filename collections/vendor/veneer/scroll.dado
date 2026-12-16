@@ -1,0 +1,399 @@
+// Scrolling: the per-document scroll state, and painting with it.
+//
+// Layout places everything at scroll position 0 and measures every scroll
+// container (layout/scroll.dado: scrollport, scrollable overflow, maximum
+// offsets); paint translates by the current offsets (paint/scroll.dado). So
+// scrolling only repaints: no restyle, no relayout.
+//
+// The offsets live here, in `Document.scroll` (a `ScrollState`): the
+// viewport's, and one `ScrollEntry` per scroll container that is not at
+// (0, 0) (or whose overlay scrollbar is showing), keyed by the identity of
+// its element (the lexbor node), so they survive restyles and relayouts.
+// After each `layout`, `sync_scroll` clamps every offset to the new range
+// and forgets the entries of elements that no longer generate a scroll
+// container (as browsers do when a box is destroyed). The table is on the
+// heap (a live page lays out in generation arenas that are reset).
+//
+// Every change marks the entry `pending` (a `scroll` event is due: the host
+// fires at most one per container per frame) and bumps `serial` (the
+// host's cached placements are stale).
+package veneer
+
+import "vendor:veneer/base"
+import "vendor:veneer/backend"
+import "vendor:veneer/layout"
+import "vendor:veneer/paint"
+import "vendor:veneer/styletree"
+import lexbor "vendor:lexbor"
+
+// One scroll container's state.
+type ScrollEntry:
+    // The element (a lexbor node).
+    lexbor.Node dom
+    base.Point offset
+    // Its overlay scrollbar's opacity (0..1), set by the host.
+    f32 bar
+    // A `scroll` event is due.
+    bool pending
+
+// The scroll state of a document.
+type ScrollState:
+    base.Point viewport
+    f32 viewport_bar
+    bool viewport_pending
+    ref []ScrollEntry entries
+    // Bumped on every change of an offset.
+    i64 serial
+
+// How `scroll_into_view` aligns a box in a scrollport, on one axis
+// (CSSOM View ScrollLogicalPosition).
+enum i32 ScrollAlign: (Start = 0, Center = 1, End = 2, Nearest = 3)
+
+private void free_scroll(^ScrollState s):
+    using #heap:
+        #delete(s^.entries)
+    s^.entries = nil
+
+// ── lookups ─────────────────────────────────────────────────────────────────
+
+// The lexbor node of styletree node `n` (nil for none or a pseudo-element).
+private lexbor.Node dom_of_node(^Document d, i32 n):
+    if n < 0 || n >= #len(d^.styled.tree.nodes):
+        return nil
+    return d^.styled.tree.nodes[n].dom
+
+private i32 entry_index(^Document d, lexbor.Node el):
+    for i in 0..<#len(d^.scroll.entries):
+        if d^.scroll.entries[i].dom == el:
+            return i32(i)
+    return -1
+
+// The scroll container `el` (a lexbor element) generates, as an index in
+// `d.frags.scrollers`, or -1 (none, or no layout).
+i32 scroller_index(^Document d, lexbor.Node el):
+    if !d^.laid_out || el == nil:
+        return -1
+    for k in 0..<#len(d^.frags.scrollers):
+        if dom_of_node(d, d^.frags.scrollers[k].node) == el:
+            return i32(k)
+    return -1
+
+// The element of scroller `k` (nil for the viewport, k = -1).
+lexbor.Node scroller_element(^Document d, i32 k):
+    if k < 0 || k >= #len(d^.frags.scrollers):
+        return nil
+    return dom_of_node(d, d^.frags.scrollers[k].node)
+
+// Scroller `k`'s box (k = -1: the viewport's).
+layout.ScrollBox scroller_box(^Document d, i32 k):
+    if k < 0 || k >= #len(d^.frags.scrollers):
+        return d^.frags.viewport_scroller
+    return d^.frags.scrollers[k]
+
+// The scroll offset of scroller `k` (-1: the viewport).
+base.Point scroller_offset(^Document d, i32 k):
+    if k < 0:
+        return d^.scroll.viewport
+    i32 e = entry_index(d, scroller_element(d, k))
+    if e < 0:
+        return base.Point(0.0, 0.0)
+    return d^.scroll.entries[e].offset
+
+// The scroll offset of element `el`'s scroll container ((0, 0) when it is none).
+base.Point scroll_offset(^Document d, lexbor.Node el):
+    i32 e = entry_index(d, el)
+    if e < 0:
+        return base.Point(0.0, 0.0)
+    return d^.scroll.entries[e].offset
+
+// The viewport's scroll position.
+base.Point viewport_scroll(^Document d):
+    return d^.scroll.viewport
+
+private f32 clampf(f32 v, f32 lo, f32 hi):
+    if v > hi:
+        return hi
+    if v < lo:
+        return lo
+    return v
+
+// Whole CSS px (scroll offsets are kept integral, as Chrome snaps them).
+private f32 whole(f32 v):
+    if v >= 0.0:
+        return f32(i64(v + 0.5))
+    return 0.0 - f32(i64(0.5 - v))
+
+// Scrolls scroller `k` (-1: the viewport) to `to`, clamped to its range
+// (whole px). Answers whether it moved.
+bool set_scroller_offset(^Document d, i32 k, base.Point to):
+    if !d^.laid_out:
+        if k < 0:
+            base.Point v = base.Point(whole(to.x) if to.x > 0.0 else 0.0, whole(to.y) if to.y > 0.0 else 0.0)
+            bool moved = v.x != d^.scroll.viewport.x || v.y != d^.scroll.viewport.y
+            d^.scroll.viewport = v
+            return moved
+        return false
+    layout.ScrollBox sb = scroller_box(d, k)
+    base.Point v = base.Point(clampf(whole(to.x), 0.0, sb.max_x), clampf(whole(to.y), 0.0, sb.max_y))
+    if k < 0:
+        if v.x == d^.scroll.viewport.x && v.y == d^.scroll.viewport.y:
+            return false
+        d^.scroll.viewport = v
+        d^.scroll.viewport_pending = true
+        d^.scroll.serial += 1
+        return true
+    lexbor.Node el = scroller_element(d, k)
+    if el == nil:
+        return false
+    i32 e = entry_index(d, el)
+    if e < 0:
+        if v.x == 0.0 && v.y == 0.0:
+            return false
+        ScrollEntry ne
+        ne.dom = el
+        using #heap:
+            d^.scroll.entries = #append(d^.scroll.entries, ne)
+        e = i32(#len(d^.scroll.entries)) - 1
+    base.Point old = d^.scroll.entries[e].offset
+    if old.x == v.x && old.y == v.y:
+        return false
+    d^.scroll.entries[e].offset = v
+    d^.scroll.entries[e].pending = true
+    d^.scroll.serial += 1
+    return true
+
+// Scrolls element `el`'s scroll container to `to` (clamped); false when it
+// has none or did not move. The root element scrolls the viewport.
+bool set_scroll_offset(^Document d, lexbor.Node el, base.Point to):
+    if el != nil && el == dom_of_node(d, d^.styled.tree.root):
+        return set_scroller_offset(d, -1, to)
+    i32 k = scroller_index(d, el)
+    if k < 0:
+        return false
+    return set_scroller_offset(d, k, to)
+
+// Scrolls the viewport to `to` (clamped once laid out); answers whether it moved.
+bool set_viewport_scroll(^Document d, base.Point to):
+    return set_scroller_offset(d, -1, to)
+
+// The overlay scrollbar opacity of scroller `k` (-1: the viewport), 0..1;
+// a scroller at (0, 0) gets an entry to hold it.
+void set_scrollbar_opacity(^Document d, i32 k, f32 alpha):
+    if k < 0:
+        d^.scroll.viewport_bar = alpha
+        return
+    lexbor.Node el = scroller_element(d, k)
+    if el == nil:
+        return
+    i32 e = entry_index(d, el)
+    if e < 0:
+        if alpha <= 0.0:
+            return
+        ScrollEntry ne
+        ne.dom = el
+        using #heap:
+            d^.scroll.entries = #append(d^.scroll.entries, ne)
+        e = i32(#len(d^.scroll.entries)) - 1
+    d^.scroll.entries[e].bar = alpha
+
+// After a layout: every offset clamped to its container's new range, the
+// entries of elements that generate no scroll container any more dropped.
+void sync_scroll(^Document d):
+    if !d^.laid_out:
+        return
+    layout.ScrollBox vp = d^.frags.viewport_scroller
+    base.Point v = base.Point(clampf(d^.scroll.viewport.x, 0.0, vp.max_x), clampf(d^.scroll.viewport.y, 0.0, vp.max_y))
+    if v.x != d^.scroll.viewport.x || v.y != d^.scroll.viewport.y:
+        d^.scroll.viewport = v
+        d^.scroll.viewport_pending = true
+        d^.scroll.serial += 1
+    i32 keep = 0
+    for i in 0..<#len(d^.scroll.entries):
+        ScrollEntry e = d^.scroll.entries[i]
+        i32 k = scroller_index(d, e.dom)
+        if k < 0:
+            d^.scroll.serial += 1
+            continue
+        layout.ScrollBox sb = d^.frags.scrollers[k]
+        base.Point o = base.Point(clampf(e.offset.x, 0.0, sb.max_x), clampf(e.offset.y, 0.0, sb.max_y))
+        if o.x != e.offset.x || o.y != e.offset.y:
+            e.offset = o
+            e.pending = true
+            d^.scroll.serial += 1
+        d^.scroll.entries[keep] = e
+        keep += 1
+    #truncate(d^.scroll.entries, keep)
+
+// ── placement and painting ──────────────────────────────────────────────────
+
+// A placement of the current layout with the current offsets (from the
+// current allocator). Call `fill_placement` again after offsets change.
+paint.Placement placement(^Document d):
+    paint.Placement pl = paint.new_placement(&d^.frags)
+    fill_placement(d, &pl)
+    return pl
+
+// Writes the document's offsets and scrollbar opacities into `pl` (made
+// for the current layout) and forgets its memo.
+void fill_placement(^Document d, ^paint.Placement pl):
+    pl^.viewport = d^.scroll.viewport
+    pl^.viewport_bar = d^.scroll.viewport_bar
+    for k in 0..<#len(pl^.offsets):
+        pl^.offsets[k] = base.Point(0.0, 0.0)
+        pl^.bars[k] = 0.0
+    for e in d^.scroll.entries:
+        i32 k = scroller_index(d, e.dom)
+        if k >= 0 && k < #len(pl^.offsets):
+            pl^.offsets[k] = e.offset
+            pl^.bars[k] = e.bar
+    paint.invalidate(pl)
+    set_image_context(d, pl)
+    // Cached transform layers hold while neither content nor scrolling changed.
+    pl^.serial = 1 + d^.damage.content_serial + (d^.scroll.serial << 32)
+    pl^.content_rect = d^.damage.content_rect
+
+// Draw the laid-out document through `b` as it is scrolled now (the
+// viewport and every scroll container, fixed and sticky boxes where they
+// belong, overlay scrollbars as the host set their opacity).
+void paint_view(^Document d, ^backend.Backend b, bool caret_on = true):
+    if !d^.laid_out:
+        return
+    paint.Placement pl = placement(d)
+    base.Point s = d^.scroll.viewport
+    base.Rect vp = base.Rect(s.x, s.y, d^.viewport.w, d^.viewport.h)
+    // Culled to the viewport (in the backend's coordinates: the viewport's).
+    paint.paint_placed_in(&d^.frags, &d^.styled.store, &d^.styled.tree, b, vp, &pl, caret_on, true, base.Rect(0.0, 0.0, d^.viewport.w, d^.viewport.h), &d^.svgs, &d^.images)
+    mark_painted(d)
+
+// Draw the document with the viewport scrolled to `scroll` (document
+// coordinates of the viewport's top-left corner): the viewport's offset is
+// set (clamped once laid out) and the document painted as `paint_view`
+// does, scroll containers at their own offsets.
+void paint_scrolled(^Document d, ^backend.Backend b, base.Point scroll, bool caret_on = true):
+    if !d^.laid_out:
+        return
+    _ = set_viewport_scroll(d, scroll)
+    paint_view(d, b, caret_on)
+
+// How far the viewport can scroll (CSS px, never negative): its scrollable
+// overflow (layout/scroll.dado; scroll containers' content excluded) past
+// the viewport's size. (0, 0) before `layout`.
+base.Size scroll_range(^Document d):
+    if !d^.laid_out:
+        return base.Size(0.0, 0.0)
+    layout.ScrollBox vp = d^.frags.viewport_scroller
+    return base.Size(vp.max_x, vp.max_y)
+
+// ── scrolling into view (CSSOM View §5 "scroll a target into view") ─────────
+
+private f32 align_axis(f32 cur, f32 port0, f32 port_len, f32 r0, f32 r_len, ScrollAlign a):
+    // The offset that puts [r0, r0 + r_len) (content coordinates at offset
+    // 0) where `a` asks in [port0, port0 + port_len).
+    if a == ScrollAlign.Start:
+        return r0 - port0
+    if a == ScrollAlign.End:
+        return r0 + r_len - port0 - port_len
+    if a == ScrollAlign.Center:
+        return r0 + r_len * 0.5 - port0 - port_len * 0.5
+    // Nearest (CSSOM View §5 step "nearest"): no move when it is fully
+    // visible or covers the port; else the edge that moves least.
+    f32 v0 = port0 + cur
+    f32 v1 = v0 + port_len
+    bool out0 = r0 < v0
+    bool out1 = r0 + r_len > v1
+    if (out0 && out1) || (!out0 && !out1):
+        return cur
+    if (out0 && r_len < port_len) || (out1 && r_len > port_len):
+        return r0 - port0
+    return r0 + r_len - port0 - port_len
+
+// Scrolls every scroll container on fragment `frag`'s containing-block
+// chain, innermost first, then the viewport, so that `r` — a rectangle in
+// layout coordinates (scroll 0) of the content `frag` belongs to — is
+// visible, aligned as `block` (vertically) and `inline` (horizontally) say.
+// `frag` itself is not scrolled (`r` is the target, not its content) unless
+// `inside` (a caret inside a scroll container such as a `<textarea>`: then
+// `frag` is scrolled first). A fixed-position box stops the walk (nothing
+// above it scrolls it). Answers whether anything moved.
+bool scroll_rect_into_view(^Document d, i32 frag, base.Rect r, ScrollAlign block, ScrollAlign inline, bool inside = false):
+    if !d^.laid_out || frag < 0 || frag >= #len(d^.frags.fragments):
+        return false
+    ^layout.Layout l = &d^.frags
+    bool moved = false
+    base.Rect t = r
+    i32 x = frag if inside else layout.cb_parent(l, frag)
+    for true:
+        if x == layout.CB_FIXED:
+            return moved
+        i32 k = -1
+        if x >= 0:
+            if (l^.fragments[x].flags & layout.FRAG_SCROLL) == 0:
+                x = layout.cb_parent(l, x)
+                continue
+            k = l^.frag_scroller[x]
+        layout.ScrollBox sb = scroller_box(d, k)
+        base.Point cur = scroller_offset(d, k)
+        base.Point to = cur
+        // Only axes the container scrolls on (a scroll container clips both).
+        to.y = align_axis(cur.y, sb.port.y, sb.port.h, t.y, t.h, block)
+        to.x = align_axis(cur.x, sb.port.x, sb.port.w, t.x, t.w, inline)
+        if set_scroller_offset(d, k, to):
+            moved = true
+        base.Point now = scroller_offset(d, k)
+        // The target as the next container out sees it.
+        t = base.translate(t, 0.0 - now.x, 0.0 - now.y)
+        if x < 0:
+            return moved
+        x = layout.cb_parent(l, x)
+    return moved
+
+// The bounding border box (layout coordinates) of element `el`'s
+// fragments and its first fragment, or -1 when it generates no box.
+(i32 frag, base.Rect r) element_box(^Document d, lexbor.Node el):
+    if !d^.laid_out || el == nil:
+        return (-1, base.Rect(0.0, 0.0, 0.0, 0.0))
+    ^layout.Layout l = &d^.frags
+    ^styletree.Tree tr = &d^.styled.tree
+    i32 first = -1
+    base.Rect u = base.Rect(0.0, 0.0, 0.0, 0.0)
+    for i in 0..<#len(l^.fragments):
+        i32 n = l^.fragments[i].node
+        if n >= 0 && n < #len(tr^.nodes) && tr^.nodes[n].dom == el:
+            base.Rect fr = l^.fragments[i].rect
+            if first < 0:
+                first = i32(i)
+                u = fr
+            else:
+                f32 x0 = u.x if u.x < fr.x else fr.x
+                f32 y0 = u.y if u.y < fr.y else fr.y
+                f32 x1 = u.x + u.w if u.x + u.w > fr.x + fr.w else fr.x + fr.w
+                f32 y1 = u.y + u.h if u.y + u.h > fr.y + fr.h else fr.y + fr.h
+                u = base.Rect(x0, y0, x1 - x0, y1 - y0)
+    return (first, u)
+
+// Element.scrollIntoView for element `el` (a lexbor node): its border box
+// is brought into view in every scroll container around it and the
+// viewport. Answers whether anything moved.
+bool scroll_into_view(^Document d, lexbor.Node el, ScrollAlign block = ScrollAlign.Start, ScrollAlign inline = ScrollAlign.Nearest):
+    (i32 f, base.Rect r) = element_box(d, el)
+    if f < 0:
+        return false
+    return scroll_rect_into_view(d, f, r, block, inline, false)
+
+// Keeps a caret (or any rect) of element `el`'s content visible: `r` is in
+// layout coordinates (scroll 0) as the content was laid out; when `el` is
+// itself a scroll container (a `<textarea>`, `overflow: auto`) it is
+// scrolled first, then everything around it ("nearest" on both axes, as
+// browsers keep a caret in view).
+bool scroll_caret_into_view(^Document d, lexbor.Node el, base.Rect r):
+    (i32 f, base.Rect _) = element_box(d, el)
+    if f < 0:
+        return false
+    bool own = (d^.frags.fragments[f].flags & layout.FRAG_SCROLL) != 0
+    return scroll_rect_into_view(d, f, r, ScrollAlign.Nearest, ScrollAlign.Nearest, own)
+
+// Gives a placement the document's images, for paint (backgrounds, `<img>`).
+void set_image_context(^Document d, ^paint.Placement pl):
+    pl^.lib = &d^.library
+    pl^.store = &d^.images
+    pl^.scale = d^.device_scale if d^.device_scale > 0.0 else 1.0

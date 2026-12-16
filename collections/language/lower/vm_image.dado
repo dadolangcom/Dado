@@ -1,0 +1,1249 @@
+// DadoVM's image: the script classes'
+// `D_SCRIPT` IR lowered to "DVM0" bytecode, in the format `vm:` fixes
+// (`collections/vm/format.dado`), and written as C (`vm_image_c`) beside the
+// JavaScript tables; and its disassembly (`vm_dump`, `dadoc --emit=vm`).
+// A prototype: nothing here rules spec L19, L22, L23 or L45, and all
+// writing goes through `vm_image`.
+//
+// Which methods lower: each class outside a hierarchy and with nothing the
+// subset leaves out (`lower/vm.dado`'s table), whose field initialisers (the
+// class body's `Fn`, its prologue) lower too; then each method whose slots,
+// operands and ops are the subset's, kept while every method it calls is kept
+// (a fixed point, as rung 1's). `vm_dump` shows what stayed out and why; the
+// program's own verdict is `vm_outside`'s (WP1), and an image is only written
+// for a program it finds covered, so there every method is in.
+//
+// Lowering: one register per IR slot (parameters first, `self` r0), then
+// scratch registers per op for constants (`LDK`) and fields (`LDF`/`STF`);
+// structured control becomes `JMP`/`JZ`, a `break`'s target found as rung 1's
+// `u_target` finds it. A function ends in a JMP, RET or RETV, and a jump to
+// its end lands on code (`vi_fn`), as `vm.load` requires. Each instruction's line is its statement's, as the JavaScript
+// module's line table gives it (`stmts` in `js.dado`), so a fault's location
+// and trace can read as the script's own do. Only arrays are walked, in the
+// program's order, never a map: the bytes are the same whatever the hash seed.
+package lower
+
+import "core:fmt"
+import "core:strings"
+import vm "vm:"
+import "language:check"
+import "language:index"
+import "language:ir"
+import "language:syntax"
+import "language:types"
+
+// The first row of `dado_js__modules` in a program on DadoVM (`g_vm_image`,
+// `lower/vm.dado`): what `core:script.vm_create` looks for (WP4).
+// `lower/c.dado` writes `vm_image_c` before `js_tables`, which writes this.
+const []const char8 VM_IMAGE_ROW = "    { \"dados:vm-image\", (const char *)dado_vm__image },\n"
+
+// Not a kind a register holds.
+private const u8 VI_NO = 255
+private const u32 VI_SECTIONS = 9
+
+// The image being written: each section's bytes, and the plan.
+private type VImg:
+    ^check.World w
+    ref []u8 consts
+    u32 nconst
+    {u32: u32} kmap
+    // Each kind's zero, for a function's unreachable end.
+    {u32: u32} zk
+    ref []u16 units
+    ref []u8 names
+    {[]const char8: u32} nmap
+    ref []u8 classes
+    u32 ncls
+    ref []u8 fields
+    u32 nfld
+    ref []u8 funcs
+    u32 nfn
+    ref []u8 code
+    u32 ninst
+    ref []u8 lines
+    ref []u32 lists
+    // Per `w.fns` index of a job's decl (the last, as `js_module` takes it).
+    {u32: u32} fj_of
+    // The functions planned: their `w.fns` index, class and decl (a prologue's
+    // is the class's), and why each stayed out ("" for in).
+    ref []u32 cfj
+    ref []u32 cci
+    ref []u32 cdecl
+    ref [][]const char8 cwhy
+    // A `w.fns` index to its image function.
+    {u32: u32} fidx
+    // Per class, its image class (NONE: left out).
+    ref []u32 cidx
+    // What stayed out, a line each.
+    ref [][]const char8 outs
+    // Each node of a class's file (`file << 32 | node`) to its statement.
+    {u64: u32} stmt
+    // The function being lowered: its slots, next and highest scratch, first
+    // instruction, and the line its instructions get.
+    u32 nslot
+    u32 next
+    u32 hi
+    u32 lo
+    u32 lfile
+    u32 lfile_len
+    u32 lline
+    u32 lcol
+
+// ── bytes ──────────────────────────────────────────────────────────────────
+
+private void vi_p8(^ref []u8 o, u32 v):
+    o^ = #append(o^, u8(v & 0xFF))
+
+private void vi_p16(^ref []u8 o, u32 v):
+    vi_p8(o, v & 0xFF)
+    vi_p8(o, (v >> 8) & 0xFF)
+
+private void vi_p32(^ref []u8 o, u32 v):
+    vi_p16(o, v & 0xFFFF)
+    vi_p16(o, (v >> 16) & 0xFFFF)
+
+private void vi_p64(^ref []u8 o, u64 v):
+    vi_p32(o, u32(v & 0xFFFFFFFF))
+    vi_p32(o, u32(v >> 32))
+
+private u32 vi_r8([]u8 m, i64 at):
+    if at < 0 || at >= #len(m): return 0
+    return u32(m[at])
+
+private u32 vi_r16([]u8 m, i64 at):
+    return vi_r8(m, at) | (vi_r8(m, at + 1) << 8)
+
+private u32 vi_r32([]u8 m, i64 at):
+    return vi_r16(m, at) | (vi_r16(m, at + 2) << 16)
+
+private u64 vi_r64([]u8 m, i64 at):
+    return u64(vi_r32(m, at)) | (u64(vi_r32(m, at + 4)) << 32)
+
+// ── kinds ──────────────────────────────────────────────────────────────────
+
+// The kind a value of type `t` is held as, else VI_NO.
+private u8 vi_kind(^check.World w, u32 t):
+    if t == NONE: return VI_NO
+    if t == w.sstr: return vm.K_STR
+    u32 r = w.t.resolve(t)
+    if r == u32(types.P_INT): return vm.K_INT
+    if r == u32(types.P_FLOAT): return vm.K_FLOAT
+    if r == u32(types.P_BOOL): return vm.K_BOOL
+    if r != NONE && r == w.t.resolve(w.sstr): return vm.K_STR
+    return VI_NO
+
+// A method's answer's kind (K_VOID for none), else VI_NO.
+private u8 vi_ret(^check.World w, u32 m):
+    u32 rt = w.t.a[w.decls[m].ty]
+    if w.t.resolve(rt) == u32(types.P_VOID): return vm.K_VOID
+    return vi_kind(w, rt)
+
+private u8 vi_okind(^check.World w, ^ir.Fn f, u32 x):
+    if x == NONE: return VI_NO
+    if !ir.is_const(x): return vi_kind(w, f.place_ty[x])
+    u8 kind = w.k.kind[x & ~ir.OPD_CONST]
+    if kind == types.C_INT: return vm.K_INT
+    if kind == types.C_FLOAT: return vm.K_FLOAT
+    if kind == types.C_BOOL: return vm.K_BOOL
+    if kind == types.C_STR: return vm.K_STR
+    return VI_NO
+
+private []const char8 vi_kname(u8 k):
+    if k == vm.K_VOID: return "void"
+    if k == vm.K_INT: return "int"
+    if k == vm.K_FLOAT: return "float"
+    if k == vm.K_BOOL: return "bool"
+    if k == vm.K_STR: return "string"
+    return "?"
+
+// UTF-8 text as UTF-16 code units into `o`; false for text that is not
+// UTF-8 or holds a surrogate (a lone one, the only way one gets there).
+private bool vi_utf16([]const char8 s, ^ref []u16 o):
+    i64 i = 0
+    for i < #len(s):
+        u32 c = u32(u8(s[i]))
+        u32 cp = 0
+        i64 n = 0
+        if c < 0x80:
+            cp = c
+            n = 1
+        else if c >= 0xC2 && c < 0xE0:
+            cp = c & 0x1F
+            n = 2
+        else if c >= 0xE0 && c < 0xF0:
+            cp = c & 0x0F
+            n = 3
+        else if c >= 0xF0 && c < 0xF5:
+            cp = c & 0x07
+            n = 4
+        else: return false
+        if i + n > #len(s): return false
+        for q in 1..<n:
+            u32 d = u32(u8(s[i + q]))
+            if (d & 0xC0) != 0x80: return false
+            cp = (cp << 6) | (d & 0x3F)
+        if (n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)): return false
+        if cp >= 0xD800 && cp <= 0xDFFF: return false
+        if cp >= 0x10000:
+            o^ = #append(o^, u16(0xD800 + ((cp - 0x10000) >> 10)))
+            o^ = #append(o^, u16(0xDC00 + ((cp - 0x10000) & 0x3FF)))
+        else: o^ = #append(o^, u16(cp))
+        i += n
+    return true
+
+// ── opcodes ────────────────────────────────────────────────────────────────
+
+// O_BIN `s` over two operands of kind `k`, else OP_BAD.
+private u8 vi_binop(u8 k, u8 s):
+    if s > ir.B_GE: return vm.OP_BAD
+    if k == vm.K_INT:
+        [16]u8 ints = [vm.ADD_I64, vm.SUB_I64, vm.MUL_I64, vm.DIV_I64_JS, vm.REM_I64_JS, vm.AND_I64, vm.OR_I64, vm.XOR_I64, vm.SHL_I64_JS, vm.SHR_I64_JS, vm.EQ_I64, vm.NE_I64, vm.LT_I64, vm.LE_I64, vm.GT_I64, vm.GE_I64]
+        return ints[s]
+    if k == vm.K_FLOAT:
+        [16]u8 fls = [vm.ADD_F64, vm.SUB_F64, vm.MUL_F64, vm.DIV_F64, vm.REM_F64, vm.OP_BAD, vm.OP_BAD, vm.OP_BAD, vm.OP_BAD, vm.OP_BAD, vm.EQ_F64, vm.NE_F64, vm.LT_F64, vm.LE_F64, vm.GT_F64, vm.GE_F64]
+        return fls[s]
+    if k == vm.K_BOOL && s == ir.B_EQ: return vm.EQ_B
+    if k == vm.K_BOOL && s == ir.B_NE: return vm.NE_B
+    if k == vm.K_STR && s == ir.B_ADD: return vm.CAT_S
+    if k == vm.K_STR && s == ir.B_EQ: return vm.EQ_S
+    if k == vm.K_STR && s == ir.B_NE: return vm.NE_S
+    return vm.OP_BAD
+
+// O_UN `s` over kind `k`, else OP_BAD.
+private u8 vi_unop(u8 k, u8 s):
+    if s == ir.U_NEG && k == vm.K_INT: return vm.NEG_I64
+    if s == ir.U_NEG && k == vm.K_FLOAT: return vm.NEG_F64
+    if s == ir.U_NOT && k == vm.K_BOOL: return vm.NOT_B
+    if s == ir.U_BITNOT && k == vm.K_INT: return vm.NOT_I64
+    return vm.OP_BAD
+
+// O_CONV from kind `a` to kind `d`, else OP_BAD.
+private u8 vi_convop(u8 a, u8 d):
+    if a == d: return vm.MOV
+    if a == vm.K_INT && d == vm.K_FLOAT: return vm.I2F
+    if a == vm.K_FLOAT && d == vm.K_INT: return vm.F2I_JS
+    if a == vm.K_INT && d == vm.K_STR: return vm.I2S
+    if a == vm.K_FLOAT && d == vm.K_STR: return vm.F2S
+    if a == vm.K_BOOL && d == vm.K_STR: return vm.B2S
+    return vm.OP_BAD
+
+// An opcode's name, as the disassembly writes it.
+[]const char8 vm_op_name(u8 op):
+    [52][]const char8 ns = ["OP_BAD", "ADD_I64", "SUB_I64", "MUL_I64", "DIV_I64_JS", "REM_I64_JS", "AND_I64", "OR_I64", "XOR_I64", "SHL_I64_JS", "SHR_I64_JS", "NEG_I64", "NOT_I64", "EQ_I64", "NE_I64", "LT_I64", "LE_I64", "GT_I64", "GE_I64", "ADD_F64", "SUB_F64", "MUL_F64", "DIV_F64", "REM_F64", "NEG_F64", "EQ_F64", "NE_F64", "LT_F64", "LE_F64", "GT_F64", "GE_F64", "EQ_B", "NE_B", "NOT_B", "CAT_S", "EQ_S", "NE_S", "I2F", "F2I_JS", "I2S", "F2S", "B2S", "MOV", "LDK", "LDF", "STF", "JMP", "JZ", "CALL", "RET", "RETV", "PRINT"]
+    if op >= vm.OP_COUNT: return index.hold(#format("OP_", op))
+    return ns[op]
+
+private []const char8 vi_irop(u8 o):
+    [22][]const char8 ns = ["O_BLOCK", "O_LOOP", "O_IF", "O_BREAK", "O_CONTINUE", "O_RETURN", "O_RETURN_FAIL", "O_SET", "O_UN", "O_BIN", "O_CONV", "O_CHECK", "O_MAKE", "O_CALL", "O_CALL_INDIRECT", "O_INTRINSIC", "O_C_INLINE", "O_ADDR", "O_SCOPE_END", "O_VIEW", "O_MOVE", "O_QUIT"]
+    if o >= 22: return index.hold(#format("op ", o))
+    return ns[o]
+
+// ── the subset, per function ───────────────────────────────────────────────
+
+// Operand `x` as the subset takes it: a scalar constant (a string with no
+// lone surrogate), a whole scalar local, or a scalar field of `self`.
+private []const char8 vi_opd(^check.World w, ^ir.Fn f, u32 x):
+    if x == NONE: return "a missing operand"
+    if ir.is_const(x):
+        u32 k = x & ~ir.OPD_CONST
+        if vi_okind(w, f, x) == VI_NO: return "a constant that is no int, float, bool or string"
+        if w.k.kind[k] == types.C_STR:
+            ref []u16 us
+            bool ok = vi_utf16(w.t.text(w.k.a[k]), &us)
+            #delete(us)
+            if !ok: return "a string holding a lone surrogate"
+        return ""
+    u32 r = f.root[x]
+    if (r & ir.ROOT_GLOBAL) != 0: return "a global"
+    u32 n = f.phi[x] - f.plo[x]
+    bool recv = (f.slot_flags[r] & ir.S_RECEIVER) != 0
+    if n == 0 && recv: return "`self` as a value"
+    if n == 0 && vi_kind(w, f.slot_ty[r]) == VI_NO: return index.hold(#format("a value of type ", check.shown(w, f.slot_ty[r])))
+    if n == 0: return ""
+    if n == 2 && recv && r == 0 && f.step[f.plo[x]] == ir.ST_DEREF && f.step[f.plo[x] + 1] == ir.ST_FIELD:
+        if vi_kind(w, f.place_ty[x]) == VI_NO: return index.hold(#format("a field of type ", check.shown(w, f.place_ty[x])))
+        return ""
+    return "a place other than a local or a field of `self`"
+
+// The `w.fns` index of the method of class `ci` call `i` names, else NONE.
+private u32 vi_callee(^VImg b, ^ir.Fn f, u32 i, u32 ci):
+    ^check.World w = b.w
+    []const char8 nm = w.t.text(f.ref_name[f.a[i]])
+    for m in w.classes[ci].methods:
+        if check.name_of(w, w.decls[m].name) == nm && m in b.fj_of:
+            try u32 fj = b.fj_of[m] else: return NONE
+            return fj
+    return NONE
+
+// The head `break`/`continue` op `i` leaves (rung 1's `u_target`), else NONE.
+private u32 vi_target(^ir.Fn f, u32 i):
+    ref []u32 heads
+    for k in 0..<i + 1:
+        for #len(heads) > 0 && i64(heads[#len(heads) - 1]) + 1 + i64(ir.span(f, heads[#len(heads) - 1])) <= i64(k):
+            #truncate(heads, #len(heads) - 1)
+        if k < i && (f.op[k] == ir.O_IF || f.op[k] == ir.O_LOOP || f.op[k] == ir.O_BLOCK): heads = #append(heads, k)
+    u32 t = NONE
+    if i64(f.a[i]) < #len(heads): t = heads[#len(heads) - 1 - i64(f.a[i])]
+    #delete(heads)
+    return t
+
+// Why op `i` of `f` (of class `ci`, answering kind `rk`) is outside, else "".
+private []const char8 vi_op(^VImg b, ^ir.Fn f, u32 i, u32 ci, u8 rk):
+    ^check.World w = b.w
+    u8 o = f.op[i]
+    []const char8 on = vi_irop(o)
+    if o == ir.O_BLOCK || o == ir.O_LOOP:
+        if f.sub[i] != 0 || f.dst[i] != NONE: return index.hold(#format(on, " sub ", f.sub[i], " (a walk, or a block with a value)"))
+        return ""
+    if o == ir.O_SCOPE_END: return ""
+    if o == ir.O_BREAK || o == ir.O_CONTINUE:
+        u32 t = vi_target(f, i)
+        if t == NONE: return index.hold(#format(on, " out of no body"))
+        if o == ir.O_CONTINUE && f.op[t] != ir.O_LOOP: return "O_CONTINUE to a body that is not a loop"
+        return ""
+    if o == ir.O_IF:
+        []const char8 y = vi_opd(w, f, f.a[i])
+        if y != "": return y
+        if vi_okind(w, f, f.a[i]) != vm.K_BOOL: return "O_IF on a value that is not a bool"
+        return ""
+    if o == ir.O_RETURN:
+        if f.a[i] == NONE:
+            if rk != vm.K_VOID: return "O_RETURN with no value from a function that answers one"
+            return ""
+        []const char8 y = vi_opd(w, f, f.a[i])
+        if y != "": return y
+        if vi_okind(w, f, f.a[i]) != rk: return "O_RETURN of a value of another kind"
+        return ""
+    if o == ir.O_SET || o == ir.O_UN || o == ir.O_CONV:
+        if f.dst[i] == NONE || ir.is_const(f.dst[i]): return index.hold(#format(on, " with no place to write"))
+        []const char8 y = vi_opd(w, f, f.dst[i])
+        if y == "": y = vi_opd(w, f, f.a[i])
+        if y != "": return y
+        u8 dk = vi_okind(w, f, f.dst[i])
+        u8 ak = vi_okind(w, f, f.a[i])
+        if o == ir.O_SET && dk != ak: return "O_SET across kinds"
+        if o == ir.O_UN && (vi_unop(ak, f.sub[i]) == vm.OP_BAD || dk != ak): return index.hold(#format("O_UN ", f.sub[i], " over ", vi_kname(ak)))
+        if o == ir.O_CONV && vi_convop(ak, dk) == vm.OP_BAD: return index.hold(#format("O_CONV from ", vi_kname(ak), " to ", vi_kname(dk)))
+        return ""
+    if o == ir.O_BIN:
+        if f.dst[i] == NONE || ir.is_const(f.dst[i]): return "O_BIN with no place to write"
+        []const char8 y = vi_opd(w, f, f.dst[i])
+        if y == "": y = vi_opd(w, f, f.a[i])
+        if y == "": y = vi_opd(w, f, f.b[i])
+        if y != "": return y
+        u8 ak = vi_okind(w, f, f.a[i])
+        if ak != vi_okind(w, f, f.b[i]): return "O_BIN across kinds"
+        u8 op = vi_binop(ak, f.sub[i])
+        if op == vm.OP_BAD: return index.hold(#format("O_BIN ", f.sub[i], " over ", vi_kname(ak)))
+        u8 want = vm.K_BOOL if f.sub[i] >= ir.B_EQ else ak
+        if vi_okind(w, f, f.dst[i]) != want: return "O_BIN into a place of another kind"
+        return ""
+    if o == ir.O_CALL:
+        if f.sub[i] == 1 || f.c[i] != NONE: return "O_CALL that can fail"
+        []u32 xs = ir.args(f, i)
+        if #len(xs) == 0 || ir.is_const(xs[0]) || (f.root[xs[0]] & ir.ROOT_GLOBAL) != 0 || f.root[xs[0]] != 0 || (f.slot_flags[0] & ir.S_RECEIVER) == 0: return index.hold(#format("O_CALL of `", w.t.text(f.ref_name[f.a[i]]), "`, no method of this class's on `self` (a Dado function?)"))
+        for q in f.plo[xs[0]]..<f.phi[xs[0]]:
+            if f.step[q] != ir.ST_DEREF: return "O_CALL on a receiver that is not `self`"
+        u32 cj = vi_callee(b, f, i, ci)
+        if cj == NONE: return index.hold(#format("O_CALL of `", w.t.text(f.ref_name[f.a[i]]), "`, no method of this class"))
+        ^ir.Fn cf = &w.fns[cj]
+        if i64(cf.params) != #len(xs): return "O_CALL with another count of arguments"
+        for k in 1..<#len(xs):
+            []const char8 y = vi_opd(w, f, xs[k])
+            if y != "": return y
+            if vi_okind(w, f, xs[k]) != vi_kind(w, cf.slot_ty[k]): return "O_CALL with an argument of another kind"
+        if f.dst[i] != NONE:
+            []const char8 y = vi_opd(w, f, f.dst[i])
+            if y != "": return y
+            if ir.is_const(f.dst[i]) || vi_okind(w, f, f.dst[i]) != vi_ret(w, w.jobs[cj].decl): return "O_CALL into a place of another kind"
+        return ""
+    if o == ir.O_INTRINSIC:
+        u8 s = f.sub[i]
+        if s != check.B_PRINT && s != check.B_PRINTLN:
+            []const char8 bn = index.hold(#format(s))
+            if s >= 140 && s <= 165:
+                [26][]const char8 bs = ["B_SIG_CONNECT", "B_SIG_DISCONNECT", "B_SIG_EMIT", "B_PRINT", "B_PRINTLN", "145", "B_SARRAY (an array)", "B_SMAP (a map)", "B_SINDEX (an array index)", "B_SSTORE (an array store)", "B_SMETHOD (a method of a value)", "B_SNEW", "B_SDADO (a call to Dado)", "B_SNARROW", "B_SPROP", "B_SRECV", "B_SANY", "B_SJS", "B_SLOC", "B_SERR", "B_SASSERT", "B_SSLICE", "B_SAWAIT", "B_SLOAD", "B_SENUM_OF", "B_SENUM_INT"]
+                bn = bs[s - 140]
+            return index.hold(#format("O_INTRINSIC ", bn))
+        if f.dst[i] != NONE: return "O_INTRINSIC print with a value"
+        for x in ir.args(f, i):
+            []const char8 y = vi_opd(w, f, x)
+            if y != "": return y
+        return ""
+    return on
+
+// `pkg.Class.method` (or `pkg.Class` for a prologue).
+private []const char8 vi_display(^check.World w, u32 ci, u32 decl):
+    u32 cd = w.classes[ci].decl
+    []const char8 pk = check.name_of(w, w.p.pkgs[w.decls[cd].pkg].name)
+    []const char8 cn = check.name_of(w, w.decls[cd].name)
+    if decl == cd: return index.hold(#format(pk, ".", cn))
+    return index.hold(#format(pk, ".", cn, ".", check.name_of(w, w.decls[decl].name)))
+
+// Why function `fj` of class `ci` is outside, else "": its shape, then each op.
+private []const char8 vi_shape(^VImg b, u32 fj, u32 ci, u32 decl):
+    ^check.World w = b.w
+    ^ir.Fn f = &w.fns[fj]
+    if f.dialect != ir.D_SCRIPT: return "not DadoScript"
+    if #len(f.slot_ty) == 0 || (f.slot_flags[0] & ir.S_RECEIVER) == 0: return "no `self` in slot 0"
+    if #len(f.slot_ty) > 0xFFF0: return "more slots than a frame holds"
+    u8 rk = vm.K_VOID
+    if decl != w.classes[ci].decl:
+        rk = vi_ret(w, decl)
+        if rk == VI_NO: return index.hold(#format("an answer of type ", check.shown(w, w.t.a[w.decls[decl].ty])))
+        if jasync(w, decl) != "": return "`async`"
+    for s in 1..<#len(f.slot_ty):
+        if vi_kind(w, f.slot_ty[s]) == VI_NO:
+            []const char8 what = "parameter" if u32(s) < f.params else "local"
+            return index.hold(#format("a ", what, " of type ", check.shown(w, f.slot_ty[s])))
+    for i in 0..<ir.count(f):
+        []const char8 y = vi_op(b, f, i, ci, rk)
+        if y != "":
+            check.Where at = check.where(w, f.file, f.item, f.node[i])
+            return index.hold(#format(w.p.files[f.file].path, ":", at.line, ":", at.col, ": ", y))
+    return ""
+
+// Why class `ci` is outside as a whole, else "".
+private []const char8 vi_class(^check.World w, u32 ci):
+    check.SClass sc = w.classes[ci]
+    if check.s_parent(w, ci) != NONE: return "`extends`"
+    for x in 0..<#len(w.classes):
+        if check.s_parent(w, u32(x)) == ci: return "a class extends it"
+    if #len(sc.usings) > 0 || #len(sc.traits) > 0 || #len(sc.given) > 0: return "`using` (traits)"
+    if #len(sc.gens) > 0: return "generic"
+    if #len(sc.embs) > 0: return "embedded types"
+    if #len(sc.signals) > 0: return "signals"
+    if #len(sc.jsb) > 0 || #len(sc.jsm) > 0: return "`foreign \"x.js\"`"
+    u32 ty = w.decls[sc.decl].ty
+    []u32 ss = w.t.slots(ty)
+    []u32 ns = w.t.slot_names(ty)
+    for k in 0..<#len(ss):
+        if vi_kind(w, ss[k]) == VI_NO:
+            []const char8 fname = w.t.text(ns[k]) if k < #len(ns) else "?"
+            return index.hold(#format("field `", fname, "` of type ", check.shown(w, ss[k])))
+    return ""
+
+// ── names, constants, lines ────────────────────────────────────────────────
+
+private u32 vi_name(^VImg b, []const char8 s):
+    if s in b.nmap:
+        try u32 at = b.nmap[s] else: return 0
+        return at
+    u32 at = u32(#len(b.names))
+    for c in s:
+        b.names = #append(b.names, u8(c))
+    b.nmap[s] = at
+    return at
+
+private u32 vi_const(^VImg b, u32 k):
+    if k in b.kmap:
+        try u32 at = b.kmap[k] else: return 0
+        return at
+    ^check.World w = b.w
+    u8 kind = w.k.kind[k]
+    u8 vk = vm.K_INT
+    u32 len = 0
+    u64 bits = w.k.w0[k]
+    if kind == types.C_FLOAT: vk = vm.K_FLOAT
+    if kind == types.C_BOOL:
+        vk = vm.K_BOOL
+        bits = 1 if w.k.a[k] != 0 else 0
+    if kind == types.C_STR:
+        vk = vm.K_STR
+        u32 lo = u32(#len(b.units))
+        _ = vi_utf16(w.t.text(w.k.a[k]), &b.units)
+        len = u32(#len(b.units)) - lo
+        bits = u64(lo)
+    vi_p8(&b.consts, u32(vk))
+    vi_p8(&b.consts, 0)
+    vi_p16(&b.consts, 0)
+    vi_p32(&b.consts, len)
+    vi_p64(&b.consts, bits)
+    u32 at = b.nconst
+    b.nconst += 1
+    b.kmap[k] = at
+    return at
+
+// Kind `k`'s zero as a constant (an empty string's units start at 0).
+private u32 vi_zero(^VImg b, u8 k):
+    if u32(k) in b.zk:
+        try u32 at = b.zk[u32(k)] else: return 0
+        return at
+    vi_p8(&b.consts, u32(k))
+    vi_p8(&b.consts, 0)
+    vi_p16(&b.consts, 0)
+    vi_p32(&b.consts, 0)
+    vi_p64(&b.consts, 0)
+    u32 at = b.nconst
+    b.nconst += 1
+    b.zk[u32(k)] = at
+    return at
+
+// Each node of file `file` under `n` to the statement it is part of: `stmts`
+// in `js.dado`, whose line table a fault's location reads.
+private void vi_stmts(^VImg b, u32 file, u32 n, u32 cur):
+    if n == NONE: return
+    syntax.Ast a = b.w.p.files[file].a
+    u8 g = a.tag[n]
+    u32 s = cur
+    if g >= syntax.S_RETURN && g <= syntax.S_ASSERT && g != syntax.S_VIEW && g != syntax.S_BIND && g != syntax.S_CASE && g != syntax.S_TRY_ELSE && g != syntax.S_WHEN_ARM: s = n
+    if g == syntax.N_VAR: s = n
+    if cur != NONE && a.tag[cur] == syntax.S_TRY && a.a[cur] == n: s = cur
+    b.stmt[(u64(file) << 32) | u64(n)] = s
+    ref []u32 ks
+    a.kids(n, &ks)
+    for k in ks:
+        vi_stmts(b, file, k, s)
+    #delete(ks)
+
+// The line the next instructions get: op `i`'s statement's.
+private void vi_at(^VImg b, ^ir.Fn f, u32 i):
+    b.lline = 0
+    b.lcol = 0
+    u64 key = (u64(f.file) << 32) | u64(f.node[i])
+    if f.node[i] == NONE || !(key in b.stmt): return
+    try u32 sn = b.stmt[key] else: return
+    if sn == NONE: return
+    check.Where at = check.where(b.w, f.file, f.item, sn)
+    b.lline = u32(at.line)
+    b.lcol = u32(at.col)
+
+// ── code ───────────────────────────────────────────────────────────────────
+
+// An instruction; answers its index in the function.
+private u32 vi_i(^VImg b, u8 op, u32 x, u32 d, u32 a, u32 c):
+    vi_p8(&b.code, u32(op))
+    vi_p8(&b.code, 0)
+    vi_p16(&b.code, x)
+    vi_p32(&b.code, d)
+    vi_p32(&b.code, a)
+    vi_p32(&b.code, c)
+    vi_p32(&b.lines, b.lfile)
+    vi_p32(&b.lines, b.lfile_len)
+    vi_p32(&b.lines, b.lline)
+    vi_p32(&b.lines, b.lcol)
+    b.ninst += 1
+    return b.ninst - 1 - b.lo
+
+private u32 vi_pc(^VImg b):
+    return b.ninst - b.lo
+
+// Instruction `at`'s `d`, a jump's target, is `to`.
+private void vi_patch(^VImg b, u32 at, u32 to):
+    i64 o = i64(b.lo + at) * i64(vm.INST_BYTES) + 4
+    b.code[o] = u8(to & 0xFF)
+    b.code[o + 1] = u8((to >> 8) & 0xFF)
+    b.code[o + 2] = u8((to >> 16) & 0xFF)
+    b.code[o + 3] = u8((to >> 24) & 0xFF)
+
+private u32 vi_tmp(^VImg b):
+    u32 r = b.next
+    b.next += 1
+    if b.next > b.hi: b.hi = b.next
+    return r
+
+// The register holding operand `x`: its local's, or a scratch one loaded.
+private u32 vi_src(^VImg b, ^ir.Fn f, u32 x):
+    if ir.is_const(x):
+        u32 r = vi_tmp(b)
+        _ = vi_i(b, vm.LDK, 0, r, vi_const(b, x & ~ir.OPD_CONST), 0)
+        return r
+    if f.plo[x] == f.phi[x]: return f.root[x]
+    u32 r = vi_tmp(b)
+    _ = vi_i(b, vm.LDF, 0, r, f.step_val[f.plo[x] + 1], 0)
+    return r
+
+// The register an op writes place `x` through; `vi_put` stores a field's.
+private u32 vi_dst(^VImg b, ^ir.Fn f, u32 x):
+    if f.plo[x] == f.phi[x]: return f.root[x]
+    return vi_tmp(b)
+
+private void vi_put(^VImg b, ^ir.Fn f, u32 x, u32 r):
+    if f.plo[x] != f.phi[x]: _ = vi_i(b, vm.STF, 0, f.step_val[f.plo[x] + 1], r, 0)
+
+// A head's body ended: a loop jumps back to its start, an `if` lands its
+// `JZ` (or its then-body's `JMP`) here.
+private void vi_close(^VImg b, ^ir.Fn f, u32 h, []u32 start, []u32 jz, []u32 ej, ^ref []u32 endpc):
+    vi_at(b, f, h)
+    if f.op[h] == ir.O_LOOP: _ = vi_i(b, vm.JMP, 0, start[h], 0, 0)
+    if f.op[h] == ir.O_IF:
+        if ej[h] != NONE: vi_patch(b, ej[h], vi_pc(b))
+        else: vi_patch(b, jz[h], vi_pc(b))
+    endpc^[h] = vi_pc(b)
+
+// A value op (`O_SET`, `O_UN`, `O_CONV`, `O_BIN`, `O_CALL`, `O_INTRINSIC`),
+// its operands read in order through `vi_arg`.
+private void vi_value(^VImg b, ^ir.Fn f, u32 i, u32 ci, []bool delay):
+    ^check.World w = b.w
+    u8 o = f.op[i]
+    if o == ir.O_SET:
+        u32 x = f.dst[i]
+        u32 a = f.a[i]
+        // A held-back producer of `a` runs first (the paths below read `a`'s
+        // register or field directly).
+        if !ir.is_const(a) && f.plo[a] == f.phi[a]: _ = vi_arg(b, f, i, ci, delay, a)
+        if f.plo[x] == f.phi[x] && ir.is_const(a): _ = vi_i(b, vm.LDK, 0, f.root[x], vi_const(b, a & ~ir.OPD_CONST), 0)
+        else if f.plo[x] == f.phi[x] && f.plo[a] != f.phi[a]: _ = vi_i(b, vm.LDF, 0, f.root[x], f.step_val[f.plo[a] + 1], 0)
+        else if f.plo[x] == f.phi[x]:
+            if f.root[x] != f.root[a]: _ = vi_i(b, vm.MOV, 0, f.root[x], f.root[a], 0)
+        else: vi_put(b, f, x, vi_arg(b, f, i, ci, delay, a))
+    else if o == ir.O_UN || o == ir.O_CONV:
+        u8 ak = vi_okind(w, f, f.a[i])
+        u8 op = vi_unop(ak, f.sub[i]) if o == ir.O_UN else vi_convop(ak, vi_okind(w, f, f.dst[i]))
+        u32 a = vi_arg(b, f, i, ci, delay, f.a[i])
+        u32 d = vi_dst(b, f, f.dst[i])
+        _ = vi_i(b, op, 0, d, a, 0)
+        vi_put(b, f, f.dst[i], d)
+    else if o == ir.O_BIN:
+        u8 op = vi_binop(vi_okind(w, f, f.a[i]), f.sub[i])
+        u32 a = vi_arg(b, f, i, ci, delay, f.a[i])
+        u32 c = vi_arg(b, f, i, ci, delay, f.b[i])
+        u32 d = vi_dst(b, f, f.dst[i])
+        _ = vi_i(b, op, 0, d, a, c)
+        vi_put(b, f, f.dst[i], d)
+    else if o == ir.O_CALL:
+        []u32 xs = ir.args(f, i)
+        ref []u32 rs
+        rs = #append(rs, f.root[xs[0]])
+        for q in 1..<#len(xs):
+            rs = #append(rs, vi_arg(b, f, i, ci, delay, xs[q]))
+        u32 lo = u32(#len(b.lists))
+        for r in rs:
+            b.lists = #append(b.lists, r)
+        #delete(rs)
+        u32 callee = NONE
+        u32 cj = vi_callee(b, f, i, ci)
+        if cj in b.fidx:
+            try callee = b.fidx[cj] else: pass
+        u32 d = NONE
+        if f.dst[i] != NONE: d = vi_dst(b, f, f.dst[i])
+        _ = vi_i(b, vm.CALL, u32(#len(xs)), d, callee, lo)
+        if f.dst[i] != NONE: vi_put(b, f, f.dst[i], d)
+    else if o == ir.O_INTRINSIC:
+        []u32 xs = ir.args(f, i)
+        ref []u32 rs
+        for x in xs:
+            rs = #append(rs, u32(vi_okind(w, f, x)))
+            rs = #append(rs, vi_arg(b, f, i, ci, delay, x))
+        u32 lo = u32(#len(b.lists))
+        for r in rs:
+            b.lists = #append(b.lists, r)
+        #delete(rs)
+        _ = vi_i(b, vm.PRINT, u32(#len(xs)), 0, lo, 1 if f.sub[i] == check.B_PRINTLN else 0)
+
+// Operand `x` of op `i`, read now: when it is the temp of op `i - 1`, which
+// `vi_delays` held back, that op runs here first, at its place among `i`'s
+// operands, as JavaScript evaluates the call it folds into the expression.
+private u32 vi_arg(^VImg b, ^ir.Fn f, u32 i, u32 ci, []bool delay, u32 x):
+    if i > 0 && delay[i - 1] && jslot(f, x) != NONE && jslot(f, x) == jslot(f, f.dst[i - 1]):
+        vi_at(b, f, i - 1)
+        vi_value(b, f, i - 1, ci, delay)
+        vi_at(b, f, i)
+    return vi_src(b, f, x)
+
+// Per op, whether it is lowered inside the op after it rather than where it
+// stands. The script IR leaves a call's answer in a temp the next op reads, and
+// names a field that op reads as a place, read when the op runs, after the
+// call; `js.dado` writes such a temp's call into the next op's expression
+// (`jfolds`), so JavaScript reads the field first, in argument order. DadoVM
+// keeps that order: op `k - 1` (and each op folded into it, in a chain) is
+// held back when op `k` reads a field before the temp, and lowered when `k`'s
+// operands reach it (`vi_arg`). The fold is `jfolds`' own test: a temp written
+// once and read once, by the next op, in the same statement and block.
+private ref []bool vi_delays(^VImg b, ^ir.Fn f):
+    u32 n = ir.count(f)
+    ref []bool fold
+    ref []bool delay
+    ref []i32 uses
+    ref []u32 rs
+    ref []u32 encl
+    ref []bool els
+    ref []u32 heads
+    for _ in 0..<#len(f.slot_ty):
+        uses = #append(uses, 0)
+    for k in 0..<n:
+        fold = #append(fold, false)
+        delay = #append(delay, false)
+        jroots(f, k, &rs)
+        for r in rs:
+            uses[r] += 1
+        for #len(heads) > 0 && span_end(f, heads[#len(heads) - 1]) <= i64(k):
+            #truncate(heads, #len(heads) - 1)
+        u32 h = NONE
+        if #len(heads) > 0: h = heads[#len(heads) - 1]
+        encl = #append(encl, h)
+        els = #append(els, h != NONE && f.op[h] == ir.O_IF && f.c[h] > 0 && k == h + 1 + f.b[h])
+        if f.op[k] == ir.O_IF || f.op[k] == ir.O_LOOP || f.op[k] == ir.O_BLOCK: heads = #append(heads, k)
+    for i in 0..<n:
+        if i + 1 >= n || !jfoldable(f, i): continue
+        u32 sl = jslot(f, f.dst[i])
+        if sl == NONE || sl < f.params || f.plo[f.dst[i]] != f.phi[f.dst[i]] || (f.slot_flags[sl] & ir.S_TEMP) == 0 || uses[sl] != 2: continue
+        u32 k = i + 1
+        u8 o = f.op[k]
+        if o == ir.O_IF || o == ir.O_LOOP || o == ir.O_BLOCK || o == ir.O_BREAK || o == ir.O_CONTINUE || o == ir.O_RETURN: continue
+        if jslot(f, f.dst[k]) == sl || encl[i] != encl[k] || els[k] || vi_stmt(b, f, i) != vi_stmt(b, f, k): continue
+        i32 m = 0
+        for x in vi_operands(f, k):
+            if jslot(f, x) == sl: m += 1
+        fold[i] = m == 1
+    // From the last op back, so an op's own hold is known before its producer's.
+    u32 k = n
+    for k > 1:
+        k -= 1
+        if !fold[k - 1]: continue
+        u32 sl = jslot(f, f.dst[k - 1])
+        bool place = false
+        bool need = delay[k]
+        for x in vi_operands(f, k):
+            if jslot(f, x) == sl:
+                need = need || place
+                break
+            if x != NONE && !ir.is_const(x) && f.plo[x] != f.phi[x]: place = true
+        delay[k - 1] = need
+    #delete(fold)
+    #delete(uses)
+    #delete(rs)
+    #delete(encl)
+    #delete(els)
+    #delete(heads)
+    return delay
+
+// Op `k`'s operands in the order its expression reads them.
+private ref []u32 vi_operands(^ir.Fn f, u32 k):
+    ref []u32 xs
+    u8 o = f.op[k]
+    if o == ir.O_CALL:
+        // Not the receiver, `self`, which no call changes.
+        []u32 as = ir.args(f, k)
+        for q in 1..<#len(as):
+            xs = #append(xs, as[q])
+    else if o == ir.O_INTRINSIC:
+        for x in ir.args(f, k):
+            xs = #append(xs, x)
+    else if o == ir.O_BIN:
+        xs = #append(xs, f.a[k])
+        xs = #append(xs, f.b[k])
+    else if o == ir.O_SET || o == ir.O_UN || o == ir.O_CONV:
+        xs = #append(xs, f.a[k])
+    return xs
+
+// Op `i`'s statement, or NONE.
+private u32 vi_stmt(^VImg b, ^ir.Fn f, u32 i):
+    u64 key = (u64(f.file) << 32) | u64(f.node[i])
+    if f.node[i] == NONE || !(key in b.stmt): return NONE
+    try u32 sn = b.stmt[key] else: return NONE
+    return sn
+
+// Function `k` of the plan's, lowered: its code, lines and record.
+private void vi_fn(^VImg b, u32 k):
+    ^check.World w = b.w
+    u32 fj = b.cfj[k]
+    u32 ci = b.cci[k]
+    u32 decl = b.cdecl[k]
+    ^ir.Fn f = &w.fns[fj]
+    u32 n = ir.count(f)
+    b.nslot = u32(#len(f.slot_ty))
+    b.hi = b.nslot
+    b.lo = b.ninst
+    []const char8 path = w.p.files[f.file].path
+    b.lfile = vi_name(b, path)
+    b.lfile_len = u32(#len(path))
+    ref []u32 start
+    ref []u32 jz
+    ref []u32 ej
+    ref []u32 endpc
+    for _ in 0..<n:
+        start = #append(start, NONE)
+        jz = #append(jz, NONE)
+        ej = #append(ej, NONE)
+        endpc = #append(endpc, NONE)
+    ref []u32 brk_at
+    ref []u32 brk_to
+    ref []u32 heads
+    ref []bool delay = vi_delays(b, f)
+    for i in 0..<n:
+        for #len(heads) > 0 && heads[#len(heads) - 1] + 1 + ir.span(f, heads[#len(heads) - 1]) <= i:
+            vi_close(b, f, heads[#len(heads) - 1], start[:], jz[:], ej[:], &endpc)
+            #truncate(heads, #len(heads) - 1)
+        if #len(heads) > 0:
+            u32 h = heads[#len(heads) - 1]
+            if f.op[h] == ir.O_IF && f.c[h] > 0 && i == h + 1 + f.b[h]:
+                vi_at(b, f, h)
+                ej[h] = vi_i(b, vm.JMP, 0, 0, 0, 0)
+                vi_patch(b, jz[h], vi_pc(b))
+        // Held back: its consumer, the next op, lowers it (`vi_arg`).
+        if delay[i]: continue
+        b.next = b.nslot
+        vi_at(b, f, i)
+        u8 o = f.op[i]
+        if o == ir.O_BLOCK || o == ir.O_LOOP:
+            start[i] = vi_pc(b)
+            heads = #append(heads, i)
+        else if o == ir.O_IF:
+            jz[i] = vi_i(b, vm.JZ, 0, 0, vi_src(b, f, f.a[i]), 0)
+            heads = #append(heads, i)
+        else if o == ir.O_BREAK:
+            brk_at = #append(brk_at, vi_i(b, vm.JMP, 0, 0, 0, 0))
+            brk_to = #append(brk_to, vi_target(f, i))
+        else if o == ir.O_CONTINUE: _ = vi_i(b, vm.JMP, 0, start[vi_target(f, i)], 0, 0)
+        else if o == ir.O_RETURN && f.a[i] == NONE: _ = vi_i(b, vm.RET, 0, 0, 0, 0)
+        else if o == ir.O_RETURN: _ = vi_i(b, vm.RETV, 0, 0, vi_src(b, f, f.a[i]), 0)
+        else: vi_value(b, f, i, ci, delay[:])
+    for #len(heads) > 0:
+        vi_close(b, f, heads[#len(heads) - 1], start[:], jz[:], ej[:], &endpc)
+        #truncate(heads, #len(heads) - 1)
+    for q in 0..<#len(brk_at):
+        vi_patch(b, brk_at[q], endpc[brk_to[q]])
+    // The end: the last instruction is a JMP, RET or RETV, and a jump to the
+    // end lands on code (`vm.load` refuses anything else). A void function
+    // gets a RET; one that answers a value can only reach its end where the
+    // checker proved it cannot, so it answers its kind's zero there.
+    bool pro = decl == w.classes[ci].decl
+    u8 rk = vm.K_VOID if pro else vi_ret(w, decl)
+    u32 e = vi_pc(b)
+    bool tail = e == 0
+    if e > 0:
+        u8 last = b.code[i64(b.lo + e - 1) * i64(vm.INST_BYTES)]
+        tail = last != vm.JMP && last != vm.RET && last != vm.RETV
+    for q in 0..<e:
+        i64 at = i64(b.lo + q) * i64(vm.INST_BYTES)
+        u8 op = b.code[at]
+        if (op == vm.JMP || op == vm.JZ) && vi_r32(b.code[:], at + 4) == e: tail = true
+    b.lline = 0
+    b.lcol = 0
+    if tail && rk == vm.K_VOID: _ = vi_i(b, vm.RET, 0, 0, 0, 0)
+    else if tail:
+        b.next = b.nslot
+        u32 r = vi_tmp(b)
+        _ = vi_i(b, vm.LDK, 0, r, vi_zero(b, rk), 0)
+        _ = vi_i(b, vm.RETV, 0, 0, r, 0)
+    // The record.
+    []const char8 nm = "$fields" if pro else check.name_of(w, w.decls[decl].name)
+    []const char8 disp = vi_display(w, ci, decl)
+    u32 plo = u32(#len(b.lists))
+    for s in 0..<f.params:
+        b.lists = #append(b.lists, u32(vm.K_VOID) if s == 0 else u32(vi_kind(w, f.slot_ty[s])))
+    vi_p32(&b.funcs, vi_name(b, nm))
+    vi_p32(&b.funcs, u32(#len(nm)))
+    vi_p32(&b.funcs, vi_name(b, disp))
+    vi_p32(&b.funcs, u32(#len(disp)))
+    vi_p32(&b.funcs, b.cidx[ci])
+    vi_p16(&b.funcs, b.hi)
+    vi_p16(&b.funcs, f.params)
+    vi_p8(&b.funcs, u32(rk))
+    vi_p8(&b.funcs, 0)
+    vi_p16(&b.funcs, 0)
+    vi_p32(&b.funcs, plo)
+    vi_p32(&b.funcs, b.lo)
+    vi_p32(&b.funcs, b.ninst - b.lo)
+    b.nfn += 1
+    #delete(start)
+    #delete(jz)
+    #delete(ej)
+    #delete(endpc)
+    #delete(brk_at)
+    #delete(brk_to)
+    #delete(heads)
+
+// ── the plan ───────────────────────────────────────────────────────────────
+
+// What lowers: per class its prologue and methods, each's reason; then the
+// calls' fixed point; then the image's indices, classes and fields.
+// `w` is passed down rather than read off `b.w`: rc.9's escape check takes
+// `check.s_parent` of a world reached through `b` for one kept in package
+// storage (a false ERR0826 at `emit_vm` and `lower.program`).
+private void vi_plan(^VImg b, ^check.World w):
+    for i in 0..<#len(w.fns):
+        b.fj_of[w.jobs[i].decl] = u32(i)
+    ref [][]const char8 cls
+    for ci in 0..<#len(w.classes):
+        check.SClass sc = w.classes[ci]
+        vi_stmts(b, sc.file, sc.node, NONE)
+        []const char8 why = ""
+        if w.os == "WEB": why = "the web runs JavaScript (T67)"
+        if why == "": why = vi_class(w, u32(ci))
+        cls = #append(cls, why)
+        // The prologue first, then the methods as declared.
+        ref []u32 ds
+        ds = #append(ds, sc.decl)
+        for m in sc.methods:
+            ds = #append(ds, m)
+        []const char8 pwhy = ""
+        for d in ds:
+            u32 fj = NONE
+            if d in b.fj_of:
+                try fj = b.fj_of[d] else: pass
+            if fj == NONE: continue
+            []const char8 y = why
+            if y == "" && pwhy != "" && d != sc.decl: y = "its class's field initialisers are outside"
+            if y == "": y = vi_shape(b, fj, u32(ci), d)
+            if d == sc.decl: pwhy = y
+            b.cfj = #append(b.cfj, fj)
+            b.cci = #append(b.cci, u32(ci))
+            b.cdecl = #append(b.cdecl, d)
+            b.cwhy = #append(b.cwhy, y)
+        #delete(ds)
+    // A function stays in while every method it calls does.
+    bool changed = true
+    for changed:
+        changed = false
+        for k in 0..<#len(b.cfj):
+            if b.cwhy[k] != "": continue
+            ^ir.Fn f = &w.fns[b.cfj[k]]
+            for i in 0..<ir.count(f):
+                if f.op[i] != ir.O_CALL: continue
+                u32 cj = vi_callee(b, f, i, b.cci[k])
+                for q in 0..<#len(b.cfj):
+                    if b.cfj[q] == cj && b.cwhy[q] != "":
+                        b.cwhy[k] = index.hold(#format("calls `", check.name_of(w, w.decls[b.cdecl[q]].name), "`, which is outside"))
+                        changed = true
+                if b.cwhy[k] != "": break
+    // A class is in when its prologue is (or it has none); its functions get
+    // their indices in the plan's order.
+    for ci in 0..<#len(w.classes):
+        bool kept = cls[ci] == ""
+        for k in 0..<#len(b.cfj):
+            if b.cci[k] == u32(ci) && b.cdecl[k] == w.classes[ci].decl && b.cwhy[k] != "": kept = false
+        b.cidx = #append(b.cidx, b.ncls if kept else NONE)
+        if kept: b.ncls += 1
+        else if cls[ci] != "":
+            b.outs = #append(b.outs, index.hold(#format(vi_display(w, u32(ci), w.classes[ci].decl), " (the class): ", cls[ci])))
+    u32 nf = 0
+    for k in 0..<#len(b.cfj):
+        if b.cwhy[k] == "" && b.cidx[b.cci[k]] != NONE:
+            b.fidx[b.cfj[k]] = nf
+            nf += 1
+        else if cls[b.cci[k]] == "":
+            b.outs = #append(b.outs, index.hold(#format(vi_display(w, b.cci[k], b.cdecl[k]), ": ", b.cwhy[k])))
+    // Classes and their fields; each method table a run of SEC_LISTS.
+    for ci in 0..<#len(w.classes):
+        if b.cidx[ci] == NONE: continue
+        check.SClass sc = w.classes[ci]
+        u32 cd = sc.decl
+        []const char8 cn = index.hold(#format(check.name_of(w, w.p.pkgs[w.decls[cd].pkg].name), "/", check.name_of(w, w.decls[cd].name)))
+        u32 flo = b.nfld
+        u32 ty = w.decls[cd].ty
+        []u32 ss = w.t.slots(ty)
+        []u32 ns = w.t.slot_names(ty)
+        for q in 0..<#len(ss):
+            []const char8 fname = w.t.text(ns[q]) if q < #len(ns) else ""
+            vi_p32(&b.fields, vi_name(b, fname))
+            vi_p32(&b.fields, u32(#len(fname)))
+            vi_p8(&b.fields, u32(vi_kind(w, ss[q])))
+            vi_p8(&b.fields, 0)
+            vi_p16(&b.fields, 0)
+            vi_p32(&b.fields, 0)
+            b.nfld += 1
+        u32 pro = NONE
+        u32 ini = NONE
+        u32 mlo = u32(#len(b.lists))
+        for k in 0..<#len(b.cfj):
+            if b.cci[k] != u32(ci) || !(b.cfj[k] in b.fidx): continue
+            u32 x = NONE
+            try x = b.fidx[b.cfj[k]] else: pass
+            if b.cdecl[k] == cd: pro = x
+            else:
+                b.lists = #append(b.lists, x)
+                if b.cdecl[k] == sc.init: ini = x
+        vi_p32(&b.classes, vi_name(b, cn))
+        vi_p32(&b.classes, u32(#len(cn)))
+        vi_p32(&b.classes, flo)
+        vi_p32(&b.classes, b.nfld - flo)
+        vi_p32(&b.classes, pro)
+        vi_p32(&b.classes, ini)
+        vi_p32(&b.classes, mlo)
+        vi_p32(&b.classes, u32(#len(b.lists)) - mlo)
+    #delete(cls)
+
+private void vi_free(^VImg b):
+    #delete(b.consts)
+    #delete(b.kmap)
+    #delete(b.zk)
+    #delete(b.units)
+    #delete(b.names)
+    #delete(b.nmap)
+    #delete(b.classes)
+    #delete(b.fields)
+    #delete(b.funcs)
+    #delete(b.code)
+    #delete(b.lines)
+    #delete(b.lists)
+    #delete(b.fj_of)
+    #delete(b.cfj)
+    #delete(b.cci)
+    #delete(b.cdecl)
+    #delete(b.cwhy)
+    #delete(b.fidx)
+    #delete(b.cidx)
+    #delete(b.outs)
+    #delete(b.stmt)
+
+// Plans and lowers every covered function, then lays the image out: the
+// header, the directory (one entry per section, SEC_CONSTS to SEC_LISTS in
+// order) and the sections, back to back.
+private void vi_build(^VImg b, ^check.World w, ^ref []u8 img):
+    vi_plan(b, w)
+    for k in 0..<#len(b.cfj):
+        if b.cfj[k] in b.fidx: vi_fn(b, u32(k))
+    ref []u8 units
+    for u in b.units:
+        vi_p16(&units, u32(u))
+    ref []u8 lists
+    for x in b.lists:
+        vi_p32(&lists, x)
+    [9]u32 kinds = [vm.SEC_CONSTS, vm.SEC_UNITS, vm.SEC_NAMES, vm.SEC_CLASSES, vm.SEC_FIELDS, vm.SEC_FUNCS, vm.SEC_CODE, vm.SEC_LINES, vm.SEC_LISTS]
+    [9]u32 counts = [b.nconst, u32(#len(b.units)), u32(#len(b.names)), b.ncls, b.nfld, b.nfn, b.ninst, b.ninst, u32(#len(b.lists))]
+    [9]u32 sizes = [u32(#len(b.consts)), u32(#len(units)), u32(#len(b.names)), u32(#len(b.classes)), u32(#len(b.fields)), u32(#len(b.funcs)), u32(#len(b.code)), u32(#len(b.lines)), u32(#len(lists))]
+    u32 total = vm.HEADER_BYTES + VI_SECTIONS * vm.SECTION_BYTES
+    for s in sizes:
+        total += s
+    vi_p32(img, vm.MAGIC)
+    vi_p16(img, u32(vm.VERSION))
+    vi_p16(img, VI_SECTIONS)
+    vi_p32(img, total)
+    vi_p32(img, 0)
+    u32 at = vm.HEADER_BYTES + VI_SECTIONS * vm.SECTION_BYTES
+    for q in 0..<9:
+        vi_p32(img, kinds[q])
+        vi_p32(img, at)
+        vi_p32(img, counts[q])
+        vi_p32(img, sizes[q])
+        at += sizes[q]
+    // The sections a byte at a time: rc.9 reads `..t` as keeping a view of
+    // `t` (STATUS item 21).
+    for y in b.consts: img^ = #append(img^, y)
+    for y in units: img^ = #append(img^, y)
+    for y in b.names: img^ = #append(img^, y)
+    for y in b.classes: img^ = #append(img^, y)
+    for y in b.fields: img^ = #append(img^, y)
+    for y in b.funcs: img^ = #append(img^, y)
+    for y in b.code: img^ = #append(img^, y)
+    for y in b.lines: img^ = #append(img^, y)
+    for y in lists: img^ = #append(img^, y)
+    #delete(units)
+    #delete(lists)
+
+// ── the public entry points ────────────────────────────────────────────────
+
+// The image of the program's script classes: every covered function (all of
+// them, in a program `vm_outside` finds covered). The caller owns it.
+ref []u8 vm_image(^check.World w):
+    VImg b
+    b.w = w
+    ref []u8 img
+    vi_build(&b, w, &img)
+    vi_free(&b)
+    return img
+
+// The image as C: `dado_vm__image`, which `VM_IMAGE_ROW` names. For the unit
+// that holds `js_tables`' output, written before it.
+[]const char8 vm_image_c(^check.World w):
+    ref []u8 img = vm_image(w)
+    ref []char8 o
+    vi_bytes(&o, #format("// DadoVM's image (DVM0, ", #len(img), " bytes): the script classes as bytecode.\nstatic _Alignas(8) const unsigned char dado_vm__image[", #len(img), "] = {\n"))
+    for i in 0..<#len(img):
+        if i % 16 == 0: vi_bytes(&o, "   ")
+        u8 x = img[i]
+        vi_bytes(&o, " 0x")
+        o = #append(o, "0123456789abcdef"[i64(x >> 4)])
+        o = #append(o, "0123456789abcdef"[i64(x & 15)])
+        o = #append(o, ',')
+        if i % 16 == 15 || i == #len(img) - 1: o = #append(o, '\n')
+    vi_bytes(&o, "};\n")
+    #delete(img)
+    return index.hold(o)
+
+// `dadoc --emit=vm`: the image's disassembly, then each function or class
+// left out and why (`vm_outside` gives the program's own verdict).
+[]const char8 vm_dump(^check.World w):
+    VImg b
+    b.w = w
+    ref []u8 img
+    vi_build(&b, w, &img)
+    ref []char8 o
+    vi_bytes(&o, vm_disasm(img[:]))
+    if #len(b.outs) > 0:
+        vi_bytes(&o, "\n; outside the subset, so not in the image:\n")
+        for s in b.outs:
+            vi_bytes(&o, #format(";   ", s, "\n"))
+    vi_free(&b)
+    #delete(img)
+    return index.hold(o)
+
+// `t` onto `o` a byte at a time: rc.9's escape check reads `..t` as `o`
+// keeping a view of `t`, which here would be the world's (STATUS item 21).
+private void vi_bytes(^ref []char8 o, []const char8 t):
+    for c in t: o^ = #append(o^, c)
+
+// ── the disassembler ───────────────────────────────────────────────────────
+
+// An image's sections, as the directory gives them: each one's offset, count.
+private type VDir:
+    [10]i64 off
+    [10]u32 count
+
+private []const char8 vi_text([]u8 m, VDir d, u32 at, u32 len):
+    ref []char8 o
+    for q in 0..<len:
+        o = #append(o, char8(vi_r8(m, d.off[vm.SEC_NAMES] + i64(at) + i64(q))))
+    return index.hold(o)
+
+// Constant `k` as the disassembly writes it.
+private []const char8 vi_kshow([]u8 m, VDir d, u32 k):
+    i64 at = d.off[vm.SEC_CONSTS] + i64(k) * i64(vm.CONST_BYTES)
+    u32 kind = vi_r8(m, at)
+    u32 len = vi_r32(m, at + 4)
+    u64 bits = vi_r64(m, at + 8)
+    if kind == u32(vm.K_INT): return index.hold(#format("int ", i64(bits)))
+    if kind == u32(vm.K_BOOL): return "bool true" if bits != 0 else "bool false"
+    if kind == u32(vm.K_FLOAT):
+        f64 x = check.fval(bits)
+        if x != x: return "float NaN"
+        if x > 1.7976931348623157e308: return "float +Inf"
+        if x < -1.7976931348623157e308: return "float -Inf"
+        [64]char8 buf
+        i32 n = fmt.render_float_shortest(x, buf[:])
+        return index.hold(#format("float ", strings.clone(buf[0..<i64(n)])))
+    if kind == u32(vm.K_STR):
+        ref []char8 o
+        vi_bytes(&o, "string \"")
+        for q in 0..<len:
+            u32 u = vi_r16(m, d.off[vm.SEC_UNITS] + 2 * (i64(u32(bits)) + i64(q)))
+            if u == 0x22 || u == 0x5C:
+                o = #append(o, '\\')
+                o = #append(o, char8(u))
+            else if u >= 0x20 && u < 0x7F: o = #append(o, char8(u))
+            else if u == 0x0A: vi_bytes(&o, "\\n")
+            else:
+                vi_bytes(&o, "\\u")
+                for sh in 0..<4:
+                    o = #append(o, "0123456789abcdef"[i64((u >> u32(12 - 4 * sh)) & 15)])
+        o = #append(o, '"')
+        return index.hold(o)
+    return index.hold(#format("kind ", kind))
+
+private []const char8 vi_fname([]u8 m, VDir d, u32 fi):
+    if fi >= d.count[vm.SEC_FUNCS]: return "?"
+    i64 at = d.off[vm.SEC_FUNCS] + i64(fi) * i64(vm.FUNC_BYTES)
+    return vi_text(m, d, vi_r32(m, at + 8), vi_r32(m, at + 12))
+
+// Field `x` of class `ci`'s name.
+private []const char8 vi_field([]u8 m, VDir d, u32 ci, u32 x):
+    if ci >= d.count[vm.SEC_CLASSES]: return "?"
+    i64 c = d.off[vm.SEC_CLASSES] + i64(ci) * i64(vm.CLASS_BYTES)
+    if x >= vi_r32(m, c + 12): return "?"
+    i64 fa = d.off[vm.SEC_FIELDS] + i64(vi_r32(m, c + 8) + x) * i64(vm.FIELD_BYTES)
+    return vi_text(m, d, vi_r32(m, fa), vi_r32(m, fa + 4))
+
+private u32 vi_list([]u8 m, VDir d, u32 at):
+    return vi_r32(m, d.off[vm.SEC_LISTS] + 4 * i64(at))
+
+private []const char8 vi_reg(u32 r):
+    if r == NONE: return "_"
+    return index.hold(#format("r", r))
+
+// An image's text: its header, classes and fields, then each function's code
+// with the line each instruction's statement starts at. Refuses (says why)
+// an image whose header or directory is wrong.
+[]const char8 vm_disasm([]u8 m):
+    ref []char8 o
+    if #len(m) < i64(vm.HEADER_BYTES) || vi_r32(m, 0) != vm.MAGIC: return "; not a DVM0 image\n"
+    u32 ver = vi_r16(m, 4)
+    u32 nsec = vi_r16(m, 6)
+    u32 size = vi_r32(m, 8)
+    if ver != u32(vm.VERSION) || i64(size) != #len(m) || i64(vm.HEADER_BYTES + nsec * vm.SECTION_BYTES) > #len(m): return index.hold(#format("; a DVM0 image of version ", ver, ", ", size, " bytes said, ", #len(m), " held: refused\n"))
+    VDir d
+    for q in 0..<nsec:
+        i64 at = i64(vm.HEADER_BYTES) + i64(q) * i64(vm.SECTION_BYTES)
+        u32 kind = vi_r32(m, at)
+        if kind == 0 || kind > 9: continue
+        d.off[kind] = i64(vi_r32(m, at + 4))
+        d.count[kind] = vi_r32(m, at + 8)
+    vi_bytes(&o, #format("; DVM0 image, version ", ver, ": ", size, " bytes, ", nsec, " sections\n"))
+    vi_bytes(&o, #format("; ", d.count[vm.SEC_CLASSES], " classes, ", d.count[vm.SEC_FIELDS], " fields, ", d.count[vm.SEC_FUNCS], " functions, ", d.count[vm.SEC_CODE], " instructions, ", d.count[vm.SEC_CONSTS], " constants, ", d.count[vm.SEC_UNITS], " string units, ", d.count[vm.SEC_NAMES], " name bytes, ", d.count[vm.SEC_LISTS], " list words\n"))
+    for ci in 0..<d.count[vm.SEC_CLASSES]:
+        i64 c = d.off[vm.SEC_CLASSES] + i64(ci) * i64(vm.CLASS_BYTES)
+        u32 pro = vi_r32(m, c + 16)
+        u32 ini = vi_r32(m, c + 20)
+        vi_bytes(&o, #format("\nclass ", ci, " ", vi_text(m, d, vi_r32(m, c), vi_r32(m, c + 4)), ": prologue ", "_" if pro == NONE else index.hold(#format("f", pro)), ", init ", "_" if ini == NONE else index.hold(#format("f", ini)), ", methods"))
+        u32 mlo = vi_r32(m, c + 24)
+        for q in 0..<vi_r32(m, c + 28):
+            vi_bytes(&o, #format(" f", vi_list(m, d, mlo + q)))
+        o = #append(o, '\n')
+        u32 flo = vi_r32(m, c + 8)
+        for q in 0..<vi_r32(m, c + 12):
+            i64 fa = d.off[vm.SEC_FIELDS] + i64(flo + q) * i64(vm.FIELD_BYTES)
+            vi_bytes(&o, #format("  field ", q, " ", vi_text(m, d, vi_r32(m, fa), vi_r32(m, fa + 4)), " ", vi_kname(u8(vi_r8(m, fa + 8))), "\n"))
+    for fi in 0..<d.count[vm.SEC_FUNCS]:
+        i64 fa = d.off[vm.SEC_FUNCS] + i64(fi) * i64(vm.FUNC_BYTES)
+        u32 cls = vi_r32(m, fa + 16)
+        u32 regs = vi_r16(m, fa + 20)
+        u32 params = vi_r16(m, fa + 22)
+        u32 ret = vi_r8(m, fa + 24)
+        u32 plo = vi_r32(m, fa + 28)
+        u32 clo = vi_r32(m, fa + 32)
+        u32 cn = vi_r32(m, fa + 36)
+        vi_bytes(&o, #format("\nfunc f", fi, " ", vi_text(m, d, vi_r32(m, fa + 8), vi_r32(m, fa + 12)), " `", vi_text(m, d, vi_r32(m, fa), vi_r32(m, fa + 4)), "` ("))
+        for q in 0..<params:
+            if q > 0: vi_bytes(&o, ", ")
+            []const char8 pk = "self" if q == 0 else vi_kname(u8(vi_list(m, d, plo + q)))
+            vi_bytes(&o, pk)
+        vi_bytes(&o, #format(") -> ", vi_kname(u8(ret)), ", ", regs, " registers, ", cn, " instructions\n"))
+        u32 pl = NONE
+        u32 pc_ = NONE
+        for q in 0..<cn:
+            i64 at = d.off[vm.SEC_CODE] + i64(clo + q) * i64(vm.INST_BYTES)
+            u8 op = u8(vi_r8(m, at))
+            u32 x = vi_r16(m, at + 2)
+            u32 dd = vi_r32(m, at + 4)
+            u32 a = vi_r32(m, at + 8)
+            u32 bb = vi_r32(m, at + 12)
+            ref []char8 s
+            if op == vm.LDK: vi_bytes(&s, #format(vi_reg(dd), ", k", a, " (", vi_kshow(m, d, a), ")"))
+            else if op == vm.LDF: vi_bytes(&s, #format(vi_reg(dd), ", self.", vi_field(m, d, cls, a)))
+            else if op == vm.STF: vi_bytes(&s, #format("self.", vi_field(m, d, cls, dd), ", ", vi_reg(a)))
+            else if op == vm.JMP: vi_bytes(&s, #format("@", dd))
+            else if op == vm.JZ: vi_bytes(&s, #format(vi_reg(a), ", @", dd))
+            else if op == vm.RET: pass
+            else if op == vm.RETV: vi_bytes(&s, vi_reg(a))
+            else if op == vm.CALL:
+                vi_bytes(&s, #format(vi_reg(dd), ", f", a, " ", vi_fname(m, d, a), "("))
+                for k in 0..<x:
+                    if k > 0: vi_bytes(&s, ", ")
+                    vi_bytes(&s, vi_reg(vi_list(m, d, bb + k)))
+                s = #append(s, ')')
+            else if op == vm.PRINT:
+                for k in 0..<x:
+                    if k > 0: vi_bytes(&s, ", ")
+                    vi_bytes(&s, #format(vi_kname(u8(vi_list(m, d, a + 2 * k))), " ", vi_reg(vi_list(m, d, a + 2 * k + 1))))
+                if bb != 0: vi_bytes(&s, "; newline")
+            else if op == vm.NEG_I64 || op == vm.NOT_I64 || op == vm.NEG_F64 || op == vm.NOT_B || op == vm.MOV || (op >= vm.I2F && op <= vm.B2S): vi_bytes(&s, #format(vi_reg(dd), ", ", vi_reg(a)))
+            else: vi_bytes(&s, #format(vi_reg(dd), ", ", vi_reg(a), ", ", vi_reg(bb)))
+            ref []char8 ln
+            i64 la = d.off[vm.SEC_LINES] + i64(clo + q) * i64(vm.LINE_BYTES)
+            u32 line = vi_r32(m, la + 8)
+            u32 col = vi_r32(m, la + 12)
+            if line != pl || col != pc_:
+                if line != 0: vi_bytes(&ln, #format("; ", vi_text(m, d, vi_r32(m, la), vi_r32(m, la + 4)), ":", line, ":", col))
+                pl = line
+                pc_ = col
+            ref []char8 hd
+            vi_bytes(&hd, #format("  ", q))
+            for _ in #len(hd)..<6:
+                hd = #append(hd, ' ')
+            vi_bytes(&hd, vm_op_name(op))
+            if #len(s) > 0:
+                for _ in #len(hd)..<18:
+                    hd = #append(hd, ' ')
+                vi_bytes(&hd, s)
+            if #len(ln) > 0:
+                for _ in #len(hd)..<56:
+                    hd = #append(hd, ' ')
+                hd = #append(hd, ' ')
+                vi_bytes(&hd, ln)
+            hd = #append(hd, '\n')
+            vi_bytes(&o, hd)
+            #delete(s)
+            #delete(ln)
+            #delete(hd)
+    return index.hold(o)

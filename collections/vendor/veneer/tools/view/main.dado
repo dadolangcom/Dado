@@ -1,0 +1,496 @@
+// view: an interactive viewer. Opens a resizable raylib window on an HTML
+// file and keeps it current:
+//
+//     view page.html [width height] [--frames N] [--png out.png] [--lodpi] [--no-scripts] [-v]
+//
+// The page is a live page (package live): its scripts run (when the viewer
+// is built with script runtimes; `--no-scripts` leaves them out), mouse and
+// keyboard input reach it as DOM events (hover, :active, focus, clicks, Tab
+// focus navigation), and every frame calls `live.frame` (timers, animation
+// frames, at most one restyle + relayout), repainting only when it changed.
+// Script diagnostics are printed as they arrive.
+//
+// - The viewport is the window (CSS px). A resize restyles and relays out
+//   (`live.resize`: media queries and viewport units depend on it).
+// - The file's mtime is polled every 250 ms; a change reopens the page
+//   (scripts run again), keeping the scroll position. Every load prints the
+//   diagnostics to stdout.
+// - The page scrolls itself (live/scroll.dado): the wheel scrolls the
+//   innermost scroll container under the pointer (chaining to the
+//   viewport), arrow keys/PageUp/PageDown/Space/Home/End the focused one;
+//   painted with `veneer.paint_view`.
+// - F1 toggles a diagnostics overlay (unless a field has the keyboard:
+//   `live.wants_keyboard`). Escape goes to the page, not to raylib's exit.
+// - Form controls (forms_host.dado): Ctrl/Cmd letter shortcuts reach the
+//   page as named keys (raylib_backend.poll_input), the clipboard is
+//   raylib's, the window's focus and the page's cursor are passed on, and
+//   submissions and validation reports are printed with `-v`. The wheel
+//   always goes to the page (live routes it to a control or a scroller).
+// - The page is painted only when something changed; the last frame is
+//   presented every frame.
+// - `--frames N` exits after N frames (writing the last one to `--png` if
+//   given), for headless smoke tests with raylib's memory platform.
+// - The window asks raylib for a HiDPI framebuffer (FLAG_WINDOW_HIGHDPI), so
+//   on a Retina display text is rasterised at the screen's resolution;
+//   `--lodpi` asks for a 1x one (`--hidpi`, the old opt-in, is accepted).
+//
+// Text goes through the platform's text system, chosen as tools/snap does.
+package main
+
+import "core:fmt"
+import "vendor:veneer/resources"
+import "core:os"
+import "core:os/fs"
+import "core:path"
+import "core:strings"
+import "core:strings/parse"
+import "core:mem/arena"
+import "vendor:raylib"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer"
+import "vendor:veneer/script"
+import "vendor:veneer/live"
+import js_runtime "vendor:veneer/script/js"
+import dados_runtime "vendor:veneer/script/dados"
+import raylib_backend "vendor:veneer/backends/raylib"
+import raylib_live "vendor:veneer/backends/raylib/live_input"
+import textsys_linux "vendor:veneer/textsys/linux"
+import textsys_coretext "vendor:veneer/textsys/coretext"
+import textsys_directwrite "vendor:veneer/textsys/directwrite"
+
+private const []const char8 USAGE = "usage: view page.html [width height] [--frames N] [--png out.png] [--lodpi] [--no-scripts] [-v]"
+
+// Seconds between mtime polls.
+private const f64 POLL_EVERY = 0.25
+
+i32 main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    when #OS == #DARWIN:
+        textsys_coretext.CoreText ts = textsys_coretext.create()
+        i32 r = run_viewer(&ts, args)
+        textsys_coretext.destroy(&ts)
+        return r
+    else when #OS == #WINDOWS:
+        textsys_directwrite.DirectWrite ts = textsys_directwrite.create()
+        i32 r = run_viewer(&ts, args)
+        textsys_directwrite.destroy(&ts)
+        return r
+    else:
+        textsys_linux.LinuxText ts = textsys_linux.create()
+        i32 r = run_viewer(&ts, args)
+        textsys_linux.destroy(&ts)
+        return r
+
+// The command line.
+private type Args:
+    []const char8 path
+    i32 width
+    i32 height
+    // -1: run until the window is closed.
+    i64 frames
+    // "": no PNG.
+    []const char8 png
+    bool hidpi
+    // Run no scripts (scripting off: `<noscript>` renders).
+    bool no_scripts
+    // Print form submissions and validation reports.
+    bool verbose
+
+// The viewer's state.
+private type Viewer:
+    Args a
+    veneer.Options opts
+    // The live page (it owns the document and its arenas); never moved.
+    live.Page page
+    bool has_doc
+    // The script runtimes handed to every page (empty: scripting off), and the
+    // runtimes themselves (never moved while a page runs).
+    ref []script.Runtime runtimes
+    js_runtime.JsRuntime js
+    dados_runtime.DadosRuntime dados
+    // The last mouse position given to the page, and whether the cursor was
+    // over the window.
+    // This frame's window input (raylib_backend.poll_input).
+    raylib_backend.InputState input
+    // Per-paint scratch (the painter's arrays), reset after every paint.
+    arena.Arena paint_mem
+    // Clipboard, window focus, cursor, submissions (forms_host.dado).
+    FormsHost forms
+    // The file's bytes (heap), kept for rebuilds on resize.
+    ref []char8 html
+    // veneer.diagnostics_text of the page's document (heap).
+    ref []char8 report
+    i64 mtime
+    f64 last_poll
+    // The viewport, CSS px.
+    f32 vw
+    f32 vh
+    // The viewport's scroll, kept across a reload (the page owns it otherwise).
+    f32 scroll_y
+    bool overlay
+    bool dirty
+    // The overlay's font handle (-1 until first used) and line metrics.
+    i32 font
+    f32 ascent
+    f32 line_h
+
+private !Args parse_args([]const []const char8 args):
+    Args a
+    a.width = 1024
+    a.height = 768
+    a.frames = -1
+    a.png = ""
+    a.hidpi = true
+    i32 pos = 0
+    i64 i = 1
+    for i < #len(args):
+        []const char8 s = args[i]
+        if s == "--frames" || s == "--png":
+            if i + 1 >= #len(args):
+                fail 2
+            if s == "--frames":
+                try a.frames = parse.to_i64(args[i + 1]) else:
+                    fail 2
+            else:
+                a.png = args[i + 1]
+            i += 2
+            continue
+        if s == "--hidpi" || s == "--lodpi":
+            a.hidpi = s == "--hidpi"
+            i += 1
+            continue
+        if s == "--no-scripts":
+            a.no_scripts = true
+            i += 1
+            continue
+        if s == "-v" || s == "--verbose":
+            a.verbose = true
+            i += 1
+            continue
+        if pos == 0:
+            a.path = s
+        else if pos == 1 || pos == 2:
+            i64 n = 0
+            try n = parse.to_i64(s) else:
+                fail 2
+            if n < 1 || n > 16384:
+                fail 2
+            if pos == 1:
+                a.width = i32(n)
+            else:
+                a.height = i32(n)
+        else:
+            fail 2
+        pos += 1
+        i += 1
+    if pos == 0:
+        fail 2
+    return a
+
+// Run the viewer with text system `ts`; answers the exit status.
+private i32 run_viewer(^text.TextSystem ts, []const []const char8 args):
+    try Args a = parse_args(args) else:
+        fmt.println(USAGE)
+        return 2
+    ref Viewer v = #new(Viewer)
+    defer #delete(v)
+    v^.a = a
+    v^.opts = veneer.default_options()
+    // Images: relative and file:// URLs against the page's directory (live
+    // uses the page's directory as the base).
+    v^.opts.loader = resources.file_loader_ref()
+    // `pattern` works whether or not the page runs JavaScript (FORMS.md).
+    js_runtime.install_pattern_matcher()
+    make_runtimes(v)
+    v^.paint_mem = arena.over(#default)
+    v^.font = -1
+    v^.dirty = true
+    v^.input = raylib_backend.input_state()
+
+    raylib_backend.Options bo = raylib_backend.default_options()
+    // Device scale: the window's render size over its screen size.
+    bo.scale = 0.0
+    // The viewer presents (`present`) every frame itself, painted or not.
+    bo.present = false
+    raylib_backend.RaylibBackend b = raylib_backend.create(bo, ts)
+    raylib.config_flags flags = raylib.config_flags.WINDOW_RESIZABLE
+    if a.hidpi:
+        flags = flags | raylib.config_flags.WINDOW_HIGHDPI
+    raylib.SetConfigFlags(flags)
+    ref []char8 title = #format("view: ", a.path)
+    []const char8 ts_title = title
+    b.init_window(a.width, a.height, ts_title)
+    #delete(title)
+    raylib.SetTargetFPS(60)
+    raylib_backend.keep_escape()
+    forms_host_init(&v^.forms)
+    v^.vw = f32(a.width)
+    v^.vh = f32(a.height)
+    _ = sync_size(v, &b)
+    _ = reload(v, ts)
+    v^.last_poll = raylib.GetTime()
+
+    i64 frame = 0
+    for !raylib.WindowShouldClose():
+        if sync_size(v, &b):
+            rebuild(v, ts, false)
+        f64 now = raylib.GetTime()
+        if now - v^.last_poll >= POLL_EVERY:
+            v^.last_poll = now
+            i64 mt = v^.mtime
+            try mt = fs.mtime(v^.a.path) else:
+                mt = v^.mtime
+            if mt != v^.mtime:
+                _ = reload(v, ts)
+        handle_input(v)
+        page_frame(v, ts, now)
+        // ── partial repaint (backend-perf): with the overlay off, only the
+        // page's damage is painted, over the last frame (a host change —
+        // resize, reload, F1 — repaints it all); a frame with nothing new is
+        // neither painted nor presented.
+        if v^.overlay || !v^.has_doc:
+            if v^.dirty:
+                draw(v, &b, ts)
+                v^.dirty = false
+            present(&b)
+        else:
+            if v^.dirty:
+                veneer.invalidate_all(&v^.page.doc)
+                v^.dirty = false
+            if raylib_live.repaint(&v^.page, &b, base.WHITE, &v^.paint_mem):
+                present(&b)
+            else:
+                raylib_live.idle()
+        frame += 1
+        if a.frames >= 0 && frame >= a.frames:
+            break
+
+    i32 status = 0
+    if #len(a.png) > 0:
+        if b.save_png(a.png):
+            fmt.println("view: wrote ", a.png)
+        else:
+            fmt.println("view: cannot write ", a.png)
+            status = 1
+    b.shutdown()
+    if v^.has_doc:
+        live.close(&v^.page)
+    arena.destroy(&v^.paint_mem)
+    if v^.html != nil:
+        #delete(v^.html)
+    #delete(v^.report)
+    raylib_backend.input_free(&v^.input)
+    end_runtimes(v)
+    return status
+
+// The script runtimes every page of this viewer runs with: JavaScript, and
+// DadoScript with an empty registry — `view` is a generic tool built without
+// any application's .dados classes, so a page's `text/dados` tags get SCR0101
+// naming the class to register (an application embedding Veneer passes its
+// own registry, generated by script/dados/gen/gen_registry.py).
+private void make_runtimes(^Viewer v):
+    if v^.a.no_scripts:
+        return
+    v^.js = js_runtime.JsRuntime()
+    v^.runtimes = #append(v^.runtimes, v^.js)
+    ref [][]const char8 names
+    v^.dados = dados_runtime.create(dados_runtime.registry(no_classes, names))
+    v^.runtimes = #append(v^.runtimes, v^.dados)
+    return
+
+// The DadoScript registry of a viewer built with no application classes.
+private !i64 no_classes(VM vm, []const char8 src, ^i32 stage):
+    fail dados_runtime.NOT_REGISTERED
+
+// Frees what make_runtimes made (each runtime's `end` ran in live.close).
+private void end_runtimes(^Viewer v):
+    // Each runtime's `end` ran in live.close; nothing else is held.
+    #delete(v^.runtimes)
+
+// Read the file again and rebuild; false (keeping the old document) when it
+// cannot be read.
+private bool reload(^Viewer v, ^text.TextSystem ts):
+    try ref []char8 html = fs.read_file(v.a.path) else:
+        fmt.println("view: cannot read ", v.a.path)
+        i64 mt = 0
+        try mt = fs.mtime(v.a.path) else:
+            mt = 0
+        v.mtime = mt
+        return false
+    i64 mt = 0
+    try mt = fs.mtime(v.a.path) else:
+        mt = 0
+    v.mtime = mt
+    if v.html != nil:
+        #delete(v.html)
+    v.html = html
+    rebuild(v, ts, true)
+    return true
+
+// Open `v.html` as a live page for the current viewport (`full`: the file
+// changed, so the page is opened again and its scripts run again; else only
+// the viewport changed) and print the diagnostics (all of them when `full`,
+// else a one-line summary).
+private void rebuild(^Viewer v, ^text.TextSystem ts, bool full):
+    if v^.html == nil:
+        return
+    v^.opts.style.env.viewport_width = v^.vw
+    v^.opts.style.env.viewport_height = v^.vh
+    base.Size size = base.Size(v^.vw, v^.vh)
+    if full || !v^.has_doc:
+        if v^.has_doc:
+            v^.scroll_y = live.scroll_position(&v^.page).y
+            live.close(&v^.page)
+            v^.has_doc = false
+        []const char8 h = v^.html
+        ([]const char8 dir, []const char8 file) = path.split(v^.a.path)
+        try live.open(&v^.page, h, dir, file, &v^.opts, ts, v^.runtimes[:], size) else:
+            fmt.println("view: cannot parse ", v^.a.path)
+            return
+        v^.has_doc = true
+        live.set_scroll(&v^.page, base.Point(0.0, v^.scroll_y))
+        // Already part of the full report below.
+        ref []char8 seen = live.take_new_diagnostics(&v^.page, false)
+        #delete(seen)
+    else:
+        live.resize(&v^.page, ts, size)
+    refresh_report(v)
+    v^.dirty = true
+    if full:
+        fmt.println("view: loaded ", v^.a.path, " at ", i32(v^.vw), "x", i32(v^.vh), " (scripts ", "on" if v^.page.scripting else "off", ")")
+        []const char8 r = v^.report
+        fmt.println(r)
+    else:
+        fmt.println("view: viewport ", i32(v^.vw), "x", i32(v^.vh))
+
+// The overlay's text: every diagnostic of the page as it is now.
+private void refresh_report(^Viewer v):
+    #delete(v^.report)
+    if v^.has_doc:
+        v^.report = veneer.diagnostics_text(&v^.page.doc, false)
+
+// One turn of the page's event loop at `now` (seconds): input was queued by
+// handle_input; scripts' timers run; a change repaints.
+private void page_frame(^Viewer v, ^text.TextSystem ts, f64 now):
+    if !v^.has_doc:
+        return
+    forms_host_focus(&v^.forms, &v^.page, v^.input.frame.focused)
+    _ = live.frame(&v^.page, ts, now * 1000.0, forms_host_clipboard())
+    forms_host_after(&v^.forms, &v^.page, &v^.input, v^.a.verbose)
+    ref []char8 fresh = live.take_new_diagnostics(&v^.page, false)
+    if #len(fresh) > 0:
+        []const char8 t = fresh
+        fmt.println(t)
+    #delete(fresh)
+    // (backend-perf) The page's own changes are repainted by
+    // raylib_live.repaint; only the overlay repaints whole.
+    if v^.page.needs_paint && v^.overlay:
+        v^.page.needs_paint = false
+        v^.dirty = true
+        refresh_report(v)
+
+// Bring the viewport and the backend's frame to the window's size; true when
+// the viewport changed.
+private bool sync_size(^Viewer v, ^raylib_backend.RaylibBackend b):
+    i32 sw = raylib.GetScreenWidth()
+    i32 sh = raylib.GetScreenHeight()
+    if sw <= 0 || sh <= 0:
+        return false
+    if b.resize(sw, sh):
+        v.dirty = true
+    if f32(sw) == v.vw && f32(sh) == v.vh:
+        return false
+    v.vw = f32(sw)
+    v.vh = f32(sh)
+    return true
+
+private bool pressed(raylib.key k):
+    return raylib_backend.key_pressed(k)
+
+// This frame's input (raylib_backend.poll_input): F1, and everything else
+// queued for `live.frame` (the page scrolls itself: wheel, keys, scrollbars).
+private void handle_input(^Viewer v):
+    raylib_backend.poll_input(&v.input)
+    bool field_keys = v.has_doc && live.wants_keyboard(&v.page)
+    if !field_keys && raylib.IsKeyPressed(raylib.key.F1):
+        v.overlay = !v.overlay
+        if v.overlay:
+            refresh_report(v)
+        v.dirty = true
+    if v.has_doc:
+        raylib_live.feed(&v.page, &v.input.frame)
+
+// Paint the page (and the overlay) into the backend's frame.
+private void draw(^Viewer v, ^raylib_backend.RaylibBackend b, ^text.TextSystem ts):
+    b.begin_frame(base.WHITE)
+    if v.has_doc:
+        using arena.allocator(&v.paint_mem):
+            veneer.paint_view(&v.page.doc, b)
+        arena.reset(&v.paint_mem)
+    if v.overlay:
+        draw_overlay(v, b, ts)
+    b.end_frame()
+
+// Show the last finished frame in the window.
+private void present(^raylib_backend.RaylibBackend b):
+    raylib.BeginDrawing()
+    raylib.ClearBackground(raylib.Color(255, 255, 255, 255))
+    if b.has_frame:
+        raylib.BeginBlendMode(raylib.blend_mode.ALPHA_PREMULTIPLY)
+        f32 w = f32(b.width)
+        f32 h = f32(b.height)
+        raylib.Rectangle src = raylib.Rectangle(0.0, 0.0, w, 0.0 - h if b.opt.layer_flip else h)
+        raylib.Rectangle dst = raylib.Rectangle(0.0, 0.0, f32(raylib.GetScreenWidth()), f32(raylib.GetScreenHeight()))
+        raylib.DrawTexturePro(b.frame.texture, src, dst, raylib.Vector2(0.0, 0.0), 0.0, raylib.Color(255, 255, 255, 255))
+        raylib.EndBlendMode()
+    raylib.EndDrawing()
+
+// The diagnostics in a translucent panel, one shaped line each, as many as fit.
+private void draw_overlay(^Viewer v, ^raylib_backend.RaylibBackend b, ^text.TextSystem ts):
+    if v.font < 0:
+        [2][]const char8 fams = ["monospace", "sans-serif"]
+        text.FontRequest rq = text.FontRequest(12.0, 400.0, text.FontStyle.Normal, 14.0, 100.0)
+        v.font = ts.font(fams[:], rq)
+        text.FontMetrics m = ts.metrics(v.font)
+        v.ascent = m.ascent
+        v.line_h = m.ascent + m.descent + m.line_gap
+        if v.line_h < 1.0:
+            v.line_h = 15.0
+    f32 margin = 12.0
+    f32 pad = 8.0
+    base.Rect panel = base.Rect(margin, margin, v.vw - 2.0 * margin, v.vh - 2.0 * margin)
+    if base.is_empty(panel):
+        return
+    b.fill_rect(panel, base.rgba8(0, 0, 0, 200))
+    b.push_clip(panel)
+    f32 y = panel.y + pad + v.ascent
+    f32 bottom = panel.y + panel.h - pad
+    []const char8 all = "no document"
+    if v.report != nil:
+        all = v.report
+    if #len(all) == 0:
+        all = "no diagnostics"
+    strings.Splitter it = strings.splitter(all, "\n")
+    []const char8 line
+    for strings.split_next(&it, &line):
+        if y > bottom:
+            break
+        draw_line(b, ts, v.font, line, base.Point(panel.x + pad, y))
+        y += v.line_h
+    b.pop_clip()
+
+private void draw_line(^raylib_backend.RaylibBackend b, ^text.TextSystem ts, i32 font, []const char8 s, base.Point origin):
+    if #len(s) == 0:
+        return
+    text.ShapeOptions o
+    text.GlyphRun run
+    ts.shape(font, s, o, &run)
+    ref []text.PlacedGlyph placed
+    f32 pen = 0.0
+    for g in run.glyphs:
+        placed = #append(placed, text.PlacedGlyph(g.font, g.id, pen + g.x_offset, g.y_offset))
+        pen += g.advance
+    b.draw_glyphs(placed[:], origin, base.rgba8(235, 235, 235, 255))
+    #delete(placed)
+    #delete(run.glyphs)

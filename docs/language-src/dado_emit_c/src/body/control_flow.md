@@ -14,6 +14,26 @@
 //@ deferred statement may **not** be is anything that leaves the scope it is
 //@ unwinding — a `return`, a `break`, a `continue`, another `defer`.
 //@
+//@ Several statements are deferred together with `defer:` over an indented
+//@ suite. Its lines run in the order they are written, as one deferred
+//@ unit that takes its place among the scope's other defers like a single
+//@ `defer` does, and each line is held to what a single `defer` takes:
+//@
+//@ ```dado
+//@ package doc_sample
+//@
+//@ public i64 total(i64 n):
+//@     ref []i64 sizes = #make([]i64, 0)
+//@     ref []i64 seen = #make([]i64, 0)
+//@     defer:
+//@         #delete(sizes)
+//@         #delete(seen)
+//@     for i in 0..<n:
+//@         sizes = #append(sizes, i)
+//@         seen = #append(seen, i)
+//@     return #len(sizes) + #len(seen)
+//@ ```
+//@
 //@ An exit that leaves several scopes leaves them **one at a time**,
 //@ innermost first: each scope's deferred statements, then the allocator
 //@ and the script sinks its `using` displaced put back, then the next

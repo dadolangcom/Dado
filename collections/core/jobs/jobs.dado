@@ -59,6 +59,17 @@
 // across workers; **a map or any other structure a job shares with another
 // thread is not synchronised** and needs a `core:threads` mutex.
 //
+// **Every thread that runs jobs holds a seat**, and a seat is an arena and a
+// `JobArgs.worker`. A worker thread's seat is its index. A thread that calls
+// `submit`, `parallel_for` or `wait` claims a free seat for the call — 0
+// first, then those above `nworkers` — and gives it back on return, so two
+// producer threads never share an arena; a call made from inside a job keeps
+// the seat its thread already holds. When every seat is taken, a caller
+// yields until one is free. Nothing rewinds a seat's arena while jobs run: a
+// job run nested inside another on the same thread allocates above the outer
+// job's allocations and leaves them alone, and `reset_scratch` is the one
+// rewind.
+//
 // **Tier W H.** The pooled engine runs wherever `core:threads` does: Linux,
 // macOS, the BSDs, Windows, and a web module built with `--web-threads`. A
 // single-threaded web module has no thread to start, so there `start` runs
@@ -116,8 +127,9 @@ import "core:mem/arena"
 
 #static_assert(#OS != #NONE, "core:jobs needs core:threads for its pool, and a #NONE target has no second thread")
 
-// The most participants one scheduler has: the calling thread and up to 63
-// worker threads. `start` clamps `nthreads` to `MAX_WORKERS - 1`.
+// The most seats one scheduler has: its worker threads and the calling
+// threads running its jobs at once. `start` clamps `nthreads` to
+// `MAX_WORKERS - 1`, so seat 0 is always a caller's.
 const i32 MAX_WORKERS = 64
 
 // The job ring's capacity. A submission into a full ring runs on the
@@ -128,9 +140,12 @@ const i32 QCAP = 8192
 // once before a submission runs inline.
 const i32 HCAP = 8192
 
-// What a job sees. `scratch` is this worker's private arena — `using
-// ja.scratch:` or an explicit argument (see the contract above). `begin`/`end` are the sub-range for a
-// `parallel_for` chunk; a plain `submit` gets [0, 0).
+// What a job sees. `worker` is this thread's seat (1..nworkers for a worker
+// thread, 0 or above `nworkers` for a calling thread), below `MAX_WORKERS` and
+// held by no other thread running jobs at the same time. `scratch` is that
+// seat's private arena — `using ja.scratch:` or an explicit argument (see the
+// contract above). `begin`/`end` are the sub-range for a `parallel_for` chunk;
+// a plain `submit` gets [0, 0).
 type JobArgs:
     i32       worker,
     (mem.Proc proc, rawptr data) scratch,
@@ -144,11 +159,21 @@ type JobArgs:
 type JobFn: void(^JobArgs)
 
 // A completion token. Serial handles are always done; a pooled handle names a
-// batch-counter slot. Block-and-help with `wait`; a job's result comes back
-// through a channel (see the header).
+// batch-counter slot and the generation of that slot it was handed out in,
+// so a handle whose batch finished long ago, its slot since reused, is
+// refused rather than waiting on a batch it never named. Block-and-help with
+// `wait`; a job's result comes back through a channel (see the header).
 distinct type Handle: i32
 
 private const i32 SERIAL_DONE = -1
+
+// A pooled handle is `generation << SLOT_BITS | slot`: the slot in the low
+// bits (`HCAP` is `1 << SLOT_BITS`) and the generation, 1 to `GEN_LIMIT - 1`,
+// above them, so every pooled handle is positive. A slot's generation steps
+// each time it is claimed and wraps after `GEN_LIMIT - 1` claims, so a handle
+// kept that long could name a live batch again.
+private const i32 SLOT_BITS = 13
+private const i32 GEN_LIMIT = 262144
 
 // `alloc_batch` found no free slot in the whole ring. Not a `Handle` and never
 // converted to one: a caller that gets this runs its work inline and answers
@@ -178,6 +203,22 @@ private type WCtxPtr: ^WCtx
 
 private type SchedPtr: ^Scheduler
 
+// The seat a call runs jobs in, and whether the call claimed it and recorded
+// it in this thread's seat stack.
+private type Seat:
+    i32  index,
+    bool claimed,
+    bool recorded,
+
+// The seats this thread holds, one per scheduler, outermost first, so a call
+// from inside a job finds the seat its thread already holds. A thread nested
+// in more schedulers than this still gets a seat, unrecorded.
+private const i32 SEAT_DEPTH = 8
+
+private @thread_local [SEAT_DEPTH]rawptr t_scheds
+private @thread_local [SEAT_DEPTH]i32    t_seats
+private @thread_local i32                t_depth
+
 // The scheduler, owned by the caller: a package variable, since the inline
 // rings make it too big for the stack. Functions take `^Scheduler`. Its zero
 // value is stopped; `start` starts it.
@@ -194,9 +235,13 @@ type Scheduler:
     // batch counters, atomic; a ring indexed by hnext
     [HCAP]i32 counters,
     i32       hnext,
-    // workers 0..nworkers (0 is the main thread, which helps during wait)
+    // each slot's generation, stepped when it is claimed; atomic
+    [HCAP]i32 gens,
+    // worker threads 1..nworkers; every seat's arena
     [MAX_WORKERS]threads.Thread wthreads,
     [MAX_WORKERS]arena.Arena warenas,
+    // atomic: 1 while a calling thread holds the seat
+    [MAX_WORKERS]i32         seated,
     bool                     started,
     // each worker's identity, which its thread reads from here
     [MAX_WORKERS]WCtx        wctx,
@@ -204,9 +249,9 @@ type Scheduler:
 // ── lifecycle ────────────────────────────────────────────────────────────────
 
 // Starts the scheduler with `nthreads` worker threads (0 is the serial
-// engine, every job inline). Worker indices run 1..nthreads; index 0 is the
-// main thread, which runs jobs while it waits. Per-participant scratch arenas
-// 0..nthreads are created here, on `#default` (see the header). Answers false
+// engine, every job inline). Worker indices run 1..nthreads; the other seats
+// are the calling threads', which run jobs while they wait. Every seat's
+// scratch arena is created here, on `#default` (see the header). Answers false
 // if a thread or primitive could not be created, having stopped whatever it
 // did start. A single-threaded web module starts no thread, so there it
 // starts the serial engine and answers true; so does any web build that
@@ -227,9 +272,9 @@ bool start(^Scheduler s, i32 nthreads):
     s.hnext = 0
     s.running = 1
 
-    // arenas for participants 0..nt
-    for i in 0..=nt:
+    for i in 0..<MAX_WORKERS:
         s.warenas[i] = arena.over(#default)
+        s.seated[i] = 0
 
     if nt == 0:
         s.started = true
@@ -241,7 +286,7 @@ bool start(^Scheduler s, i32 nthreads):
     if s.mtx == nil || s.cv == nil:
         threads.mutex_free(s.mtx)
         threads.cond_free(s.cv)
-        for i in 0..=nt:
+        for i in 0..<MAX_WORKERS:
             arena.destroy(&s.warenas[i])
         return false
 
@@ -253,8 +298,6 @@ bool start(^Scheduler s, i32 nthreads):
         s.wthreads[i] = threads.try_spawn(worker_main, rawptr(&s.wctx[i]))
 
         if s.wthreads[i] == nil:
-            for k in i..=nt:
-                arena.destroy(&s.warenas[k])
             s.nworkers = i - 1
             s.started = true
 
@@ -299,16 +342,15 @@ void stop(^Scheduler s):
         threads.mutex_free(s.mtx)
         threads.cond_free(s.cv)
 
-    for i in 0..=s.nworkers:
+    for i in 0..<MAX_WORKERS:
         arena.destroy(&s.warenas[i])
 
     s.started = false
 
-// Resets every participant's scratch arena, taking back everything jobs
-// allocated there; `app:app` calls it once a frame. Call it only while no job
-// runs.
+// Resets every seat's scratch arena, taking back everything jobs allocated
+// there; `app:app` calls it once a frame. Call it only while no job runs.
 void reset_scratch(^Scheduler s):
-    for i in 0..=s.nworkers:
+    for i in 0..<MAX_WORKERS:
         arena.reset(&s.warenas[i])
 
 // ── the surface ──────────────────────────────────────────────────────────────
@@ -316,8 +358,14 @@ void reset_scratch(^Scheduler s):
 // Submits one job. The serial engine runs it now, on this thread; the pooled
 // one queues it, and `wait` on the handle returns once it has run.
 Handle submit(^Scheduler s, JobFn fn, rawptr data):
+    Seat seat = sit(s)
+    Handle h = submit_in(s, seat.index, fn, data)
+    stand(s, seat)
+    return h
+
+private Handle submit_in(^Scheduler s, i32 idx, JobFn fn, rawptr data):
     if s.nworkers == 0:
-        run_inline(s, fn, data, 0, 0)
+        run_inline(s, idx, fn, data, 0, 0)
         return Handle(SERIAL_DONE)
 
     i32 batch = alloc_batch(s, 1)
@@ -327,11 +375,11 @@ Handle submit(^Scheduler s, JobFn fn, rawptr data):
     // ring over — and the handle it answers with is the one that is already
     // done, because it is.
     if batch == NO_BATCH:
-        run_inline(s, fn, data, 0, 0)
+        run_inline(s, idx, fn, data, 0, 0)
         return Handle(SERIAL_DONE)
 
-    push(s, (fn, data, 0, 0, batch))
-    return Handle(batch)
+    push(s, idx, (fn, data, 0, 0, batch))
+    return Handle((#atomic_load(&s.gens[batch], #RELAXED) << SLOT_BITS) | batch)
 
 // Submits `fn` to run after `dep` has finished. It waits for `dep` on this
 // thread (running other jobs meanwhile) and then submits.
@@ -342,7 +390,8 @@ Handle submit_after(^Scheduler s, JobFn fn, rawptr data, Handle dep):
 // Runs `fn` over [0, n) in chunks of `grain` indices (1 when `grain` is
 // below 1), each chunk a job with its range in `JobArgs.begin` and `end`, and
 // returns once every chunk has run. It needs no handle: the return is the
-// barrier.
+// barrier. Any `n` and `grain` an `i32` holds are taken: the chunk count is
+// at most `n`, and no chunk's end passes `n`.
 void parallel_for(^Scheduler s, i32 n, i32 grain, JobFn fn, rawptr data):
     if n <= 0:
         return
@@ -352,58 +401,115 @@ void parallel_for(^Scheduler s, i32 n, i32 grain, JobFn fn, rawptr data):
     if g <= 0:
         g = 1
 
+    Seat seat = sit(s)
+    parallel_for_in(s, seat.index, n, g, fn, data)
+    stand(s, seat)
+
+private void parallel_for_in(^Scheduler s, i32 idx, i32 n, i32 g, JobFn fn, rawptr data):
     if s.nworkers == 0:
-        chunks_inline(s, n, g, fn, data)
+        chunks_inline(s, idx, n, g, fn, data)
         return
 
-    i32 nch = (n + g - 1) / g
+    i32 nch = i32((i64(n) + i64(g) - 1) / i64(g))
     i32 batch = alloc_batch(s, nch)
 
     // No slot to count this batch down in, so it is run on this thread — which
     // is also the barrier this function promises, reached the short way.
     if batch == NO_BATCH:
-        chunks_inline(s, n, g, fn, data)
+        chunks_inline(s, idx, n, g, fn, data)
         return
 
     i32 i = 0
 
     for i < n:
-        i32 e = i + g
-
-        if e > n:
-            e = n
-
-        push(s, (fn, data, i, e, batch))
+        i32 e = chunk_end(i, n, g)
+        push(s, idx, (fn, data, i, e, batch))
         i = e
 
-    join_batch(s, batch)
+    join_batch(s, idx, batch)
 
 // Waits for a handle's job to finish, running other queued jobs on this
-// thread meanwhile, so a thread at the barrier stays useful.
+// thread meanwhile, so a thread at the barrier stays useful. A stale handle,
+// whose slot has been claimed again since, returns at once: its job finished
+// before the slot could be reused. So does a value no `submit` answered.
 void wait(^Scheduler s, Handle h):
-    if s.nworkers == 0 || i32(h) == SERIAL_DONE:
+    i32 raw = i32(h)
+    if s.nworkers == 0 || raw <= 0:
         return
 
-    join_batch(s, i32(h))
+    i32 slot = raw & (HCAP - 1)
+    i32 gen = raw >> SLOT_BITS
+    Seat seat = sit(s)
+    for #atomic_load(&s.gens[slot], #ACQUIRE) == gen && #atomic_load(&s.counters[slot], #ACQUIRE) > 0:
+        try Job j = try_pop(s) else:
+            threads.yield()
+            continue
+        run_job(s, j, seat.index)
+    stand(s, seat)
 
 // ── internals ────────────────────────────────────────────────────────────────
 
-private void run_inline(^Scheduler s, JobFn fn, rawptr data, i32 begin, i32 end):
-    JobArgs ja = (0, arena.allocator(&s.warenas[0]), begin, end, data)
+// This thread's seat in `s`: the one an enclosing call or worker loop on this
+// thread already holds, or a free one claimed for this call. `stand` gives
+// back what `sit` claimed; the two pair like a scope.
+private Seat sit(^Scheduler s):
+    for d in 0..<t_depth:
+        if t_scheds[d] == rawptr(s):
+            return (t_seats[d], false, false)
+
+    i32 idx = take_seat(s)
+
+    if t_depth >= SEAT_DEPTH:
+        return (idx, true, false)
+
+    t_scheds[t_depth] = rawptr(s)
+    t_seats[t_depth] = idx
+    t_depth = t_depth + 1
+    return (idx, true, true)
+
+private void stand(^Scheduler s, Seat seat):
+    if seat.recorded:
+        t_depth = t_depth - 1
+
+    if seat.claimed:
+        #atomic_store(&s.seated[seat.index], 0, #RELEASE)
+
+// A free caller's seat: 0, else one above `nworkers`. The compare-exchange's
+// acquire pairs with `stand`'s release, so a seat's arena passes from one
+// thread to the next in order.
+private i32 take_seat(^Scheduler s):
+    for:
+        i32 i = 0
+        for i < MAX_WORKERS:
+            (i32 _, bool claimed) = #atomic_compare_exchange(&s.seated[i], 0, 1, false, #ACQUIRE, #RELAXED)
+            if claimed:
+                return i
+            if i == 0:
+                i = s.nworkers + 1
+            else:
+                i = i + 1
+        threads.yield()
+
+    return 0 // unreachable: the loop only exits via the return above
+
+// The end of the chunk that starts at `i`, without passing `n` or overflowing.
+private i32 chunk_end(i32 i, i32 n, i32 g):
+    if g >= n - i:
+        return n
+    return i + g
+
+private void run_inline(^Scheduler s, i32 idx, JobFn fn, rawptr data, i32 begin, i32 end):
+    JobArgs ja = (idx, arena.allocator(&s.warenas[idx]), begin, end, data)
     fn(&ja)
 
 // Every chunk of [0, n), on this thread. The serial engine's whole loop, and
 // also what a pooled engine falls back to when it has no batch counter to spend
 // — hoisted so the two are one piece of code rather than two that agree today.
-private void chunks_inline(^Scheduler s, i32 n, i32 g, JobFn fn, rawptr data):
+private void chunks_inline(^Scheduler s, i32 idx, i32 n, i32 g, JobFn fn, rawptr data):
     i32 i = 0
     for i < n:
-        i32 e = i + g
-
-        if e > n:
-            e = n
-
-        run_inline(s, fn, data, i, e)
+        i32 e = chunk_end(i, n, g)
+        run_inline(s, idx, fn, data, i, e)
         i = e
 
     return
@@ -462,20 +568,32 @@ private i32 alloc_batch(^Scheduler s, i32 count):
 
         (i32 _, bool claimed) = #atomic_compare_exchange(&s.counters[slot], 0, count, false, #ACQ_REL, #ACQUIRE)
         if claimed:
+            step_generation(s, slot)
             return slot
 
         tries = tries + 1
 
     return NO_BATCH
 
+// A claimed slot's next generation, which the handles of its new batch carry.
+// Only the claimer writes it, and before any job of the batch is queued, so
+// the slot cannot be freed and claimed again meanwhile. The release pairs
+// with `wait`'s acquire: a waiter that sees the step has also seen the old
+// batch finish, since the claim acquired its last decrement.
+private void step_generation(^Scheduler s, i32 slot):
+    i32 g = #atomic_load(&s.gens[slot], #RELAXED) + 1
+    if g >= GEN_LIMIT:
+        g = 1
+    #atomic_store(&s.gens[slot], g, #RELEASE)
+
 // Enqueue a job, or — if the ring is full — run it inline on the caller to keep
 // memory bounded (it still belongs to its batch, so the count stays right).
-private void push(^Scheduler s, Job job):
+private void push(^Scheduler s, i32 idx, Job job):
     threads.lock(s.mtx)
 
     if s.qcount >= QCAP:
         threads.unlock(s.mtx)
-        run_job(s, job, 0)
+        run_job(s, job, idx)
         return
 
     s.q[s.qtail] = job
@@ -502,18 +620,21 @@ private !Job try_pop(^Scheduler s):
 // chunk is finishing on another worker), so the waiting thread gives its time
 // slice to the one it waits on rather than spinning on the lock. This is the
 // cooperative barrier.
-private void join_batch(^Scheduler s, i32 batch):
+private void join_batch(^Scheduler s, i32 idx, i32 batch):
     for #atomic_load(&s.counters[batch], #ACQUIRE) > 0:
         try Job j = try_pop(s) else:
             threads.yield()
             continue
-        run_job(s, j, 0)
+        run_job(s, j, idx)
 
 // A worker thread: block for work, run it, repeat until drained and shut down.
 private rawptr worker_main(rawptr arg):
     WCtxPtr me = WCtxPtr(arg)
     ^Scheduler s = SchedPtr(me.sched)
     i32 idx = me.index
+    t_scheds[0] = me.sched
+    t_seats[0] = idx
+    t_depth = 1
 
     for:
         threads.lock(s.mtx)
@@ -523,6 +644,7 @@ private rawptr worker_main(rawptr arg):
 
         if s.qcount == 0 && #atomic_load(&s.running, #ACQUIRE) == 0:
             threads.unlock(s.mtx)
+            t_depth = 0
             return nil
 
         Job j = s.q[s.qhead]

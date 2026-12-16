@@ -1,0 +1,967 @@
+package layout
+
+// Inline formatting contexts, part 2: line breaking and line boxes
+// (CSS 2.1 §9.4.2, §10.8; CSS Text 3 §4–§8; Overflow 4 text-overflow).
+//
+// Greedy line breaking over the pieces (inline_items.dado): a line takes
+// pieces while they fit (a piece's trailing collapsible/hanging spaces do
+// not count), and breaks at the last opportunity when one does not. With no
+// opportunity on the line, overflow-wrap: anywhere / break-word (and
+// word-break: break-word) break the overflowing piece at a grapheme cluster
+// boundary (an emergency break); otherwise the line overflows. Then, per
+// line: phase II white space (leading collapsible spaces removed, trailing
+// ones removed or hung), a hyphen shown at a soft hyphen break,
+// text-overflow, vertical alignment (§10.8.1 half-leading model with the
+// strut), text-align / text-align-last / justification, and the fragments.
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/unicode"
+import "vendor:veneer/css/computed"
+
+// What laying out an inline formatting context answers.
+type InlineResult:
+    f32 height
+    // Line boxes that are not empty (CSS 2.1 §9.4.2: empty ones have zero height and do not count).
+    i32 lines
+    // Relative to the container's border-box top, or NO_BASELINE.
+    f32 first_baseline
+    f32 last_baseline
+
+// An inline-level box on the line being built. Index 0 is the root inline box.
+private type LBox:
+    i32 box
+    i32 style
+    i32 parent
+    bool atomic
+    bool has_start
+    bool has_end
+    // The content area above/below the baseline (font ascent/descent).
+    f32 a
+    f32 d
+    // A' and D' (CSS 2.1 §10.8.1: with half-leading); for an atomic, its margin box above/below its baseline.
+    f32 ah
+    f32 dh
+    // Baseline: relative to its alignment root's, then (after alignment) to the root's.
+    f32 base
+    // The nearest top/bottom-aligned ancestor-or-self (0 = the line).
+    i32 aroot
+    // Border-box start and end on the line.
+    f32 x0
+    f32 x1
+    f32 rel_x
+    f32 rel_y
+    i32 frag
+    i32 item
+
+private enum u8 EntryKind: (
+    Open = 0,
+    Close = 1,
+    Text = 2,
+    Atomic = 3,
+    Oof = 4,
+    Ellipsis = 5,
+    Tab = 6,
+    Dropped = 7,
+)
+
+// One thing on the line being built, in order.
+private type Entry:
+    EntryKind kind
+    i32 lbox
+    i32 item
+    i32 begin
+    i32 end
+    f32 x
+    f32 w
+    bool hyphen
+    i32 seps
+    i32 clusters
+    f32 trail
+    i32 trail_bytes
+    i32 trail_seps
+    // Justification: extra word-spacing per separator, extra letter-spacing per cluster.
+    f32 extra_ws
+    f32 extra_ls
+
+// A laid-out atomic inline (per item).
+private type Atom:
+    BlockResult r
+    // Margin-box width and height, and its baseline from the margin-box top.
+    f32 w
+    f32 h
+    f32 base
+
+// A static position waiting for its out-of-flow box.
+private type OofPos:
+    i32 box
+    f32 x
+    f32 y
+    // The line box's height (0 for an empty line).
+    f32 h
+
+// The state of laying out one inline formatting context.
+private type LineCtx:
+    i32 box
+    i32 frag
+    i32 style
+    f32 cw
+    f32 ox
+    f32 oy
+    Ifc f
+    ref []Piece w
+    ref []Atom atoms
+    ref []i32 open_items
+    ref []LBox lb
+    ref []i32 stack
+    ref []Entry en
+    ref []OofPos oofs
+    f32 y
+    i32 nlines
+    f32 first_bl
+    f32 last_bl
+    bool clips_x
+
+private const f32 EPS = 0.01
+
+// The start (margin, border + padding) of inline box `box` on the inline axis, 0 on a split side.
+private (f32 m, f32 bp) inline_edge(^Ctx c, i32 box, f32 cw, bool start):
+    Box b = c.out.boxes[box]
+    if start && (b.flags & BOX_NO_START) != 0:
+        return (0.0, 0.0)
+    if !start && (b.flags & BOX_NO_END) != 0:
+        return (0.0, 0.0)
+    base.Edges mg = margin_of(c, b.style, cw)
+    base.Edges bd = border_of(c, b.style)
+    base.Edges pd = padding_of(c, b.style, cw)
+    if start:
+        return (mg.left, bd.left + pd.left)
+    return (mg.right, bd.right + pd.right)
+
+// The width a tab advances to from line position `x` (Text 3 §4.2: tab
+// stops every tab-size, the next one if closer than half a space).
+private f32 tab_width(^Ctx c, Item it, f32 x):
+    computed.ComputedStyle s = st(c, it.style)
+    f32 space = advance(c, it.font, " ", item_options(c, it)) + letter_spacing_of(c, it.style) + word_spacing_of(c, it.style)
+    f32 ts = s.text.tab_size.value * space if s.text.tab_size.number else s.text.tab_size.value
+    if ts <= 0.0:
+        return 0.0
+    f32 stop = (f32(i32(x / ts)) + 1.0) * ts
+    if stop - x < space * 0.5:
+        stop += ts
+    return stop - x
+
+// The advance of a piece placed at line position `x`.
+private f32 piece_width(^Ctx c, ^LineCtx L, Piece p, f32 x):
+    Item it = c.items[p.item]
+    switch p.kind:
+        case PieceKind.Text:
+            return p.width
+        case PieceKind.Tab:
+            return tab_width(c, it, x)
+        case PieceKind.Open:
+            (f32 m, f32 bp) = inline_edge(c, it.box, L^.cw, true)
+            return m + bp
+        case PieceKind.Close:
+            (f32 m, f32 bp) = inline_edge(c, it.box, L^.cw, false)
+            return m + bp
+        case PieceKind.Atomic:
+            return L^.atoms[p.item - L^.f.item_begin].w
+        case PieceKind.Newline, PieceKind.Oof:
+            return 0.0
+        else:
+            return 0.0
+
+// Whether an overflowing word in `style` may be broken anywhere (Text 3 §5.5).
+private bool emergency_ok(^Ctx c, i32 style):
+    computed.ComputedStyle s = st(c, style)
+    return s.text.overflow_wrap != computed.OverflowWrap.Normal || s.text.word_break == computed.WordBreak.BreakWord
+
+// The hyphen shown at a soft hyphen break (Text 3 §5.4): U+002D, which every font has.
+const []const char8 HYPHEN_TEXT = "-"
+
+private f32 hyphen_width(^Ctx c, Item it):
+    return advance(c, it.font, HYPHEN_TEXT, item_options(c, it)) + letter_spacing_of(c, it.style)
+
+// The end of the longest grapheme-cluster prefix of `begin..<end` that fits
+// in `room`; with `force`, at least one cluster.
+private i32 fit_prefix(^Ctx c, Item it, i32 begin, i32 end, f32 room, bool force):
+    []const char8 all = c.out.text
+    []const char8 s = all[begin..<end]
+    i32 q = 0
+    i32 n = end - begin
+    for q < n:
+        i32 nxt = unicode.next_grapheme_boundary(s, q)
+        if measure_text(c, it, begin, begin + nxt) > room + EPS:
+            break
+        q = nxt
+    if q == 0 && force && n > 0:
+        q = unicode.next_grapheme_boundary(s, 0)
+    return begin + q
+
+// Re-measures a text piece after its range changed.
+private void remeasure(^Ctx c, ^Piece p):
+    []const char8 all = c.out.text
+    Item it = c.items[p^.item]
+    p^.width = measure_text(c, it, p^.begin, p^.end)
+    []const char8 s = all[p^.begin..<p^.end]
+    p^.seps = count_separators(s)
+    p^.clusters = unicode.grapheme_count(s)
+
+// Splits text piece `k` at byte `q` (an emergency break).
+private void split_piece(^Ctx c, ^LineCtx L, i32 k, i32 q):
+    Piece a = L^.w[k]
+    Piece b = L^.w[k]
+    a.end = q
+    a.brk = BRK_ALLOWED
+    a.trail = 0.0
+    a.trail_bytes = 0
+    a.trail_seps = 0
+    a.hyphen = false
+    remeasure(c, &a)
+    b.begin = q
+    b.lead = 0.0
+    b.lead_bytes = 0
+    remeasure(c, &b)
+    i32 n = i32(#len(L^.w))
+    Piece last = L^.w[n - 1]
+    L^.w = #append(L^.w, last)
+    i32 j = n - 1
+    for j > k + 1:
+        L^.w[j] = L^.w[j - 1]
+        j -= 1
+    L^.w[k] = a
+    L^.w[k + 1] = b
+
+// Removes the leading collapsible space of text piece `k` (Text 3 §4.1.2 step 1).
+private void strip_lead(^LineCtx L, i32 k):
+    Piece p = L^.w[k]
+    p.begin += p.lead_bytes
+    p.width -= p.lead
+    p.seps -= 1
+    p.clusters -= 1
+    if p.trail_bytes > p.end - p.begin:
+        p.trail_bytes = p.end - p.begin
+        p.trail_seps = p.trail_bytes
+        if p.trail_bytes == 0:
+            p.trail = 0.0
+    if p.begin >= p.end:
+        p.width = 0.0
+        p.trail = 0.0
+        p.trail_bytes = 0
+        p.trail_seps = 0
+        p.seps = 0
+        p.clusters = 0
+    p.lead = 0.0
+    p.lead_bytes = 0
+    L^.w[k] = p
+
+// Chooses the pieces of the line starting at piece `i` with the first
+// content at `x0`; answers the index of its last piece.
+private i32 choose_line(^Ctx c, ^LineCtx L, i32 i, f32 x0):
+    f32 x = x0
+    i32 last_ok = -1
+    bool content = false
+    f32 avail = L^.cw
+    i32 k = i
+    for k < i32(#len(L^.w)):
+        if L^.w[k].kind == PieceKind.Text && !content && L^.w[k].lead_bytes > 0:
+            strip_lead(L, k)
+        Piece p = L^.w[k]
+        if p.kind == PieceKind.Oof:
+            k += 1
+            continue
+        f32 wd = piece_width(c, L, p, x)
+        bool fits = x + wd - p.trail <= avail + EPS
+        if !fits:
+            if content && last_ok >= 0:
+                return last_ok
+            Item it = c.items[p.item]
+            if p.kind == PieceKind.Text && emergency_ok(c, it.style):
+                i32 q = fit_prefix(c, it, p.begin, p.end - p.trail_bytes, avail - x, !content)
+                if q > p.begin && q < p.end - p.trail_bytes:
+                    split_piece(c, L, k, q)
+                    return k
+                if q == p.begin && content:
+                    return k - 1
+        x += wd
+        if (p.kind == PieceKind.Text && p.end > p.begin) || p.kind == PieceKind.Atomic || p.kind == PieceKind.Tab || wd > 0.0:
+            content = true
+        if p.brk == BRK_FORCED:
+            return k
+        if p.brk == BRK_ALLOWED:
+            if !p.hyphen || x - p.trail + hyphen_width(c, c.items[p.item]) <= avail + EPS:
+                last_ok = k
+        k += 1
+    return i32(#len(L^.w)) - 1
+
+// Lays out the inline content of block container `box` in content width
+// `cw`; (ox, oy) is the content box's offset in fragment `frag`.
+InlineResult layout_inline(^Ctx c, i32 box, i32 frag, f32 cw, f32 ox, f32 oy):
+    i32 fi = ifc_for(c, box)
+    LineCtx L
+    L.box = box
+    L.frag = frag
+    L.style = c.out.boxes[box].style
+    L.cw = cw
+    L.ox = ox
+    L.oy = oy
+    L.f = c.ifcs[fi]
+    L.first_bl = NO_BASELINE
+    L.last_bl = NO_BASELINE
+    L.clips_x = (c.out.boxes[box].flags & BOX_CLIP_X) != 0 && c.out.boxes[box].node != c.out.overflow_node
+    for k in 0..<L.f.piece_count:
+        L.w = #append(L.w, c.pieces[L.f.piece_begin + k])
+    // Atomic inlines are laid out first (their size is needed to break lines).
+    for k in 0..<L.f.item_count:
+        Atom a
+        Item it = c.items[L.f.item_begin + k]
+        if it.kind == ItemKind.Atomic:
+            a.r = layout_block(c, it.box, cw, -1.0, frag, -1.0, LB_SHRINK | LB_ON_LINE)
+            a.w = a.r.margin_left + a.r.width + a.r.margin_right
+            a.h = a.r.margin_top + a.r.height + a.r.margin_bottom
+            // CSS 2.1 §10.8.1: an inline-block's baseline is its last line box's,
+            // or its bottom margin edge with none or with overflow other than visible.
+            Box ab = c.out.boxes[it.box]
+            // A form control's baseline is its own (controls.dado), whatever its overflow.
+            bool clips = (ab.flags & (BOX_CLIP_X | BOX_CLIP_Y)) != 0 && (ab.flags & BOX_CONTROL) == 0
+            a.base = a.h
+            if (ab.flags & (BOX_FLEX | BOX_TABLE | BOX_GRID)) != 0:
+                // An inline-table sits on its first row's baseline (CSS 2.1 §17.5.3).
+                // An inline-flex or inline-grid box aligns by its first baseline
+                // (Flexbox 1 §8.5, Grid 1 §10.8, CSS Inline 3 §4.1); overflow does not change it.
+                if a.r.first_baseline != NO_BASELINE:
+                    a.base = a.r.margin_top + a.r.first_baseline
+            else if !clips && a.r.last_baseline != NO_BASELINE:
+                a.base = a.r.margin_top + a.r.last_baseline
+        L.atoms = #append(L.atoms, a)
+    computed.ComputedStyle cs = st(c, L.style)
+    f32 indent = lp(c, cs.text.indent.lp, cw)
+    i32 i = 0
+    i32 line_no = 0
+    bool after_forced = true
+    for i < i32(#len(L.w)):
+        bool first_like = line_no == 0 || (cs.text.indent.each_line && after_forced)
+        bool indented = first_like != cs.text.indent.hanging
+        f32 x0 = indent if indented else 0.0
+        i32 end = choose_line(c, &L, i, x0)
+        bool forced = L.w[end].brk == BRK_FORCED
+        bool last = end >= i32(#len(L.w)) - 1
+        build_line(c, &L, i, end, x0, forced || last, forced)
+        after_forced = forced
+        line_no += 1
+        i = end + 1
+    for k in 0..<#len(L.oofs):
+        OofPos o = L.oofs[k]
+        // Position 3 §3.5.2: zero-thickness at its place on the line, spanning the line box.
+        defer_positioned(c, o.box, frag, StaticKind.Inline, base.Rect(o.x, o.y, 0.0, o.h), -1)
+    InlineResult r
+    r.height = L.y
+    r.lines = L.nlines
+    r.first_baseline = L.first_bl
+    r.last_baseline = L.last_bl
+    return r
+
+private i32 new_lbox(^Ctx c, ^LineCtx L, i32 box, i32 item, i32 parent, bool atomic, bool has_start, bool has_end):
+    LBox b
+    b.box = box
+    b.style = c.out.boxes[box].style
+    b.parent = parent
+    b.atomic = atomic
+    b.has_start = has_start
+    b.has_end = has_end
+    b.frag = -1
+    b.item = item
+    i32 id = i32(#len(L^.lb))
+    L^.lb = #append(L^.lb, b)
+    return id
+
+private void add_entry(^LineCtx L, EntryKind kind, i32 lbox, i32 item, f32 x, f32 w):
+    Entry e
+    e.kind = kind
+    e.lbox = lbox
+    e.item = item
+    e.x = x
+    e.w = w
+    L^.en = #append(L^.en, e)
+
+private i32 top_lbox(^LineCtx L):
+    return L^.stack[#len(L^.stack) - 1]
+
+// Builds, aligns and emits the line of pieces `i..=end`. `last` uses
+// text-align-last; `ends_forced`: the line ends at a forced break.
+private void build_line(^Ctx c, ^LineCtx L, i32 i, i32 end, f32 x0, bool last, bool ends_forced):
+    #truncate(L^.lb, 0)
+    #truncate(L^.stack, 0)
+    #truncate(L^.en, 0)
+    i32 root = new_lbox(c, L, L^.box, -1, -1, false, true, true)
+    L^.stack = #append(L^.stack, root)
+    bool content = ends_forced && L^.w[end].kind == PieceKind.Newline
+    // Inline boxes open since an earlier line continue here without their start edge.
+    for oi in L^.open_items:
+        Item it = c.items[oi]
+        i32 lbx = new_lbox(c, L, it.box, oi, top_lbox(L), false, false, true)
+        L^.lb[lbx].x0 = x0
+        add_entry(L, EntryKind.Open, lbx, oi, x0, 0.0)
+        L^.stack = #append(L^.stack, lbx)
+    f32 x = x0
+    for k in i..=end:
+        Piece p = L^.w[k]
+        Item it = c.items[p.item]
+        if p.kind == PieceKind.Open:
+            bool hs = (c.out.boxes[it.box].flags & BOX_NO_START) == 0
+            i32 lbx = new_lbox(c, L, it.box, p.item, top_lbox(L), false, hs, true)
+            (f32 m, f32 bp) = inline_edge(c, it.box, L^.cw, true)
+            x += m
+            L^.lb[lbx].x0 = x
+            add_entry(L, EntryKind.Open, lbx, p.item, x, 0.0)
+            x += bp
+            L^.stack = #append(L^.stack, lbx)
+            L^.open_items = #append(L^.open_items, p.item)
+            if m != 0.0 || bp != 0.0 || box_has_block_edges(c, it.box):
+                content = true
+        else if p.kind == PieceKind.Close:
+            i32 lbx = top_lbox(L)
+            L^.lb[lbx].has_end = (c.out.boxes[it.box].flags & BOX_NO_END) == 0
+            (f32 m, f32 bp) = inline_edge(c, it.box, L^.cw, false)
+            x += bp
+            L^.lb[lbx].x1 = x
+            add_entry(L, EntryKind.Close, lbx, p.item, x, 0.0)
+            x += m
+            if #len(L^.stack) > 1:
+                #truncate(L^.stack, #len(L^.stack) - 1)
+            if #len(L^.open_items) > 0:
+                #truncate(L^.open_items, #len(L^.open_items) - 1)
+            if m != 0.0 || bp != 0.0:
+                content = true
+        else if p.kind == PieceKind.Text:
+            i32 ne = i32(#len(L^.en))
+            if ne > 0 && L^.en[ne - 1].kind == EntryKind.Text && L^.en[ne - 1].item == p.item && L^.en[ne - 1].end == p.begin:
+                L^.en[ne - 1].end = p.end
+                L^.en[ne - 1].w += p.width
+                L^.en[ne - 1].seps += p.seps
+                L^.en[ne - 1].clusters += p.clusters
+                L^.en[ne - 1].trail = p.trail
+                L^.en[ne - 1].trail_bytes = p.trail_bytes
+                L^.en[ne - 1].trail_seps = p.trail_seps
+                L^.en[ne - 1].hyphen = p.hyphen
+            else:
+                add_entry(L, EntryKind.Text, top_lbox(L), p.item, x, p.width)
+                ne = i32(#len(L^.en)) - 1
+                L^.en[ne].begin = p.begin
+                L^.en[ne].end = p.end
+                L^.en[ne].seps = p.seps
+                L^.en[ne].clusters = p.clusters
+                L^.en[ne].trail = p.trail
+                L^.en[ne].trail_bytes = p.trail_bytes
+                L^.en[ne].trail_seps = p.trail_seps
+                L^.en[ne].hyphen = p.hyphen
+            x += p.width
+            if p.end > p.begin:
+                content = true
+        else if p.kind == PieceKind.Tab:
+            f32 tw = tab_width(c, it, x)
+            add_entry(L, EntryKind.Tab, top_lbox(L), p.item, x, tw)
+            x += tw
+            content = true
+        else if p.kind == PieceKind.Atomic:
+            Atom a = L^.atoms[p.item - L^.f.item_begin]
+            i32 lbx = new_lbox(c, L, it.box, p.item, top_lbox(L), true, true, true)
+            L^.lb[lbx].ah = a.base
+            L^.lb[lbx].dh = a.h - a.base
+            L^.lb[lbx].x0 = x
+            L^.lb[lbx].x1 = x + a.w
+            add_entry(L, EntryKind.Atomic, lbx, p.item, x, a.w)
+            x += a.w
+            content = true
+        else if p.kind == PieceKind.Oof:
+            add_entry(L, EntryKind.Oof, top_lbox(L), p.item, x, 0.0)
+        else if p.kind == PieceKind.Newline:
+            // A preserved segment break or a <br> makes the line a real one
+            // (its forced break may have moved onto a following Close piece).
+            content = true
+    // Boxes still open end with the line, without their end edge.
+    for si in 1..<#len(L^.stack):
+        i32 lbx = L^.stack[si]
+        L^.lb[lbx].has_end = false
+    // Phase II: trailing spaces are removed or hang (Text 3 §4.1.2 steps 3–4).
+    f32 shift = 0.0
+    i32 lt = last_text_entry(L)
+    if lt >= 0 && L^.en[lt].trail_bytes > 0:
+        shift = -L^.en[lt].trail
+        L^.en[lt].end -= L^.en[lt].trail_bytes
+        L^.en[lt].w -= L^.en[lt].trail
+        L^.en[lt].seps -= L^.en[lt].trail_seps
+        L^.en[lt].clusters -= L^.en[lt].trail_bytes
+    // A soft hyphen where the line broke shows a hyphen (Text 3 §5.4).
+    if lt >= 0 && L^.en[lt].hyphen && !last:
+        f32 hw = hyphen_width(c, c.items[L^.en[lt].item])
+        L^.en[lt].w += hw
+        shift += hw
+    else if lt >= 0:
+        L^.en[lt].hyphen = false
+    if lt >= 0 && shift != 0.0:
+        for j in lt + 1..<#len(L^.en):
+            L^.en[j].x += shift
+        x += shift
+    for j in 0..<#len(L^.lb):
+        if L^.lb[j].has_end == false && !L^.lb[j].atomic && j > 0:
+            L^.lb[j].x1 = x
+    // Close entries carry their box's end position.
+    for j in 0..<#len(L^.en):
+        if L^.en[j].kind == EntryKind.Close:
+            L^.lb[L^.en[j].lbox].x1 = L^.en[j].x
+    f32 width = x
+    if L^.clips_x && width > L^.cw + EPS:
+        width = apply_text_overflow(c, L, width)
+    if !content:
+        // CSS 2.1 §9.4.2: an empty line box has zero height; only static positions come from it.
+        for e in L^.en:
+            if e.kind == EntryKind.Oof:
+                L^.oofs = #append(L^.oofs, OofPos(c.items[e.item].box, L^.ox + e.x, L^.oy + L^.y, 0.0))
+        return
+    align_line(c, L, width, last)
+    emit_line(c, L)
+
+private bool box_has_block_edges(^Ctx c, i32 box):
+    base.Edges bd = border_of(c, c.out.boxes[box].style)
+    base.Edges pd = padding_of(c, c.out.boxes[box].style, 0.0)
+    return bd.top + bd.bottom + pd.top + pd.bottom > 0.0
+
+// The last Text entry with nothing but closing edges and placeholders after it, or -1.
+private i32 last_text_entry(^LineCtx L):
+    i32 j = i32(#len(L^.en)) - 1
+    for j >= 0:
+        EntryKind k = L^.en[j].kind
+        if k == EntryKind.Text:
+            return j
+        if k == EntryKind.Atomic || k == EntryKind.Tab:
+            return -1
+        j -= 1
+    return -1
+
+// Overflow 4 §4.2 text-overflow: the line overflows a box that clips; cut
+// the content at a grapheme cluster boundary so the ellipsis (or string)
+// fits at the end edge. Answers the new content width.
+private f32 apply_text_overflow(^Ctx c, ^LineCtx L, f32 width):
+    computed.ComputedStyle cs = st(c, L^.style)
+    computed.TextOverflowSide side = cs.box.text_overflow.end
+    if side.kind == computed.TextOverflowKind.Clip:
+        return width
+    i32 font = font_for(c, L^.style, false)
+    i32 begin = i32(#len(c.out.text))
+    if side.kind == computed.TextOverflowKind.Ellipsis:
+        c.out.text = #append(c.out.text, ..ELLIPSIS_TEXT)
+    else:
+        []const char8 sv = computed.text_of(c.ss, side.string)
+        c.out.text = #append(c.out.text, ..sv)
+    i32 end = i32(#len(c.out.text))
+    Item eit = shaped_item(c, -1, L^.style, begin, end, font, false, false)
+    f32 ew = measure_text(c, eit, begin, end)
+    f32 limit = L^.cw - ew
+    f32 cut = -1.0
+    for j in 0..<#len(L^.en):
+        Entry e = L^.en[j]
+        if cut >= 0.0:
+            if e.kind == EntryKind.Text || e.kind == EntryKind.Atomic || e.kind == EntryKind.Tab:
+                L^.en[j].kind = EntryKind.Dropped
+            else:
+                L^.en[j].x = cut
+                if e.kind == EntryKind.Close:
+                    L^.lb[e.lbox].x1 = cut
+            continue
+        if e.x + e.w <= limit + EPS:
+            continue
+        if e.kind == EntryKind.Text:
+            Item it = c.items[e.item]
+            i32 q = fit_prefix(c, it, e.begin, e.end, limit - e.x, false)
+            L^.en[j].end = q
+            L^.en[j].w = measure_text(c, it, e.begin, q)
+            L^.en[j].hyphen = false
+            []const char8 all = c.out.text
+            L^.en[j].seps = count_separators(all[e.begin..<q])
+            L^.en[j].clusters = unicode.grapheme_count(all[e.begin..<q])
+            cut = e.x + L^.en[j].w
+        else if e.kind == EntryKind.Atomic || e.kind == EntryKind.Tab:
+            L^.en[j].kind = EntryKind.Dropped
+            cut = e.x
+    if cut < 0.0:
+        return width
+    for j in 1..<#len(L^.lb):
+        if L^.lb[j].x1 > cut && !L^.lb[j].atomic:
+            L^.lb[j].x1 = cut
+    Entry el
+    el.kind = EntryKind.Ellipsis
+    el.lbox = 0
+    el.item = -1
+    el.begin = begin
+    el.end = end
+    el.x = cut
+    el.w = ew
+    L^.en = #append(L^.en, el)
+    return cut + ew
+
+// U+2026 HORIZONTAL ELLIPSIS.
+const []const char8 ELLIPSIS_TEXT = "\xE2\x80\xA6"
+
+// text-align, text-align-last and justification (Text 3 §6–7).
+private void align_line(^Ctx c, ^LineCtx L, f32 width, bool last):
+    computed.ComputedStyle cs = st(c, L^.style)
+    computed.TextAlign a = cs.text.align_all
+    if last:
+        computed.TextAlign al = cs.text.align_last
+        if al == computed.TextAlign.Auto:
+            al = computed.TextAlign.Start if a == computed.TextAlign.Justify else a
+        a = al
+    f32 free = L^.cw - width
+    if free <= 0.0:
+        return
+    f32 off = 0.0
+    if a == computed.TextAlign.End || a == computed.TextAlign.Right:
+        off = free
+    else if a == computed.TextAlign.Center:
+        off = free / 2.0
+    else if a == computed.TextAlign.Justify && cs.text.justify != computed.TextJustify.None:
+        justify_line(c, L, free, cs.text.justify == computed.TextJustify.InterCharacter)
+        return
+    if off == 0.0:
+        return
+    for j in 0..<#len(L^.en):
+        L^.en[j].x += off
+    for j in 0..<#len(L^.lb):
+        L^.lb[j].x0 += off
+        L^.lb[j].x1 += off
+
+// Distributes `free` over the line's justification opportunities: word
+// separators (inter-word, the default), or between grapheme clusters
+// (inter-character, `distribute`). With none, the line stays start-aligned.
+private void justify_line(^Ctx c, ^LineCtx L, f32 free, bool per_char):
+    i32 total = 0
+    for e in L^.en:
+        if e.kind == EntryKind.Text:
+            total += e.clusters if per_char else e.seps
+    if per_char:
+        total -= 1
+    if total <= 0:
+        return
+    f32 per = free / f32(total)
+    f32 cum = 0.0
+    for j in 0..<#len(L^.en):
+        L^.en[j].x += cum
+        Entry e = L^.en[j]
+        if e.kind == EntryKind.Open:
+            L^.lb[e.lbox].x0 += cum
+        if e.kind == EntryKind.Close:
+            L^.lb[e.lbox].x1 += cum
+        if e.kind == EntryKind.Atomic:
+            L^.lb[e.lbox].x0 += cum
+            L^.lb[e.lbox].x1 += cum
+        if e.kind == EntryKind.Text:
+            f32 add = per * f32(e.clusters if per_char else e.seps)
+            if add > free - cum:
+                add = free - cum
+            if per_char:
+                L^.en[j].extra_ls = per
+            else:
+                L^.en[j].extra_ws = per
+            L^.en[j].w += add
+            cum += add
+    for j in 1..<#len(L^.lb):
+        if !L^.lb[j].has_end && !L^.lb[j].atomic:
+            L^.lb[j].x1 += cum
+
+// The baseline shift of lbox `j` relative to its parent's baseline
+// (positive = down), for vertical-align other than top/bottom (CSS 2.1 §10.8.1).
+// `ua`/`ud`: its extent above/below its baseline with its descendants
+// (what `middle` centres, as Chrome does).
+private f32 valign_shift(^Ctx c, ^LineCtx L, i32 j, f32 ua, f32 ud):
+    LBox b = L^.lb[j]
+    LBox p = L^.lb[b.parent]
+    computed.ComputedStyle s = st(c, b.style)
+    computed.ComputedStyle ps = st(c, p.style)
+    computed.VerticalAlign va = s.box.vertical_align
+    switch va.kind:
+        case computed.VerticalAlignKind.Baseline:
+            return 0.0
+        case computed.VerticalAlignKind.Sub:
+            // Lower to the parent's subscript position. CSS 2.1 leaves the
+            // position to the UA; this is Blink's: parent font-size / 5 + 1px.
+            return ps.font.size / 5.0 + 1.0
+        case computed.VerticalAlignKind.Super:
+            // Raise to the parent's superscript position (Blink: font-size / 3 + 1px).
+            return -(ps.font.size / 3.0 + 1.0)
+        case computed.VerticalAlignKind.TextTop:
+            return -p.a + b.ah
+        case computed.VerticalAlignKind.TextBottom:
+            return p.d - b.dh
+        case computed.VerticalAlignKind.Middle:
+            text.FontMetrics pm = metrics(c, font_for(c, p.style, false))
+            return -pm.x_height / 2.0 - (ud - ua) / 2.0
+        case computed.VerticalAlignKind.Lp:
+            return -lp(c, va.lp, line_height(c, b.style))
+        case computed.VerticalAlignKind.Top, computed.VerticalAlignKind.Bottom:
+            return 0.0
+        else:
+            return 0.0
+
+// A' (CSS 2.1 §10.8.1): the ascent plus the half-leading above the content
+// area, floored to a whole px as Chrome does (Blink's CalculateLeadingSpace
+// floors the ascent side; the descent side takes the rest): a line-height
+// one px taller than the content puts the extra px below the text.
+f32 leading_ascent(f32 lh, text.FontMetrics m):
+    return m.ascent + half_leading(lh, m)
+
+// Vertical alignment, then the fragments of the line.
+private void emit_line(^Ctx c, ^LineCtx L):
+    i32 n = i32(#len(L^.lb))
+    // Metrics: the root (the strut) and inline boxes.
+    for j in 0..<n:
+        if L^.lb[j].atomic:
+            continue
+        i32 st_j = L^.lb[j].style
+        text.FontMetrics m = metrics(c, font_for(c, st_j, false))
+        f32 lh = line_height(c, st_j)
+        L^.lb[j].a = m.ascent
+        L^.lb[j].d = m.descent
+        L^.lb[j].ah = m.ascent + half_leading(lh, m)
+        L^.lb[j].dh = lh - L^.lb[j].ah
+    // Shifts relative to the parent, innermost first: an inline box's
+    // extent grows by its children's that share its alignment root (Blink
+    // centres that whole extent for `middle`, not just the box's own A'/D').
+    ref []f32 shift = #make([]f32, n)
+    ref []f32 ua = #make([]f32, n)
+    ref []f32 ud = #make([]f32, n)
+    defer #delete(shift)
+    defer #delete(ua)
+    defer #delete(ud)
+    for j in 0..<n:
+        ua[j] = L^.lb[j].ah
+        ud[j] = L^.lb[j].dh
+    i32 jj = n - 1
+    for jj >= 1:
+        computed.VerticalAlignKind k = st(c, L^.lb[jj].style).box.vertical_align.kind
+        if k != computed.VerticalAlignKind.Top && k != computed.VerticalAlignKind.Bottom:
+            f32 sh = valign_shift(c, L, jj, ua[jj], ud[jj])
+            shift[jj] = sh
+            i32 p = L^.lb[jj].parent
+            ua[p] = maxf(ua[p], ua[jj] - sh)
+            ud[p] = maxf(ud[p], ud[jj] + sh)
+        jj -= 1
+    // Baselines relative to the alignment root.
+    for j in 1..<n:
+        computed.ComputedStyle s = st(c, L^.lb[j].style)
+        computed.VerticalAlignKind k = s.box.vertical_align.kind
+        if k == computed.VerticalAlignKind.Top || k == computed.VerticalAlignKind.Bottom:
+            L^.lb[j].aroot = j
+            L^.lb[j].base = 0.0
+        else:
+            i32 p = L^.lb[j].parent
+            L^.lb[j].aroot = L^.lb[p].aroot
+            L^.lb[j].base = L^.lb[p].base + shift[j]
+    // Extents per alignment root.
+    ref []f32 tops = #make([]f32, n)
+    ref []f32 bots = #make([]f32, n)
+    defer #delete(tops)
+    defer #delete(bots)
+    for j in 0..<n:
+        tops[j] = 1.0e30
+        bots[j] = -1.0e30
+    for j in 0..<n:
+        i32 g = L^.lb[j].aroot
+        tops[g] = minf(tops[g], L^.lb[j].base - L^.lb[j].ah)
+        bots[g] = maxf(bots[g], L^.lb[j].base + L^.lb[j].dh)
+    if c.line_marker >= 0:
+        // The first line of a list item holds its outside marker, baseline
+        // aligned (see layout_block): its A' and D' count (CSS 2.1 §10.8.1).
+        i32 ms = c.out.boxes[c.line_marker].style
+        c.line_marker = -1
+        text.FontMetrics mm = metrics(c, font_for(c, ms, false))
+        f32 mlh = line_height(c, ms)
+        f32 ma = mm.ascent + half_leading(mlh, mm)
+        tops[0] = minf(tops[0], -ma)
+        bots[0] = maxf(bots[0], mlh - ma)
+    f32 line_top = tops[0]
+    f32 line_bot = bots[0]
+    for j in 1..<n:
+        if L^.lb[j].aroot != j:
+            continue
+        f32 h = bots[j] - tops[j]
+        computed.ComputedStyle s = st(c, L^.lb[j].style)
+        if s.box.vertical_align.kind == computed.VerticalAlignKind.Top:
+            line_bot = maxf(line_bot, line_top + h)
+        else:
+            line_top = minf(line_top, line_bot - h)
+    for j in 1..<n:
+        i32 g = L^.lb[j].aroot
+        if g == 0:
+            continue
+        computed.ComputedStyle s = st(c, L^.lb[g].style)
+        f32 off = line_top - tops[g]
+        if s.box.vertical_align.kind == computed.VerticalAlignKind.Bottom:
+            off = line_bot - bots[g]
+        L^.lb[j].base += off
+    f32 bl = -line_top
+    f32 lh = line_bot - line_top
+    f32 ly = L^.oy + L^.y
+    f32 baseline = ly + bl
+    i32 line_index = i32(#len(c.out.lines))
+    LineFragment lf
+    lf.parent = L^.frag
+    lf.rect = base.Rect(L^.ox, ly, L^.cw, lh)
+    lf.baseline = baseline
+    lf.item_begin = i32(#len(c.out.line_items))
+    if L^.nlines == 0:
+        c.out.fragments[L^.frag].line_begin = line_index
+        L^.first_bl = baseline
+    L^.last_bl = baseline
+    // Relative offsets accumulate down the inline box tree.
+    for j in 1..<n:
+        LBox b = L^.lb[j]
+        f32 dx = L^.lb[b.parent].rel_x
+        f32 dy = L^.lb[b.parent].rel_y
+        if b.atomic:
+            Atom a = L^.atoms[b.item - L^.f.item_begin]
+            dx += a.r.rel_x
+            dy += a.r.rel_y
+        else:
+            (f32 rx, f32 ry) = inline_relative_offset(c, b.style, L^.cw)
+            dx += rx
+            dy += ry
+        L^.lb[j].rel_x = dx
+        L^.lb[j].rel_y = dy
+    L^.lb[0].frag = L^.frag
+    for e in L^.en:
+        if e.kind == EntryKind.Open:
+            emit_inline_box(c, L, e.lbox, baseline, line_index)
+        else if e.kind == EntryKind.Atomic:
+            LBox b = L^.lb[e.lbox]
+            Atom a = L^.atoms[b.item - L^.f.item_begin]
+            i32 fr = a.r.frag
+            c.out.fragments[fr].rect.x = L^.ox + e.x + a.r.margin_left + b.rel_x
+            c.out.fragments[fr].rect.y = baseline + b.base - b.ah + a.r.margin_top + b.rel_y
+            c.out.fragments[fr].parent = L^.lb[b.parent].frag
+            c.out.fragments[fr].container = L^.frag
+            c.out.line_items = #append(c.out.line_items, LineItem(LineItemKind.Box, fr))
+        else if e.kind == EntryKind.Text || e.kind == EntryKind.Ellipsis:
+            emit_text(c, L, e, baseline, line_index)
+        else if e.kind == EntryKind.Oof:
+            L^.oofs = #append(L^.oofs, OofPos(c.items[e.item].box, L^.ox + e.x, ly, lh))
+    lf.item_count = i32(#len(c.out.line_items)) - lf.item_begin
+    c.out.lines = #append(c.out.lines, lf)
+    c.out.fragments[L^.frag].line_count += 1
+    L^.y += lh
+    L^.nlines += 1
+
+// The fragment of inline box lbox `j` on this line.
+private void emit_inline_box(^Ctx c, ^LineCtx L, i32 j, f32 baseline, i32 line_index):
+    LBox b = L^.lb[j]
+    i32 fr = reserve_frag(c, b.box, L^.lb[b.parent].frag, true)
+    L^.lb[j].frag = fr
+    c.out.fragments[fr].container = L^.frag
+    base.Edges mg = margin_of(c, b.style, L^.cw)
+    base.Edges bd = border_of(c, b.style)
+    base.Edges pd = padding_of(c, b.style, L^.cw)
+    if !b.has_start:
+        mg.left = 0.0
+        bd.left = 0.0
+        pd.left = 0.0
+    if !b.has_end:
+        mg.right = 0.0
+        bd.right = 0.0
+        pd.right = 0.0
+    u16 fl = c.out.fragments[fr].flags
+    if b.has_start:
+        fl |= FRAG_HAS_START
+    if b.has_end:
+        fl |= FRAG_HAS_END
+    c.out.fragments[fr].flags = fl
+    c.out.fragments[fr].margin = mg
+    c.out.fragments[fr].border = bd
+    c.out.fragments[fr].padding = pd
+    // CSS 2.1 §10.6.1: the content area is the font's ascent + descent; padding and border surround it.
+    f32 top = baseline + b.base - b.a - pd.top - bd.top
+    f32 h = b.a + b.d + pd.top + pd.bottom + bd.top + bd.bottom
+    c.out.fragments[fr].rect = base.Rect(L^.ox + b.x0 + b.rel_x, top + b.rel_y, b.x1 - b.x0, h)
+    c.out.fragments[fr].first_baseline = baseline + b.base - top
+    c.out.fragments[fr].last_baseline = baseline + b.base - top
+    c.out.line_items = #append(c.out.line_items, LineItem(LineItemKind.Box, fr))
+
+// A TextFragment for a Text or Ellipsis entry.
+private void emit_text(^Ctx c, ^LineCtx L, Entry e, f32 baseline, i32 line_index):
+    if e.end <= e.begin && !e.hyphen:
+        return
+    if e.kind == EntryKind.Text && is_wbr_item(c, c.items[e.item]):
+        return
+    LBox b = L^.lb[e.lbox]
+    TextFragment t
+    i32 font = font_for(c, L^.style, false)
+    if e.kind == EntryKind.Text:
+        Item it = c.items[e.item]
+        font = it.font
+        t.box = it.box
+        t.style = it.style
+        t.small_caps = it.small
+    else:
+        t.box = -1
+        t.style = L^.style
+    t.parent = b.frag
+    t.container = L^.frag
+    t.line = line_index
+    []const char8 all = c.out.text
+    []const char8 sv = all[e.begin..<e.end]
+    t.glyph_begin = i32(#len(c.out.glyphs))
+    if e.hyphen || strings_has_shy(sv):
+        ref []char8 tmp = strip_shy(sv)
+        if e.hyphen:
+            tmp = #append(tmp, ..HYPHEN_TEXT)
+        t.text_begin = i32(#len(c.out.text))
+        c.out.text = #append(c.out.text, ..tmp)
+        t.text_len = i32(#len(tmp))
+        #delete(tmp)
+    else:
+        t.text_begin = e.begin
+        t.text_len = e.end - e.begin
+    if e.kind == EntryKind.Text:
+        Item it = c.items[e.item]
+        emit_glyphs(c, it, e.begin, e.end, t.text_begin)
+        if e.hyphen:
+            // The shown hyphen: shaped on its own, in the item's font.
+            i32 hb = t.text_begin + t.text_len - i32(#len(HYPHEN_TEXT))
+            shape_range(c, font, hb, t.text_begin + t.text_len, item_options(c, it), &c.out.glyphs)
+    else:
+        // An ellipsis (or text-overflow string), in the container's font.
+        shape_range(c, font, t.text_begin, t.text_begin + t.text_len, shape_options(c, t.style, false), &c.out.glyphs)
+    t.glyph_count = i32(#len(c.out.glyphs)) - t.glyph_begin
+    t.font = font
+    text.FontMetrics m = metrics(c, font)
+    t.ascent = m.ascent
+    t.descent = m.descent
+    t.origin = base.Point(L^.ox + e.x + b.rel_x, baseline + b.base + b.rel_y)
+    t.width = e.w
+    t.letter_spacing = letter_spacing_of(c, t.style) + e.extra_ls
+    t.word_spacing = word_spacing_of(c, t.style) + e.extra_ws
+    i32 ti = i32(#len(c.out.texts))
+    c.out.texts = #append(c.out.texts, t)
+    c.out.line_items = #append(c.out.line_items, LineItem(LineItemKind.Text, ti))
+
+// Copies the glyphs of item `it` whose cluster starts in `begin..<end` to
+// Layout.glyphs for a TextFragment whose text starts at `dst_begin`: soft
+// hyphens are dropped (their glyphs too) and clusters move to the copy.
+void emit_glyphs(^Ctx c, Item it, i32 begin, i32 end, i32 dst_begin):
+    i32 g = first_glyph_at(c, it, begin)
+    // Soft hyphen bytes between `begin` and the glyph's cluster (scanned once).
+    i32 q = begin
+    i32 shy = 0
+    for g < it.glyph_end && c.glyphs[g].cluster < end:
+        text.Glyph x = c.glyphs[g]
+        g += 1
+        for q < x.cluster:
+            if shy_at(c, q):
+                shy += 2
+                q += 2
+            else:
+                q += 1
+        if shy_at(c, x.cluster):
+            continue
+        x.cluster = dst_begin + (x.cluster - begin) - shy
+        c.out.glyphs = #append(c.out.glyphs, x)

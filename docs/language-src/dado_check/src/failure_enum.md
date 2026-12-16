@@ -1,7 +1,7 @@
 //@ procs/failure 10
 //@ ### A failure is a code, and never a value
 //@
-//@ A function whose return type carries `!` can fail: `!i32 measure(string8 s):`
+//@ A function whose return type carries `!` can fail: `!i32 measure([]const char8 s):`
 //@ ends either by `return`, which succeeds, or by `fail` with a nonzero `i32`,
 //@ which does not. A failure is never stored — no value's type holds one — so a
 //@ failable call is made only by `try`, at the start of a statement. With
@@ -11,7 +11,7 @@
 //@ suite.
 //@
 //@ **`E!T` says which codes.** With an enum in front of the mark,
-//@ `Why!i32 measure(string8 s):` fails only with a member of `Why` — an `enum`
+//@ `Why!i32 measure([]const char8 s):` fails only with a member of `Why` — an `enum`
 //@ or a `distinct enum` backed by `i32`. Every `fail` in it fails with a
 //@ `Why`, and every failure it passes on comes from a call failing with the
 //@ same enum, so the code a caller binds is a `Why` and one of its members.
@@ -38,7 +38,7 @@
 //@
 //@ distinct enum i32 Why: (EMPTY = 1, TOO_LONG)
 //@
-//@ public Why!i32 measure(string8 s):
+//@ public Why!i32 measure([]const char8 s):
 //@     if #len(s) == 0:
 //@         fail Why.EMPTY
 //@     if #len(s) > 8:
@@ -46,7 +46,7 @@
 //@     return i32(#len(s))
 //@
 //@ // Every member is named, so no `else` is written and none is missing.
-//@ public i32 size(string8 s):
+//@ public i32 size([]const char8 s):
 //@     try i32 n = measure(s) else why:
 //@         switch why:
 //@             case Why.EMPTY:

@@ -1,0 +1,489 @@
+package editing
+
+// Per-document editing state: the selection, the typing style, the undo
+// history and the pending `selectionchange`. One record per DOM-layer
+// document (`dom.current()`), on the heap; `forget` drops it when the
+// document detaches.
+//
+// Undo records the primitive mutations an editing command made (`p_*`
+// below: text data, insertions, removals, attributes on attached nodes),
+// with the selection before and after. Undo applies the inverses in reverse
+// order through dom/ (so the mutation log sees them too); redo applies
+// them again. Nodes a command removed stay alive (lexbor keeps removed
+// nodes until the document is destroyed), so redo reinserts the same nodes.
+
+import "core:strings"
+import "vendor:veneer/dom"
+import lexbor "vendor:lexbor"
+
+// Typing-style bits (bold, italic, underline).
+const u8 STYLE_BOLD = 1
+const u8 STYLE_ITALIC = 2
+const u8 STYLE_UNDERLINE = 4
+
+// Undo coalescing groups (typing continues an open group of its kind).
+const u8 GROUP_NONE = 0
+const u8 GROUP_TYPING = 1
+const u8 GROUP_DELETE_BACK = 2
+const u8 GROUP_DELETE_FORWARD = 3
+
+// Undo steps kept per document.
+private const i32 UNDO_LIMIT = 100
+
+// What a primitive mutation was.
+enum u8 OpKind: (SetData, Insert, Remove, SetAttr, RemoveAttr)
+
+// One primitive mutation (strings on the heap).
+type Op:
+    OpKind kind
+    lexbor.Node node
+    // Insert/Remove: the parent and the next sibling at the time.
+    lexbor.Node parent
+    lexbor.Node next
+    // SetData: the data before and after; SetAttr/RemoveAttr: the name in
+    // `name`, the value before (`old`, `had` whether there was one) and after.
+    ref []char8 old
+    ref []char8 new
+    ref []char8 name
+    bool had
+
+// One undo step: a command's mutations and the selection around it.
+type Step:
+    ref []Op ops
+    Pos anchor_before
+    Pos focus_before
+    Pos anchor_after
+    Pos focus_after
+    u8 group
+    lexbor.Node host
+
+// One document's editing state.
+type DocState:
+    i64 doc
+    // The selection: anchor and focus, and whether there is one (rangeCount 1).
+    bool has
+    Pos anchor
+    Pos focus
+    // Bumped by every selection change (paint and selectionchange compare it).
+    i64 serial
+    // A selectionchange is due at the document (fired by `flush_events`).
+    bool change_due
+    // Typing style: bits forced on and forced off for the next insertion at
+    // the caret (cleared when the selection moves).
+    u8 style_on
+    u8 style_off
+    Pos style_at
+    // The x the caret keeps on vertical moves (-1: none; live sets it).
+    f32 goal_x
+    // History.
+    ref []Step undo
+    ref []Step redo
+    // The open step while a command runs (recording), and its group.
+    bool recording
+    Step cur
+    // Whether the last step may take more typing of its group, and whether
+    // the step being recorded may join it (taken when it began).
+    bool open_group
+    bool coalesce
+
+private ref []DocState g_docs
+
+// The state of the current document (created on first use).
+^DocState cur():
+    i64 id = dom.current()
+    for i in 0..<#len(g_docs):
+        if g_docs[i].doc == id:
+            return &g_docs[i]
+    DocState s
+    s.doc = id
+    s.goal_x = -1.0
+    using #heap:
+        g_docs = #append(g_docs, s)
+    return &g_docs[#len(g_docs) - 1]
+
+private void free_step(^Step s):
+    using #heap:
+        for i in 0..<#len(s^.ops):
+            #delete(s^.ops[i].old)
+            #delete(s^.ops[i].new)
+            #delete(s^.ops[i].name)
+        #delete(s^.ops)
+
+private void free_steps(^ref []Step xs):
+    for i in 0..<#len(xs^):
+        free_step(&xs^[i])
+    using #heap:
+        #delete(xs^)
+
+// Drops the state of document `doc_id` (live calls it when a page closes).
+void forget(i64 doc_id):
+    for i in 0..<#len(g_docs):
+        if g_docs[i].doc == doc_id:
+            free_steps(&g_docs[i].undo)
+            free_steps(&g_docs[i].redo)
+            free_step(&g_docs[i].cur)
+            using #heap:
+                for j in i..<#len(g_docs) - 1:
+                    g_docs[j] = g_docs[j + 1]
+                #truncate(g_docs, #len(g_docs) - 1)
+            return
+
+// ── the selection ───────────────────────────────────────────────────────────
+
+// Whether there is a selection (rangeCount 1).
+bool has_selection():
+    ^DocState s = cur()
+    validate(s)
+    return s^.has
+
+// The anchor and focus (NO_POS when there is no selection).
+(Pos anchor, Pos focus) selection():
+    ^DocState s = cur()
+    validate(s)
+    if !s^.has:
+        return (NO_POS, NO_POS)
+    return (s^.anchor, s^.focus)
+
+// The selection's start and end in tree order.
+(Pos start, Pos end) range():
+    (Pos a, Pos f) = selection()
+    if a.node == nil:
+        return (NO_POS, NO_POS)
+    if compare(a, f) <= 0:
+        return (a, f)
+    return (f, a)
+
+// Whether the selection is collapsed (or absent).
+bool collapsed():
+    (Pos a, Pos f) = selection()
+    return a.node == f.node && a.offset == f.offset
+
+// A selection change counter (paint and events compare it).
+i64 serial():
+    return cur()^.serial
+
+// Sets the selection (a script, a click, a command); a real change bumps
+// the serial, queues `selectionchange` and drops the typing style.
+void set_selection(Pos anchor, Pos focus):
+    ^DocState s = cur()
+    Pos a = clamp(anchor)
+    Pos f = clamp(focus)
+    if a.node == nil || f.node == nil:
+        clear_selection()
+        return
+    if s^.has && s^.anchor.node == a.node && s^.anchor.offset == a.offset && s^.focus.node == f.node && s^.focus.offset == f.offset:
+        return
+    s^.has = true
+    s^.anchor = a
+    s^.focus = f
+    s^.serial += 1
+    s^.change_due = true
+    if s^.style_at.node != f.node || s^.style_at.offset != f.offset:
+        s^.style_on = 0
+        s^.style_off = 0
+    s^.open_group = false
+
+// Collapses the selection to `p`.
+void collapse_to(Pos p):
+    set_selection(p, p)
+
+// Removes the selection (removeAllRanges).
+void clear_selection():
+    ^DocState s = cur()
+    if !s^.has:
+        return
+    s^.has = false
+    s^.anchor = NO_POS
+    s^.focus = NO_POS
+    s^.serial += 1
+    s^.change_due = true
+    s^.style_on = 0
+    s^.style_off = 0
+    s^.open_group = false
+
+// `p` with its offset clamped to its node's length (nil node: NO_POS).
+Pos clamp(Pos p):
+    if p.node == nil:
+        return NO_POS
+    i32 n = length(p.node)
+    i32 o = p.offset
+    if o < 0:
+        o = 0
+    if o > n:
+        o = n
+    return Pos(p.node, o)
+
+// Drops a selection whose nodes a script took out of the document, and
+// clamps offsets a mutation left past a node's end.
+private void validate(^DocState s):
+    if !s^.has:
+        return
+    if !connected(s^.anchor.node) || !connected(s^.focus.node):
+        s^.has = false
+        s^.anchor = NO_POS
+        s^.focus = NO_POS
+        s^.serial += 1
+        s^.change_due = true
+        return
+    s^.anchor = clamp(s^.anchor)
+    s^.focus = clamp(s^.focus)
+
+// The remembered x for vertical caret moves (-1 none), and setting it.
+f32 goal_x():
+    return cur()^.goal_x
+
+void set_goal_x(f32 x):
+    cur()^.goal_x = x
+
+// Fires the pending `selectionchange` at the document (once; live calls
+// this once per frame, as Chrome queues it as a task).
+void flush_events():
+    ^DocState s = cur()
+    if !s^.change_due:
+        return
+    s^.change_due = false
+    try dom.Node d = dom.document_node() else:
+        return
+    try i64 ev = dom.event_new("selectionchange", false, false) else:
+        return
+    try dom.event_set_trusted(ev, true) else:
+        dom.event_free(ev)
+        return
+    try bool _ = dom.dispatch_event(d, ev) else:
+        pass
+    dom.event_free(ev)
+
+// ── recording (undo) ────────────────────────────────────────────────────────
+
+// Starts recording a command's mutations at `host` (group: coalescing).
+void begin_step(lexbor.Node host, u8 group):
+    ^DocState s = cur()
+    free_step(&s^.cur)
+    Step st
+    st.group = group
+    st.host = host
+    st.anchor_before = s^.anchor
+    st.focus_before = s^.focus
+    s^.cur = st
+    s^.recording = true
+    s^.coalesce = s^.open_group
+
+// Ends recording: a step with mutations goes on the undo stack (typing
+// coalesces into the previous step of its group), and redo is cleared.
+void end_step():
+    ^DocState s = cur()
+    s^.recording = false
+    Step st = s^.cur
+    Step empty
+    s^.cur = empty
+    if #len(st.ops) == 0:
+        free_step(&st)
+        return
+    st.anchor_after = s^.anchor
+    st.focus_after = s^.focus
+    free_steps(&s^.redo)
+    i64 n = #len(s^.undo)
+    if st.group != GROUP_NONE && s^.coalesce && n > 0 && s^.undo[n - 1].group == st.group && s^.undo[n - 1].host == st.host:
+        using #heap:
+            for op in st.ops:
+                s^.undo[n - 1].ops = #append(s^.undo[n - 1].ops, op)
+            #delete(st.ops)
+        s^.undo[n - 1].anchor_after = st.anchor_after
+        s^.undo[n - 1].focus_after = st.focus_after
+    else:
+        using #heap:
+            s^.undo = #append(s^.undo, st)
+            if #len(s^.undo) > UNDO_LIMIT:
+                free_step(&s^.undo[0])
+                for i in 0..<#len(s^.undo) - 1:
+                    s^.undo[i] = s^.undo[i + 1]
+                #truncate(s^.undo, #len(s^.undo) - 1)
+    // The group stays open until the selection moves on its own (set_selection closes it).
+    s^.open_group = st.group != GROUP_NONE
+
+private void record(Op op):
+    ^DocState s = cur()
+    if !s^.recording:
+        using #heap:
+            #delete(op.old)
+            #delete(op.new)
+            #delete(op.name)
+        return
+    using #heap:
+        s^.cur.ops = #append(s^.cur.ops, op)
+
+// Whether undo / redo has a step for `host` (nil: any).
+bool can_undo():
+    ^DocState s = cur()
+    return #len(s^.undo) > 0
+
+bool can_redo():
+    ^DocState s = cur()
+    return #len(s^.redo) > 0
+
+// ── primitives (recorded) ───────────────────────────────────────────────────
+
+// Sets text node `n`'s data.
+void p_set_data(lexbor.Node n, []const char8 data):
+    []const char8 old = lexbor.text(n)
+    if old == data:
+        return
+    Op op
+    op.kind = OpKind.SetData
+    op.node = n
+    using #heap:
+        op.old = strings.clone(old)
+        op.new = strings.clone(data)
+    try dom.set_text(handle(n), data) else:
+        pass
+    record(op)
+
+// Inserts `n` into `parent` before `next` (nil: at the end), moving it if it is in a tree.
+void p_insert(lexbor.Node parent, lexbor.Node n, lexbor.Node next):
+    if lexbor.parent(n) != nil:
+        p_remove(n)
+    Op op
+    op.kind = OpKind.Insert
+    op.node = n
+    op.parent = parent
+    op.next = next
+    try dom.insert_before(handle(parent), handle(n), handle(next) if next != nil else dom.Node(0)) else:
+        return
+    record(op)
+
+// Takes `n` out of its parent.
+void p_remove(lexbor.Node n):
+    lexbor.Node p = lexbor.parent(n)
+    if p == nil:
+        return
+    Op op
+    op.kind = OpKind.Remove
+    op.node = n
+    op.parent = p
+    op.next = lexbor.next_sibling(n)
+    try dom.remove(handle(n)) else:
+        return
+    record(op)
+
+// Sets attribute `name` of element `el`.
+void p_set_attr(lexbor.Node el, []const char8 name, []const char8 value):
+    ([]const char8 old, bool had) = lexbor.get_attr(el, name)
+    Op op
+    op.kind = OpKind.SetAttr
+    op.node = el
+    op.had = had
+    using #heap:
+        op.name = strings.clone(name)
+        op.old = strings.clone(old)
+        op.new = strings.clone(value)
+    try dom.set_attr(handle(el), name, value) else:
+        pass
+    record(op)
+
+// Removes attribute `name` of element `el`.
+void p_remove_attr(lexbor.Node el, []const char8 name):
+    ([]const char8 old, bool had) = lexbor.get_attr(el, name)
+    if !had:
+        return
+    Op op
+    op.kind = OpKind.RemoveAttr
+    op.node = el
+    op.had = true
+    using #heap:
+        op.name = strings.clone(name)
+        op.old = strings.clone(old)
+    try bool _ = dom.remove_attr(handle(el), name) else:
+        pass
+    record(op)
+
+// A new element (not in the tree).
+lexbor.Node new_element([]const char8 tag):
+    try dom.Node e = dom.create_element(tag) else:
+        return nil
+    return dom.lexbor_of(e)
+
+// A new text node (not in the tree).
+lexbor.Node new_text([]const char8 data):
+    try dom.Node t = dom.create_text(data) else:
+        return nil
+    return dom.lexbor_of(t)
+
+// ── undo / redo ─────────────────────────────────────────────────────────────
+
+private void apply(Op op, bool forward):
+    dom.Node n = handle(op.node)
+    if op.kind == OpKind.SetData:
+        []const char8 v = op.new if forward else op.old
+        try dom.set_text(n, v) else:
+            pass
+    else if op.kind == OpKind.Insert || op.kind == OpKind.Remove:
+        bool insert = (op.kind == OpKind.Insert) == forward
+        if insert:
+            dom.Node nx = handle(op.next) if op.next != nil && lexbor.parent(op.next) == op.parent else dom.Node(0)
+            try dom.insert_before(handle(op.parent), n, nx) else:
+                pass
+        else:
+            try dom.remove(n) else:
+                pass
+    else:
+        []const char8 nm = op.name
+        bool set = forward if op.kind == OpKind.SetAttr else !forward
+        if op.kind == OpKind.SetAttr && !forward && !op.had:
+            set = false
+        if set:
+            []const char8 v = op.new if forward else op.old
+            try dom.set_attr(n, nm, v) else:
+                pass
+        else:
+            try bool _ = dom.remove_attr(n, nm) else:
+                pass
+
+// Undoes the last step; answers whether there was one.
+bool undo():
+    ^DocState s = cur()
+    i64 n = #len(s^.undo)
+    if n == 0:
+        return false
+    Step st = s^.undo[n - 1]
+    using #heap:
+        #truncate(s^.undo, n - 1)
+    i64 k = #len(st.ops) - 1
+    for k >= 0:
+        apply(st.ops[k], false)
+        k -= 1
+    using #heap:
+        s = cur()
+        s^.redo = #append(s^.redo, st)
+    set_selection(st.anchor_before, st.focus_before)
+    cur()^.open_group = false
+    return true
+
+// Redoes the last undone step; answers whether there was one.
+bool redo():
+    ^DocState s = cur()
+    i64 n = #len(s^.redo)
+    if n == 0:
+        return false
+    Step st = s^.redo[n - 1]
+    using #heap:
+        #truncate(s^.redo, n - 1)
+    for op in st.ops:
+        apply(op, true)
+    using #heap:
+        s = cur()
+        s^.undo = #append(s^.undo, st)
+    set_selection(st.anchor_after, st.focus_after)
+    cur()^.open_group = false
+    return true
+
+// The typing style: bits forced on / off at the caret.
+(u8 on, u8 off) typing_style():
+    ^DocState s = cur()
+    return (s^.style_on, s^.style_off)
+
+// Sets the typing style for the caret where it is now.
+void set_typing_style(u8 on, u8 off):
+    ^DocState s = cur()
+    s^.style_on = on
+    s^.style_off = off
+    s^.style_at = s^.focus

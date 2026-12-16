@@ -1,0 +1,610 @@
+package style
+
+import "core:mem/arena"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import lexbor "vendor:lexbor"
+
+// The incremental walk.
+//
+// Each walk of a Session rebuilds the styled tree in document order (so
+// counters, quotes, list markers and generated text are always right), but
+// an element is matched and computed again only when it must be:
+// - it is dirty (invalidation.dado), or an ancestor's subtree is;
+// - its parent was computed again and came out different (its style, its
+//   ElemInfo or its custom properties): what it inherits may have changed;
+// - it is new, moved, or its box parent or custom-property scope differ
+//   from last time; or `Session.all` (the host forced it, or the root's
+//   font changed rem/rlh/rex units).
+// Otherwise its previous styles are reused: the same store indices, no
+// matching, no cascade, no var(). An element computed again is compared
+// with its previous styles (`classify`): unchanged, it keeps its indices
+// (and its children are not forced); changed, its ComputedStyles are
+// rewritten in place at the same indices and its children are computed
+// again. So style indices — and, when no structure changed, styletree node
+// indices — are stable across walks, and each walk lists what changed and
+// how much (`NodeChange`).
+
+// How much an element's computed style changed.
+enum i32 ChangeLevel:
+    // Nothing.
+    None,
+    // Only properties paint reads: colours, background, borders' colours,
+    // outline, text decoration, box-shadow, visibility (not collapse), the
+    // ui properties. Fragments stay valid (they refer to the style index).
+    Paint,
+    // Anything else that keeps the box tree: sizes, fonts, text, flex, …
+    Layout,
+    // display, position, generated content, counters, list style, quotes,
+    // or the element/pseudo-element appeared or disappeared: boxes change.
+    BoxTree
+
+// One element whose style changed in a walk: its styletree node and how much.
+type NodeChange:
+    i32 node
+    ChangeLevel level
+
+// What a walk remembers of one element (for the next walk to reuse).
+type ElemCache:
+    lexbor.Node dom
+    lexbor.Node parent_dom
+    i32 node
+    // display: none (no node, no pseudo-elements).
+    bool none
+    i32 style
+    i32 marker_style
+    i32 before_style
+    i32 after_style
+    bool list_item
+    bool has_before
+    bool has_after
+    i32 scope
+    i32 parent_scope
+    ElemInfo info
+    computed.Display box_parent
+    bool has_box_parent
+
+private ChangeLevel max_level(ChangeLevel a, ChangeLevel b):
+    return a if i32(a) >= i32(b) else b
+
+// ── comparing styles ────────────────────────────────────────────────────────
+
+private bool same_str(^computed.StyleStore sa, computed.StrRef a, ^computed.StyleStore sb, computed.StrRef b):
+    if a.len != b.len:
+        return false
+    if a.begin == b.begin && sa == sb:
+        return true
+    return computed.text_of(sa, a) == computed.text_of(sb, b)
+
+private bool same_strlist(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    if a.begin == b.begin && sa == sb:
+        return true
+    for k in 0..<a.count:
+        if !same_str(sa, sa^.strings[a.begin + k], sb, sb^.strings[b.begin + k]):
+            return false
+    return true
+
+private bool same_families(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    if a.begin == b.begin && sa == sb:
+        return true
+    for k in 0..<a.count:
+        computed.FamilyEntry x = sa^.families[a.begin + k]
+        computed.FamilyEntry y = sb^.families[b.begin + k]
+        if x.generic != y.generic || !same_str(sa, x.name, sb, y.name):
+            return false
+    return true
+
+private bool same_counters(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    if a.begin == b.begin && sa == sb:
+        return true
+    for k in 0..<a.count:
+        computed.CounterEntry x = sa^.counters[a.begin + k]
+        computed.CounterEntry y = sb^.counters[b.begin + k]
+        if x.value != y.value || x.reversed != y.reversed || x.implicit != y.implicit || !same_str(sa, x.name, sb, y.name):
+            return false
+    return true
+
+private bool same_cstyle(^computed.StyleStore sa, computed.CounterStyleRef a, ^computed.StyleStore sb, computed.CounterStyleRef b):
+    return a.kind == b.kind && a.symbols_type == b.symbols_type && same_str(sa, a.name, sb, b.name) && same_strlist(sa, a.symbols, sb, b.symbols)
+
+private bool same_content(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    if a.begin == b.begin && sa == sb:
+        return true
+    for k in 0..<a.count:
+        computed.ContentItem x = sa^.content_items[a.begin + k]
+        computed.ContentItem y = sb^.content_items[b.begin + k]
+        if x.kind != y.kind || !same_str(sa, x.text, sb, y.text) || !same_str(sa, x.separator, sb, y.separator) || !same_cstyle(sa, x.style, sb, y.style):
+            return false
+    return true
+
+// `b` (of store `sb`) with each text or list reference that reads the same
+// as `a`'s (of store `sa`) replaced by `a`'s, so `==` compares values rather
+// than store positions. (calc() trees and box-shadow lists are compared by
+// position: a difference there is reported as a change.)
+private computed.ComputedStyle canonical(^computed.StyleStore sa, ^computed.ComputedStyle a, ^computed.StyleStore sb, ^computed.ComputedStyle b):
+    computed.ComputedStyle y = b^
+    if y.font.family != a^.font.family && same_families(sa, a^.font.family, sb, y.font.family):
+        y.font.family = a^.font.family
+    if y.lists.counter_reset != a^.lists.counter_reset && same_counters(sa, a^.lists.counter_reset, sb, y.lists.counter_reset):
+        y.lists.counter_reset = a^.lists.counter_reset
+    if y.lists.counter_increment != a^.lists.counter_increment && same_counters(sa, a^.lists.counter_increment, sb, y.lists.counter_increment):
+        y.lists.counter_increment = a^.lists.counter_increment
+    if y.lists.counter_set != a^.lists.counter_set && same_counters(sa, a^.lists.counter_set, sb, y.lists.counter_set):
+        y.lists.counter_set = a^.lists.counter_set
+    if y.lists.content.kind == a^.lists.content.kind && y.lists.content.items != a^.lists.content.items && same_content(sa, a^.lists.content.items, sb, y.lists.content.items):
+        y.lists.content.items = a^.lists.content.items
+    if y.lists.quotes.kind == a^.lists.quotes.kind && y.lists.quotes.strings != a^.lists.quotes.strings && same_strlist(sa, a^.lists.quotes.strings, sb, y.lists.quotes.strings):
+        y.lists.quotes.strings = a^.lists.quotes.strings
+    canonical_backgrounds(sa, a, sb, &y)
+    computed.ListStyleType la = a^.lists.list_style_type
+    computed.ListStyleType lb = y.lists.list_style_type
+    if la != lb && la.kind == lb.kind && same_cstyle(sa, la.style, sb, lb.style) && same_str(sa, la.string, sb, lb.string):
+        y.lists.list_style_type = la
+    if y.box.text_overflow != a^.box.text_overflow:
+        computed.TextOverflow ta = a^.box.text_overflow
+        computed.TextOverflow tb = y.box.text_overflow
+        if ta.start.kind == tb.start.kind && ta.end.kind == tb.end.kind && same_str(sa, ta.start.string, sb, tb.start.string) && same_str(sa, ta.end.string, sb, tb.end.string):
+            y.box.text_overflow = ta
+    computed.canonical_fx(sa, &a^.fx, sb, &y.fx)
+    computed.canonical_grid(sa, &a^.grid, sb, &y.grid)
+    return y
+
+// Whether style `a` of store `sa` and style `b` of store `sb` hold the same
+// computed values (texts and lists compared by content; calc() and
+// box-shadow by position, so equal only within one store).
+bool styles_equal(^computed.StyleStore sa, ^computed.ComputedStyle a, ^computed.StyleStore sb, ^computed.ComputedStyle b):
+    computed.ComputedStyle x = a^
+    computed.ComputedStyle y = canonical(sa, a, sb, b)
+    return x == y
+
+// The first node at which two styled trees differ (kind, links, element,
+// text, or computed style by value), or -1 when they are the same: for
+// tests and the debug comparison of an incremental restyle with a
+// from-scratch one.
+i32 first_difference(^Styled a, ^Styled b):
+    ^styletree.Tree ta = &a^.tree
+    ^styletree.Tree tb = &b^.tree
+    i64 n = #len(ta^.nodes)
+    if #len(tb^.nodes) < n:
+        n = #len(tb^.nodes)
+    for i in 0..<n:
+        styletree.Node x = ta^.nodes[i]
+        styletree.Node y = tb^.nodes[i]
+        if x.kind != y.kind || x.flags != y.flags || x.parent != y.parent || x.first_child != y.first_child || x.next_sibling != y.next_sibling || x.dom != y.dom:
+            return i32(i)
+        if x.kind == styletree.NodeKind.Text || x.kind == styletree.NodeKind.Marker:
+            if styletree.text_of(ta, i32(i)) != styletree.text_of(tb, i32(i)):
+                return i32(i)
+        if !styles_equal(&a^.store, &a^.store.styles[x.style], &b^.store, &b^.store.styles[y.style]):
+            return i32(i)
+    if #len(ta^.nodes) != #len(tb^.nodes):
+        return i32(n)
+    return -1
+
+// How much `b` (new) differs from `a` (old).
+ChangeLevel classify(^computed.StyleStore st, ^computed.ComputedStyle a, ^computed.ComputedStyle b):
+    computed.ComputedStyle x = a^
+    computed.ComputedStyle y = canonical(st, a, st, b)
+    if x == y:
+        return ChangeLevel.None
+    if x.box.display != y.box.display || x.box.position != y.box.position || x.lists != y.lists:
+        return ChangeLevel.BoxTree
+    // Table spans place cells in the grid, which box generation records.
+    if x.table.col_span != y.table.col_span || x.table.row_span != y.table.row_span:
+        return ChangeLevel.BoxTree
+    // Paint-only properties: take the old values and compare the rest.
+    y.paint.background_color = x.paint.background_color
+    y.paint.background_clip = x.paint.background_clip
+    y.paint.decoration_line = x.paint.decoration_line
+    y.paint.decoration_style = x.paint.decoration_style
+    y.paint.decoration_color = x.paint.decoration_color
+    y.paint.decoration_thickness = x.paint.decoration_thickness
+    y.paint.box_shadow = x.paint.box_shadow
+    y.paint.bg_clips = x.paint.bg_clips
+    y.paint.bg_images = x.paint.bg_images
+    y.paint.bg_pos_x = x.paint.bg_pos_x
+    y.paint.bg_pos_y = x.paint.bg_pos_y
+    y.paint.bg_sizes = x.paint.bg_sizes
+    y.paint.bg_repeats = x.paint.bg_repeats
+    y.paint.bg_origins = x.paint.bg_origins
+    y.box.object_fit = x.box.object_fit
+    y.box.object_position_x = x.box.object_position_x
+    y.box.object_position_y = x.box.object_position_y
+    y.text.color = x.text.color
+    y.border.top.color = x.border.top.color
+    y.border.right.color = x.border.right.color
+    y.border.bottom.color = x.border.bottom.color
+    y.border.left.color = x.border.left.color
+    y.border.outline_width = x.border.outline_width
+    y.border.outline_style = x.border.outline_style
+    y.border.outline_color = x.border.outline_color
+    y.border.outline_offset = x.border.outline_offset
+    y.ui = x.ui
+    // Transforms are painted (a transform appearing, disappearing or a
+    // change of the engine's flags changes stacking and containing blocks:
+    // Layout); the animation lists change nothing on screen by themselves.
+    if computed.transform_presence_same(&x, &y) && (x.paint.opacity < 1.0) == (y.paint.opacity < 1.0):
+        y.fx.transform = x.fx.transform
+        y.fx.origin = x.fx.origin
+        y.fx.box = x.fx.box
+        y.fx.translate = x.fx.translate
+        y.fx.rotate = x.fx.rotate
+        y.fx.scale = x.fx.scale
+        y.paint.opacity = x.paint.opacity
+    y.fx.transition_property = x.fx.transition_property
+    y.fx.transition_duration = x.fx.transition_duration
+    y.fx.transition_timing = x.fx.transition_timing
+    y.fx.transition_delay = x.fx.transition_delay
+    y.fx.transition_behavior = x.fx.transition_behavior
+    y.fx.animation_name = x.fx.animation_name
+    y.fx.animation_duration = x.fx.animation_duration
+    y.fx.animation_timing = x.fx.animation_timing
+    y.fx.animation_delay = x.fx.animation_delay
+    y.fx.animation_iteration = x.fx.animation_iteration
+    y.fx.animation_direction = x.fx.animation_direction
+    y.fx.animation_fill = x.fx.animation_fill
+    y.fx.animation_play = x.fx.animation_play
+    if x.text.visibility != computed.Visibility.Collapse && y.text.visibility != computed.Visibility.Collapse:
+        y.text.visibility = x.text.visibility
+    if x == y:
+        return ChangeLevel.Paint
+    return ChangeLevel.Layout
+
+// Whether custom-property scopes `a` (old) and `b` (new) bind the same values.
+private bool scope_same(^Engine e, i32 a, i32 b):
+    if a == b:
+        return true
+    if a < 0 || b < 0:
+        return false
+    VarScope sa = e^.scopes[a]
+    VarScope sb = e^.scopes[b]
+    if sa.parent != sb.parent || sa.count != sb.count:
+        return false
+    []const char8 all = e^.vtext
+    for k in 0..<sa.count:
+        VarBinding x = e^.binds[sa.begin + k]
+        VarBinding y = e^.binds[sb.begin + k]
+        if x.custom != y.custom || x.invalid != y.invalid || x.len != y.len:
+            return false
+        if !x.invalid && all[x.begin..<x.begin + x.len] != all[y.begin..<y.begin + y.len]:
+            return false
+    return true
+
+// ── the walk's hooks (pipeline.dado) ────────────────────────────────────────
+
+private void record(^Session s, ElemCache c):
+    using arena.allocator(&s^.tree_mem[s^.tree_next]):
+        s^.cache = #append(s^.cache, c)
+        s^.cur_entry = i32(#len(s^.cache) - 1)
+        s^.cache_of[lexbor.node_key(c.dom)] = s^.cur_entry
+
+// A style for a pseudo-element slot: its old index rewritten in place when
+// it had one, else a new entry.
+private i32 put_style(^Engine e, i32 old, ^computed.ComputedStyle s):
+    if old >= 0:
+        e^.store.styles[old] = s^
+        return old
+    return computed.add_style(&e^.store, s)
+
+private ChangeLevel pseudo_level(^Engine e, bool had, i32 old, bool has, ^computed.ComputedStyle now):
+    if had != has:
+        return ChangeLevel.BoxTree
+    if !has || old < 0:
+        return ChangeLevel.None
+    return classify(&e^.store, &e^.store.styles[old], now)
+
+// Styles element `el` for walk_element in a session: reuses the previous
+// walk's styles when it may (see the file comment), else computes them and
+// compares. Fills `out` (store indices set); answers (displayed, the
+// children's `sub`, the children's `pchanged`).
+(bool, bool, bool) session_element(^Session s, ^Walker w, lexbor.Node el, ^computed.ComputedStyle parent, ElemInfo pinfo, i32 parent_scope, computed.Display box_parent, bool has_box_parent, bool is_root, bool sub, bool pchanged, ^ElemStyles out):
+    ^Engine e = w^.e
+    u64 key = lexbor.node_key(el)
+    i32 pc = -1
+    if s^.prev_valid:
+        try pc = s^.prev_of[key] else:
+            pc = -1
+    u8 dirt = 0
+    try dirt = s^.dirty[key] else:
+        dirt = 0
+    bool csub = sub || (dirt & DIRTY_SUBTREE) != 0
+    lexbor.Node pdom = lexbor.parent(el)
+    ElemCache old
+    if pc >= 0:
+        old = s^.prev[pc]
+    s^.cur_level = ChangeLevel.None
+    ElemCache c
+    c.dom = el
+    c.parent_dom = pdom
+    c.node = -1
+    c.parent_scope = parent_scope
+    c.box_parent = box_parent
+    c.has_box_parent = has_box_parent
+    bool reuse = pc >= 0 && !s^.all && !sub && !pchanged && (dirt & DIRTY_SELF) == 0 && old.parent_dom == pdom && old.parent_scope == parent_scope && old.box_parent == box_parent && old.has_box_parent == has_box_parent
+    if reuse:
+        c.none = old.none
+        c.style = old.style
+        c.marker_style = old.marker_style
+        c.before_style = old.before_style
+        c.after_style = old.after_style
+        c.list_item = old.list_item
+        c.has_before = old.has_before
+        c.has_after = old.has_after
+        c.scope = old.scope
+        c.info = old.info
+        record(s, c)
+        if old.none:
+            return (false, csub, false)
+        ElemStyles r
+        r.s = e^.store.styles[old.style]
+        r.info = old.info
+        r.scope = old.scope
+        r.list_item = old.list_item
+        r.has_before = old.has_before
+        r.has_after = old.has_after
+        r.sid = old.style
+        r.msid = old.marker_style
+        r.bsid = old.before_style
+        r.asid = old.after_style
+        if r.msid >= 0:
+            r.ms = e^.store.styles[r.msid]
+        if r.bsid >= 0:
+            r.bs = e^.store.styles[r.bsid]
+        if r.asid >= 0:
+            r.as = e^.store.styles[r.asid]
+        if is_root:
+            w^.root_size = s^.root_size
+            w^.root_lh = s^.root_lh
+            w^.root_ratios = s^.root_ratios
+        out^ = r
+        return (true, csub, false)
+    s^.recomputed += 1
+    s^.anim_old = old
+    s^.anim_has_old = pc >= 0 && !old.none
+    ElemStyles r = compute_element(w, el, parent, pinfo, parent_scope, box_parent, has_box_parent, is_root)
+    if is_root:
+        bool root_moved = w^.root_size != s^.root_size || w^.root_lh != s^.root_lh || w^.root_ratios != s^.root_ratios
+        if root_moved && s^.prev_valid:
+            // rem, rlh, rex, … of every element may have changed.
+            s^.all = true
+        s^.root_size = w^.root_size
+        s^.root_lh = w^.root_lh
+        s^.root_ratios = w^.root_ratios
+    bool had = pc >= 0 && !old.none
+    if r.s.box.display.box == computed.DisplayBox.None:
+        c.none = true
+        c.style = -1
+        c.marker_style = -1
+        c.before_style = -1
+        c.after_style = -1
+        c.scope = r.scope
+        c.info = r.info
+        record(s, c)
+        if had:
+            s^.max_level = ChangeLevel.BoxTree
+        return (false, csub, true)
+    bool same = false
+    if had:
+        ChangeLevel lvl = classify(&e^.store, &e^.store.styles[old.style], &r.s)
+        lvl = max_level(lvl, pseudo_level(e, old.list_item, old.marker_style, r.list_item, &r.ms))
+        lvl = max_level(lvl, pseudo_level(e, old.has_before, old.before_style, r.has_before, &r.bs))
+        lvl = max_level(lvl, pseudo_level(e, old.has_after, old.after_style, r.has_after, &r.as))
+        same = lvl == ChangeLevel.None && r.info == old.info && scope_same(e, old.scope, r.scope)
+        if same:
+            r.scope = old.scope
+            r.sid = old.style
+            r.msid = old.marker_style
+            r.bsid = old.before_style
+            r.asid = old.after_style
+        else:
+            if lvl == ChangeLevel.None:
+                // Only what the children inherit through ElemInfo or var() changed.
+                lvl = ChangeLevel.Layout
+            s^.cur_level = lvl
+            r.sid = put_style(e, old.style, &r.s)
+            r.msid = put_style(e, old.marker_style if r.list_item else -1, &r.ms) if r.list_item else -1
+            r.bsid = put_style(e, old.before_style if r.has_before else -1, &r.bs) if r.has_before else -1
+            r.asid = put_style(e, old.after_style if r.has_after else -1, &r.as) if r.has_after else -1
+    else:
+        s^.cur_level = ChangeLevel.BoxTree
+        r.sid = computed.add_style(&e^.store, &r.s)
+        if r.list_item:
+            r.msid = computed.add_style(&e^.store, &r.ms)
+        if r.has_before:
+            r.bsid = computed.add_style(&e^.store, &r.bs)
+        if r.has_after:
+            r.asid = computed.add_style(&e^.store, &r.as)
+    c.none = false
+    c.style = r.sid
+    c.marker_style = r.msid
+    c.before_style = r.bsid
+    c.after_style = r.asid
+    c.list_item = r.list_item
+    c.has_before = r.has_before
+    c.has_after = r.has_after
+    c.scope = r.scope
+    c.info = r.info
+    record(s, c)
+    out^ = r
+    return (true, csub, !same)
+
+// The element just styled by `session_element` got styletree node `node`.
+void session_placed(^Session s, lexbor.Node el, i32 node):
+    s^.cache[s^.cur_entry].node = node
+    if s^.cur_level != ChangeLevel.None:
+        using arena.allocator(&s^.tree_mem[s^.tree_next]):
+            s^.changes = #append(s^.changes, NodeChange(node, s^.cur_level))
+        s^.max_level = max_level(s^.max_level, s^.cur_level)
+
+// Whether trees `a` and `b` have the same shape (kind, flags, style index,
+// links, element, node for node; a text node replaced by another at the same
+// place — `textContent = …` — is the same node with a new text); text and
+// marker nodes whose text differs
+// are listed in the session's changes at Layout level (layout reshapes
+// them under relayout boundaries).
+private bool same_tree(^Session s, ^styletree.Tree a, ^styletree.Tree b):
+    if #len(a^.nodes) != #len(b^.nodes) || a^.root != b^.root:
+        return false
+    for i in 0..<#len(a^.nodes):
+        styletree.Node x = a^.nodes[i]
+        styletree.Node y = b^.nodes[i]
+        if x.kind != y.kind || x.flags != y.flags || x.style != y.style || x.parent != y.parent || x.first_child != y.first_child || x.next_sibling != y.next_sibling || (x.dom != y.dom && !(x.kind == styletree.NodeKind.Text && y.kind == styletree.NodeKind.Text)):
+            return false
+    for i in 0..<#len(a^.nodes):
+        styletree.Node x = a^.nodes[i]
+        if x.kind == styletree.NodeKind.Text || x.kind == styletree.NodeKind.Marker:
+            if styletree.text_of(a, i32(i)) != styletree.text_of(b, i32(i)):
+                using arena.allocator(&s^.tree_mem[s^.tree_next]):
+                    s^.changes = #append(s^.changes, NodeChange(i32(i), ChangeLevel.Layout))
+                s^.max_level = max_level(s^.max_level, ChangeLevel.Layout)
+    return true
+
+// One walk of the session (the sheets are collected): `full` computes every
+// element into a fresh store (and starts the walk diagnostics again), else
+// the previous walk is reused as `s.dirty` and `s.all` allow.
+void walk_session(^Session s, bool full):
+    ^Engine e = &s^.e
+    styletree.Tree old_tree = e^.tree
+    bool had_tree = s^.prev_valid
+    s^.tree_next = 1 - s^.tree_cur
+    arena.reset(&s^.tree_mem[s^.tree_next])
+    i64 hint = #len(old_tree.nodes) + 64
+    using arena.allocator(&s^.tree_mem[s^.tree_next]):
+        e^.tree = styletree.new_tree()
+        e^.tree.nodes = #reserve(e^.tree.nodes, hint)
+        e^.tree.text = #reserve(e^.tree.text, #len(old_tree.text) + 256)
+        s^.cache = nil
+        s^.cache = #reserve(s^.cache, hint)
+        {u64: i32} m
+        s^.cache_of = m
+        s^.changes = nil
+        s^.changes = #reserve(s^.changes, 16)
+    s^.max_level = ChangeLevel.None
+    s^.recomputed = 0
+    if full:
+        s^.store_cur = 1 - s^.store_cur
+        arena.reset(&s^.store_mem[s^.store_cur])
+        using arena.allocator(&s^.store_mem[s^.store_cur]):
+            e^.store = computed.new_store()
+            e^.store.styles = #reserve(e^.store.styles, hint)
+        #truncate(e^.scopes, 0)
+        #truncate(e^.binds, 0)
+        s^.wdiags.free()
+        diag_reset(s)
+        s^.all = true
+        s^.prev_valid = false
+        s^.full_walks += 1
+    else:
+        s^.walks += 1
+    e^.diags = &s^.wdiags
+    restart_walk(e)
+    using s^.keep:
+        walk_document(e, s)
+    if e^.cscope.needs_second_walk():
+        // `reversed()` counters with no start value: their initial values are
+        // known now; walk again from scratch with them.
+        using arena.allocator(&s^.store_mem[s^.store_cur]):
+            e^.store = computed.new_store()
+            e^.store.styles = #reserve(e^.store.styles, hint)
+        using arena.allocator(&s^.tree_mem[s^.tree_next]):
+            e^.tree = styletree.new_tree()
+            e^.tree.nodes = #reserve(e^.tree.nodes, hint)
+            s^.cache = nil
+            {u64: i32} m2
+            s^.cache_of = m2
+            s^.changes = nil
+        #truncate(e^.scopes, 0)
+        #truncate(e^.binds, 0)
+        s^.all = true
+        s^.prev_valid = false
+        full = true
+        restart_walk(e)
+        using s^.keep:
+            walk_document(e, s)
+    s^.same = !full && had_tree && same_tree(s, &old_tree, &e^.tree)
+    s^.tree_cur = s^.tree_next
+    s^.prev = s^.cache
+    s^.prev_of = s^.cache_of
+    s^.prev_valid = true
+    s^.all = false
+
+// Background lists of `y` (store `sb`) that read the same as `a`'s (store
+// `sa`) replaced by `a`'s: a restyle that recomputes the same backgrounds
+// is no change.
+private void canonical_backgrounds(^computed.StyleStore sa, ^computed.ComputedStyle a, ^computed.StyleStore sb, ^computed.ComputedStyle y):
+    computed.PaintProps pa = a^.paint
+    if y^.paint.bg_images != pa.bg_images && same_images(sa, pa.bg_images, sb, y^.paint.bg_images):
+        y^.paint.bg_images = pa.bg_images
+    if y^.paint.bg_pos_x != pa.bg_pos_x && same_run_positions(sa, pa.bg_pos_x, sb, y^.paint.bg_pos_x):
+        y^.paint.bg_pos_x = pa.bg_pos_x
+    if y^.paint.bg_pos_y != pa.bg_pos_y && same_run_positions(sa, pa.bg_pos_y, sb, y^.paint.bg_pos_y):
+        y^.paint.bg_pos_y = pa.bg_pos_y
+    if y^.paint.bg_sizes != pa.bg_sizes && same_sizes(sa, pa.bg_sizes, sb, y^.paint.bg_sizes):
+        y^.paint.bg_sizes = pa.bg_sizes
+    if y^.paint.bg_repeats != pa.bg_repeats && same_repeats(sa, pa.bg_repeats, sb, y^.paint.bg_repeats):
+        y^.paint.bg_repeats = pa.bg_repeats
+    if y^.paint.bg_origins != pa.bg_origins && same_boxes(sa, pa.bg_origins, sb, y^.paint.bg_origins):
+        y^.paint.bg_origins = pa.bg_origins
+    if y^.paint.bg_clips != pa.bg_clips && same_boxes(sa, pa.bg_clips, sb, y^.paint.bg_clips):
+        y^.paint.bg_clips = pa.bg_clips
+
+private bool same_run_positions(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    for k in 0..<a.count:
+        if sa^.positions[a.begin + k] != sb^.positions[b.begin + k]:
+            return false
+    return true
+
+private bool same_sizes(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    for k in 0..<a.count:
+        if sa^.sizes[a.begin + k] != sb^.sizes[b.begin + k]:
+            return false
+    return true
+
+private bool same_repeats(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    for k in 0..<a.count:
+        if sa^.repeats[a.begin + k] != sb^.repeats[b.begin + k]:
+            return false
+    return true
+
+private bool same_boxes(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    for k in 0..<a.count:
+        if sa^.boxes[a.begin + k] != sb^.boxes[b.begin + k]:
+            return false
+    return true
+
+private bool same_images(^computed.StyleStore sa, computed.ListRef a, ^computed.StyleStore sb, computed.ListRef b):
+    if a.count != b.count:
+        return false
+    for k in 0..<a.count:
+        computed.ImageValue x = sa^.images[a.begin + k]
+        computed.ImageValue y = sb^.images[b.begin + k]
+        if x.kind != y.kind || !same_str(sa, x.url, sb, y.url):
+            return false
+        if x.kind == computed.ImageKind.Gradient:
+            computed.Gradient gx = sa^.gradients[x.gradient]
+            computed.Gradient gy = sb^.gradients[y.gradient]
+            if gx.stops.count != gy.stops.count:
+                return false
+            for j in 0..<gx.stops.count:
+                if sa^.stops[gx.stops.begin + j] != sb^.stops[gy.stops.begin + j]:
+                    return false
+            gy.stops = gx.stops
+            if gx != gy:
+                return false
+    return true

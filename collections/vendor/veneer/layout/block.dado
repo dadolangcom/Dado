@@ -1,0 +1,647 @@
+package layout
+
+// Block formatting contexts: CSS 2.1 §10.3.3 (widths), §10.6.3 (heights),
+// §8.3.1 (margin collapsing), Sizing 3 (min/max, box-sizing, intrinsic
+// keywords), Box Alignment 3 §5–6 in block layout.
+//
+// Coordinates during layout: a fragment's `rect` is relative to the border
+// box of its `container` fragment; `absolutize` (document.dado) makes them
+// absolute at the end. A box is laid out by `layout_block`, which answers
+// its size and margin struts; its *parent* places it.
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+
+// A set of adjoining margins being collapsed (CSS 2.1 §8.3.1): the largest
+// positive and the most negative; the collapsed margin is their sum.
+type Strut:
+    f32 pos
+    f32 neg
+
+// Adds one margin to the set.
+void strut_add(^Strut s, f32 m):
+    if m > s^.pos:
+        s^.pos = m
+    if m < s^.neg:
+        s^.neg = m
+
+// Adds another set's margins to this one.
+void strut_join(^Strut s, Strut o):
+    strut_add(s, o.pos)
+    strut_add(s, o.neg)
+
+// The collapsed margin: the largest positive plus the most negative.
+f32 strut_sum(Strut s):
+    return s.pos + s.neg
+
+// A set holding one margin.
+Strut strut_of(f32 m):
+    Strut s
+    strut_add(&s, m)
+    return s
+
+// What laying out a block-level box answers to its parent.
+type BlockResult:
+    i32 frag
+    // Border-box size.
+    f32 width
+    f32 height
+    // Used margins (margin_left/right after auto and over-constraint
+    // resolution; top/bottom as computed, auto = 0).
+    f32 margin_left
+    f32 margin_right
+    f32 margin_top
+    f32 margin_bottom
+    // The margins its top / bottom border edge contributes to collapsing:
+    // its own, joined with its children's where they adjoin.
+    Strut top
+    Strut bottom
+    // Its top and bottom margins adjoin (an empty box collapsing through).
+    bool through
+    // Baselines relative to its border-box top, or NO_BASELINE.
+    f32 first_baseline
+    f32 last_baseline
+    // Relative positioning offset (Position 3 §3.1), applied by `place`.
+    f32 rel_x
+    f32 rel_y
+
+// layout_block options.
+// Shrink-to-fit an auto width (atomic inlines, absolutely positioned boxes).
+const u32 LB_SHRINK = 1
+// The box sits on a line: its fragment is not linked into the parent's block children.
+const u32 LB_ON_LINE = 2
+// Lay the box out as if its `height` were auto (min/max-height still apply):
+// a column flex item's content size suggestion (Flexbox 1 §4.5).
+const u32 LB_AUTO_HEIGHT = 4
+
+// Margins of inline-axis sizes.
+type Widths:
+    // Content-box width.
+    f32 cw
+    f32 ml
+    f32 mr
+
+// Creates the fragment of `box`, child of `parent` (linked as a block-level
+// child unless `on_line`), with its style's stacking and clipping hints.
+i32 reserve_frag(^Ctx c, i32 box, i32 parent, bool on_line):
+    Box b = c.out.boxes[box]
+    computed.ComputedStyle s = st(c, b.style)
+    BoxFragment f
+    f.box = box
+    f.node = b.node
+    f.style = b.style
+    f.parent = parent
+    f.container = parent
+    f.first_child = -1
+    f.last_child = -1
+    f.next_sibling = -1
+    f.first_baseline = NO_BASELINE
+    f.last_baseline = NO_BASELINE
+    f.position = s.box.position
+    f.z_index = s.box.z_index
+    u16 fl = 0
+    if on_line:
+        fl |= FRAG_ON_LINE
+    if s.box.position != computed.Position.Static:
+        fl |= FRAG_POSITIONED
+        if !s.box.z_index.auto || s.box.position == computed.Position.Fixed || s.box.position == computed.Position.Sticky:
+            fl |= FRAG_STACKING_CONTEXT
+    if (b.flags & (BOX_FLEX_ITEM | BOX_GRID_ITEM)) != 0 && !s.box.z_index.auto:
+        // Flexbox 1 §4.3, Grid 1 §9: a flex or grid item with z-index other than auto is a stacking context.
+        fl |= FRAG_STACKING_CONTEXT
+    if s.paint.opacity < 1.0 || (s.fx.anim & computed.ANIM_OPACITY) != 0:
+        fl |= FRAG_OPACITY | FRAG_STACKING_CONTEXT
+    // Transforms (transform.dado).
+    if computed.has_transform(&s) && transformable(b.kind) && (b.flags & BOX_MARKER) == 0:
+        fl |= FRAG_TRANSFORM | FRAG_STACKING_CONTEXT
+    if (b.flags & BOX_ROOT) != 0:
+        fl |= FRAG_STACKING_CONTEXT
+    if (b.flags & (BOX_CLIP_X | BOX_CLIP_Y)) != 0 && b.node != c.out.overflow_node:
+        fl |= FRAG_CLIPS
+    if (b.flags & BOX_SCROLL) != 0 && b.node != c.out.overflow_node:
+        fl |= FRAG_SCROLL
+    f.flags = fl
+    i32 id = i32(#len(c.out.fragments))
+    c.out.fragments = #append(c.out.fragments, f)
+    for i32(#len(c.frag_link)) < id:
+        c.frag_link = #append(c.frag_link, -1)
+    #truncate(c.frag_link, id)
+    c.frag_link = #append(c.frag_link, parent if parent >= 0 && !on_line else -1)
+    if parent >= 0 && !on_line:
+        i32 last = c.out.fragments[parent].last_child
+        if last >= 0:
+            c.out.fragments[last].next_sibling = id
+        else:
+            c.out.fragments[parent].first_child = id
+        c.out.fragments[parent].last_child = id
+    if c.out.boxes[box].first_frag < 0:
+        c.out.boxes[box].first_frag = id
+    return id
+
+// The content-box inline size `sz` asks for, or -1 for auto / none / a
+// percentage of an indefinite width. `avail` is the space fit-content fills.
+f32 resolve_width(^Ctx c, i32 box, computed.Size sz, f32 cbw, f32 bp, bool border_box, f32 avail):
+    if sz.kind == computed.SizeKind.Lp:
+        if computed.has_percent(sz.lp) && cbw < 0.0:
+            return -1.0
+        f32 v = lp(c, sz.lp, cbw)
+        if border_box:
+            v -= bp
+        return v if v > 0.0 else 0.0
+    if sz.kind == computed.SizeKind.MinContent:
+        return min_content(c, box)
+    if sz.kind == computed.SizeKind.MaxContent:
+        return max_content(c, box)
+    if sz.kind == computed.SizeKind.FitContent:
+        return fit_content(c, box, avail)
+    if sz.kind == computed.SizeKind.FitContentLp:
+        f32 limit = lp(c, sz.lp, cbw)
+        if border_box:
+            limit -= bp
+        return minf(max_content(c, box), maxf(min_content(c, box), limit))
+    return -1.0
+
+// Sizing 3 §5.2: fit-content = min(max-content, max(min-content, available)).
+f32 fit_content(^Ctx c, i32 box, f32 avail):
+    return minf(max_content(c, box), maxf(min_content(c, box), avail))
+
+// The content-box block size `sz` asks for, or -1 for auto / none / the
+// intrinsic keywords (which behave as auto in the block axis, Sizing 3 §3.1)
+// / a percentage of an indefinite height (CSS 2.1 §10.5).
+f32 resolve_height(^Ctx c, computed.Size sz, f32 cbh, f32 bp, bool border_box):
+    if sz.kind != computed.SizeKind.Lp:
+        return -1.0
+    if computed.has_percent(sz.lp) && cbh < 0.0:
+        return -1.0
+    f32 v = lp(c, sz.lp, cbh)
+    if border_box:
+        v -= bp
+    return v if v > 0.0 else 0.0
+
+// The used justify-self of a block-level box (Box Alignment 3 §6.1): its
+// own, or for `auto` its parent's justify-items (legacy → normal).
+computed.AlignKeyword justify_self_of(^Ctx c, i32 box):
+    computed.ComputedStyle s = st(c, c.out.boxes[box].style)
+    computed.AlignValue js = s.flex.justify_self
+    if js.keyword == computed.AlignKeyword.Auto:
+        i32 p = c.out.boxes[box].parent
+        if p < 0:
+            return computed.AlignKeyword.Normal
+        computed.ComputedStyle ps = st(c, c.out.boxes[p].style)
+        js = ps.flex.justify_items
+        if js.keyword == computed.AlignKeyword.Legacy:
+            return computed.AlignKeyword.Normal
+    return js.keyword
+
+// 0 = start, 1 = center, 2 = end, -1 = normal/stretch for a justify-self keyword.
+private i32 justify_position(computed.AlignKeyword k):
+    if k == computed.AlignKeyword.Center:
+        return 1
+    if k == computed.AlignKeyword.End || k == computed.AlignKeyword.FlexEnd || k == computed.AlignKeyword.Right || k == computed.AlignKeyword.SelfEnd:
+        return 2
+    if k == computed.AlignKeyword.Start || k == computed.AlignKeyword.FlexStart || k == computed.AlignKeyword.Left || k == computed.AlignKeyword.SelfStart:
+        return 0
+    return -1
+
+// CSS 2.1 §10.3.3 for a block-level box in normal flow (§10.3.9 with
+// `shrink` for an atomic inline, or a forced width), with min/max-width (§10.4), box-sizing, the Sizing 3
+// keywords and justify-self.
+Widths block_widths(^Ctx c, i32 box, ^const computed.ComputedStyle s, f32 cbw, f32 bph, bool border_box, f32 forced, bool shrink):
+    bool mla = s^.box.margin_left.auto
+    bool mra = s^.box.margin_right.auto
+    f32 ml = margin(c, s^.box.margin_left, cbw)
+    f32 mr = margin(c, s^.box.margin_right, cbw)
+    f32 avail = cbw - ml - mr - bph
+    i32 jpos = -1
+    if !shrink && (c.out.boxes[box].flags & BOX_ROOT) == 0:
+        jpos = justify_position(justify_self_of(c, box))
+    f32 w = forced
+    bool table = (c.out.boxes[box].flags & BOX_TABLE) != 0
+    if table:
+        // Never below its min-content; fit-content when auto (table.dado).
+        w = table_used_width(c, box, s, cbw, bph, border_box, avail, forced)
+    if w < 0.0:
+        w = resolve_width(c, box, s^.box.width, cbw, bph, border_box, avail)
+        if w < 0.0 && (c.out.boxes[box].flags & BOX_REPLACED) == 0:
+            // aspect-ratio with a definite height (replaced.dado).
+            w = ratio_width(c, box, -1.0)
+        if w < 0.0 && (shrink || jpos >= 0 || (c.out.boxes[box].flags & (BOX_CONTROL | BOX_REPLACED)) != 0):
+            // A form control never stretches: its auto width is its intrinsic one (controls.dado).
+            // Box Alignment 3 §6.1: a non-stretch justify-self sizes an auto width as fit-content.
+            w = fit_content(c, box, maxf(avail, 0.0))
+    bool w_auto = w < 0.0
+    if w_auto:
+        w = avail
+    f32 mx = resolve_width(c, box, s^.box.max_width, cbw, bph, border_box, avail)
+    if mx >= 0.0 && w > mx && !table:
+        w = mx
+        w_auto = false
+    f32 mn = resolve_width(c, box, s^.box.min_width, cbw, bph, border_box, avail)
+    if mn < 0.0:
+        mn = 0.0
+    if w < mn && !table:
+        w = mn
+        w_auto = false
+    if shrink || w_auto:
+        return Widths(w, ml, mr)
+    f32 rest = cbw - w - bph
+    if mla || mra:
+        f32 fixed = (0.0 if mla else ml) + (0.0 if mra else mr)
+        if rest - fixed < 0.0:
+            // Auto margins are treated as zero; then over-constrained.
+            ml = 0.0 if mla else ml
+            mr = rest - ml
+        else if mla && mra:
+            ml = rest / 2.0
+            mr = rest / 2.0
+        else if mla:
+            ml = rest - mr
+        else:
+            mr = rest - ml
+        return Widths(w, ml, mr)
+    f32 free = rest - ml - mr
+    if free > 0.0 && jpos == 1:
+        ml += free / 2.0
+    else if free > 0.0 && jpos == 2:
+        ml += free
+    // Over-constrained: margin-right gives (direction is ltr).
+    mr = rest - ml
+    return Widths(w, ml, mr)
+
+// Position 3 §3.1: the offset of a relatively positioned box.
+private (f32 dx, f32 dy) relative_offset(^Ctx c, ^const computed.ComputedStyle s, f32 cbw, f32 cbh):
+    f32 dx = 0.0
+    f32 dy = 0.0
+    // Sticky offsets need the containing block and scrollport: `apply_sticky` (positioned.dado).
+    if s^.box.position != computed.Position.Relative:
+        return (0.0, 0.0)
+    if !s^.box.left.auto:
+        dx = lp(c, s^.box.left.lp, cbw)
+    else if !s^.box.right.auto:
+        dx = -lp(c, s^.box.right.lp, cbw)
+    if !s^.box.top.auto && (cbh >= 0.0 || !computed.has_percent(s^.box.top.lp)):
+        dy = lp(c, s^.box.top.lp, cbh)
+    else if !s^.box.bottom.auto && (cbh >= 0.0 || !computed.has_percent(s^.box.bottom.lp)):
+        dy = -lp(c, s^.box.bottom.lp, cbh)
+    return (dx, dy)
+
+// The relative offset of an inline box's style (for line content).
+(f32 dx, f32 dy) inline_relative_offset(^Ctx c, i32 style, f32 cbw):
+    computed.ComputedStyle s = st(c, style)
+    (f32 dx, f32 dy) = relative_offset(c, &s, cbw, -1.0)
+    return (dx, dy)
+
+// Puts a laid-out block-level box's border box at (x, y) relative to its
+// container, plus its relative offset.
+void place(^Ctx c, BlockResult r, f32 x, f32 y):
+    c.out.fragments[r.frag].rect.x = x + r.rel_x
+    c.out.fragments[r.frag].rect.y = y + r.rel_y
+
+// What laying out a container's in-flow content answers.
+type FlowResult:
+    // Content height, without the trailing margins in `pending`.
+    f32 y
+    // Margins at the end not yet resolved (they may collapse with the box's bottom).
+    Strut pending
+    // When the first in-flow content was reached: the margins collapsed into the box's top.
+    Strut top
+    // No in-flow content separates the top from the bottom.
+    bool at_top
+    // Baselines relative to the box's border-box top, or NO_BASELINE.
+    f32 first_baseline
+    f32 last_baseline
+
+// Lays out block-level box `box` in a containing block of content width
+// `cbw` and height `cbh` (-1 when indefinite), as a child of fragment
+// `parent`. `forced_cw` (>= 0) imposes a content width (flex items, the
+// flex agent), and `forced_ch` (>= 0) a content height, which is then
+// definite for the box's children (a flex item's flexed or stretched size,
+// Flexbox 1 §9.8); min/max-height are not applied to a forced height.
+// `opts` is LB_* flags. The parent places the fragment.
+BlockResult layout_block(^Ctx c, i32 box, f32 cbw, f32 cbh, i32 parent, f32 forced_cw, u32 opts, f32 forced_ch = -1.0):
+    // Every call is recorded (reuse.dado): its inputs and answer are what
+    // an incremental layout checks before reusing what surrounds the box.
+    i32 marker_in = c.line_marker
+    if c.trial_depth > 0 && box < i32(#len(c.call_head)):
+        // A trial (undone at once) asking what this pass already answered:
+        // the answer, on a fragment of the right size with no content.
+        // Nested flex containers measure the same boxes again and again.
+        i32 j = c.call_head[box]
+        for j >= 0:
+            CallRecord o = c.calls[j]
+            if o.cbw == cbw && o.cbh == cbh && o.fcw == forced_cw && o.fch == forced_ch && o.opts == opts && o.marker_in == marker_in:
+                return trial_answer(c, box, parent, cbw, opts, o.r)
+            j = o.next
+    FragMark m0 = frag_mark(c)
+    i32 bytes0 = i32(#len(c.out.text))
+    i32 seq0 = i32(#len(c.calls))
+    BlockResult r = layout_block_now(c, box, cbw, cbh, parent, forced_cw, opts, forced_ch)
+    record_call(c, box, cbw, cbh, forced_cw, forced_ch, opts, marker_in, r, m0, bytes0, seq0)
+    return r
+
+// A known answer `r` for a trial layout of `box`: its fragment, sized and
+// edged as layout_block would leave it, without its content.
+private BlockResult trial_answer(^Ctx c, i32 box, i32 parent, f32 cbw, u32 opts, BlockResult r):
+    i32 frag = reserve_frag(c, box, parent, (opts & LB_ON_LINE) != 0)
+    c.out.fragments[frag].rect.w = r.width
+    c.out.fragments[frag].rect.h = r.height
+    c.out.fragments[frag].margin = base.Edges(r.margin_top, r.margin_right, r.margin_bottom, r.margin_left)
+    c.out.fragments[frag].border = used_border(c, box)
+    c.out.fragments[frag].padding = used_padding(c, box, cbw)
+    c.out.fragments[frag].first_baseline = r.first_baseline
+    c.out.fragments[frag].last_baseline = r.last_baseline
+    BlockResult a = r
+    a.frag = frag
+    return a
+
+private BlockResult layout_block_now(^Ctx c, i32 box, f32 cbw, f32 cbh, i32 parent, f32 forced_cw, u32 opts, f32 forced_ch):
+    Box bx = c.out.boxes[box]
+    computed.ComputedStyle s = st(c, bx.style)
+    i32 frag = reserve_frag(c, box, parent, (opts & LB_ON_LINE) != 0)
+    // Table parts and collapsing tables have borders and paddings of their own (table.dado).
+    base.Edges bd = used_border(c, box)
+    base.Edges pd = used_padding(c, box, cbw)
+    f32 bph = bd.left + bd.right + pd.left + pd.right
+    f32 bpv = bd.top + bd.bottom + pd.top + pd.bottom
+    bool bb = s.box.box_sizing == computed.BoxSizing.BorderBox
+    Widths w = block_widths(c, box, &s, cbw, bph, bb, forced_cw, (opts & LB_SHRINK) != 0)
+    f32 mt = margin(c, s.box.margin_top, cbw)
+    f32 mb = margin(c, s.box.margin_bottom, cbw)
+    f32 spec_h = resolve_height(c, s.box.height, cbh, bpv, bb)
+    if (opts & LB_AUTO_HEIGHT) != 0:
+        spec_h = -1.0
+    f32 min_h = resolve_height(c, s.box.min_height, cbh, bpv, bb)
+    if min_h < 0.0:
+        min_h = 0.0
+    f32 max_h = resolve_height(c, s.box.max_height, cbh, bpv, bb)
+    if max_h < 0.0:
+        max_h = computed.LARGE_PX
+    if spec_h < 0.0 && forced_ch < 0.0:
+        // aspect-ratio, or a replaced box's natural height (replaced.dado).
+        f32 rh = ratio_height(c, box, w.cw, bph, bpv)
+        if rh >= 0.0:
+            spec_h = rh
+    if forced_ch >= 0.0:
+        spec_h = forced_ch
+        min_h = 0.0
+        max_h = computed.LARGE_PX
+    f32 child_cbh = -1.0
+    if spec_h >= 0.0:
+        child_cbh = maxf(minf(spec_h, max_h), min_h)
+    bool bfc = (bx.flags & BOX_BFC_ROOT) != 0
+    bool can_top = !bfc && bd.top == 0.0 && pd.top == 0.0
+    bool can_bottom = !bfc && bd.bottom == 0.0 && pd.bottom == 0.0 && spec_h < 0.0
+    f32 ox = bd.left + pd.left
+    f32 oy = bd.top + pd.top
+    // A fieldset's rendered legend sits on its top border (controls.dado).
+    f32 legend_dy = 0.0
+    if (bx.flags & BOX_HAS_LEGEND) != 0:
+        legend_dy = layout_rendered_legend(c, box, frag, w.cw, child_cbh, bd, pd)
+        oy += legend_dy
+    i32 first_new = i32(#len(c.out.fragments))
+    i32 first_line = i32(#len(c.out.lines))
+    i32 first_text = i32(#len(c.out.texts))
+    FlowResult fr
+    fr.first_baseline = NO_BASELINE
+    fr.last_baseline = NO_BASELINE
+    // An outside marker goes on its list item's first line box (Lists 3 §3.1
+    // leaves the placement open; Blink and Gecko align it on that line's
+    // baseline, and it takes part in the line's height). A box that
+    // establishes a formatting context keeps its lines from an ancestor's marker.
+    i32 saved_marker = c.line_marker
+    if bx.marker >= 0 && (bx.flags & (BOX_FLEX | BOX_GRID)) == 0:
+        c.line_marker = bx.marker
+    else if bfc:
+        c.line_marker = -1
+    if (bx.flags & BOX_TABLE) != 0:
+        // A table (table.dado) is as tall as its rows; `height` and min-height grow them.
+        fr = layout_table(c, box, frag, w.cw, child_cbh if forced_ch < 0.0 else -1.0, bd, pd, min_h, forced_ch)
+        spec_h = -1.0
+        min_h = 0.0
+        max_h = computed.LARGE_PX
+    else if (bx.flags & BOX_FLEX) != 0:
+        fr = layout_flex(c, box, frag, w.cw, child_cbh, ox, oy, min_h, max_h)
+    else if (bx.flags & BOX_GRID) != 0:
+        fr = layout_grid(c, box, frag, w.cw, child_cbh, ox, oy, min_h, max_h)
+    else if is_island_box(c, box):
+        fr = control_flow(c, box)
+    else if (bx.flags & BOX_INLINE_CONTENT) != 0:
+        InlineResult ir = layout_inline(c, box, frag, w.cw, ox, oy)
+        fr.y = ir.height
+        fr.at_top = ir.lines == 0
+        fr.top = strut_of(mt)
+        if fr.at_top && can_top:
+            fr.pending = strut_of(mt)
+        fr.first_baseline = ir.first_baseline
+        fr.last_baseline = ir.last_baseline
+    else:
+        fr = layout_block_children(c, box, frag, w.cw, child_cbh, ox, oy, can_top, mt)
+    c.line_marker = saved_marker
+    // Margins (CSS 2.1 §8.3.1).
+    Strut top
+    Strut trailing
+    if fr.at_top && can_top:
+        top = fr.pending
+    else:
+        top = fr.top if can_top else strut_of(mt)
+        trailing = fr.pending
+    f32 used = 0.0
+    f32 content_h = fr.y
+    Strut bottom
+    if can_bottom:
+        used = maxf(minf(content_h, max_h), min_h)
+        if used > content_h + 0.001:
+            // min-height made the box taller than its content: the last
+            // child's margin stays inside instead of collapsing through
+            // (what Blink and Gecko do; CSS 2.1 §8.3.1 is silent).
+            content_h += strut_sum(trailing)
+            used = maxf(minf(content_h, max_h), min_h)
+            bottom = strut_of(mb)
+        else:
+            bottom = trailing
+            strut_add(&bottom, mb)
+    else:
+        content_h += strut_sum(trailing)
+        used = spec_h if spec_h >= 0.0 else content_h
+        used = maxf(minf(used, max_h), min_h)
+        bottom = strut_of(mb)
+    // CSS 2.1 §8.3.1: a box's own top and bottom margins adjoin when it has
+    // no in-flow content, no border or padding, does not establish a BFC, and
+    // has zero min-height and a computed height of zero *or* auto.
+    bool zero_or_auto_h = spec_h < 0.0 || (spec_h == 0.0 && forced_ch < 0.0)
+    bool through = fr.at_top && can_top && !bfc && bd.bottom == 0.0 && pd.bottom == 0.0 && zero_or_auto_h && used == 0.0
+    // Box Alignment 3 §5.1: align-content on a block container.
+    if used > content_h && (bx.flags & (BOX_FLEX | BOX_GRID)) == 0:
+        f32 shift = align_content_shift(&s, used - content_h)
+        if (bx.flags & BOX_CONTROL) != 0:
+            // A button's content is centred in the block axis (HTML §15.5.2).
+            shift = (used - content_h) / 2.0
+        if shift != 0.0:
+            shift_content(c, frag, first_new, first_line, first_text, shift)
+            if fr.first_baseline != NO_BASELINE:
+                fr.first_baseline += shift
+            if fr.last_baseline != NO_BASELINE:
+                fr.last_baseline += shift
+    if (bx.flags & BOX_CONTROL) != 0:
+        (f32 cfb, f32 clb) = control_baselines(c, box, fr.first_baseline, used, used + bpv, oy)
+        fr.first_baseline = cfb
+        fr.last_baseline = clb
+    BlockResult r
+    r.frag = frag
+    r.width = w.cw + bph
+    r.height = used + bpv + legend_dy
+    r.margin_left = w.ml
+    r.margin_right = w.mr
+    r.margin_top = mt
+    r.margin_bottom = mb
+    r.top = top
+    r.bottom = bottom
+    r.through = through
+    r.first_baseline = fr.first_baseline
+    r.last_baseline = fr.last_baseline
+    (f32 dx, f32 dy) = relative_offset(c, &s, cbw, cbh)
+    r.rel_x = dx
+    r.rel_y = dy
+    c.out.fragments[frag].rect.w = r.width
+    c.out.fragments[frag].rect.h = r.height
+    c.out.fragments[frag].margin = base.Edges(mt, w.mr, mb, w.ml)
+    c.out.fragments[frag].border = bd
+    c.out.fragments[frag].padding = pd
+    c.out.fragments[frag].first_baseline = fr.first_baseline
+    c.out.fragments[frag].last_baseline = fr.last_baseline
+    if bx.marker >= 0:
+        layout_marker(c, box, frag, fr.first_baseline, ox, oy)
+    // Its size is known: lay out the absolutely positioned boxes it is the containing block of.
+    flush_positioned(c, box, frag)
+    return r
+
+// The block-axis offset align-content gives content with `free` extra
+// space in a block container (Box Alignment 3 §5.1; distribution values
+// fall back to start or safe center, overflow is never shifted up: safe).
+private f32 align_content_shift(^const computed.ComputedStyle s, f32 free):
+    computed.AlignKeyword k = s^.flex.align_content.keyword
+    if free <= 0.0:
+        return 0.0
+    if k == computed.AlignKeyword.Center || k == computed.AlignKeyword.SpaceAround || k == computed.AlignKeyword.SpaceEvenly:
+        return free / 2.0
+    if k == computed.AlignKeyword.End || k == computed.AlignKeyword.FlexEnd:
+        return free
+    return 0.0
+
+// Moves everything laid out inside `frag` since the given marks down by `dy`.
+private void shift_content(^Ctx c, i32 frag, i32 first_frag, i32 first_line, i32 first_text, f32 dy):
+    for i in first_frag..<#len(c.out.fragments):
+        if c.out.fragments[i].container == frag:
+            c.out.fragments[i].rect.y += dy
+    for i in first_line..<#len(c.out.lines):
+        if c.out.lines[i].parent == frag:
+            c.out.lines[i].rect.y += dy
+            c.out.lines[i].baseline += dy
+    for i in first_text..<#len(c.out.texts):
+        if c.out.texts[i].container == frag:
+            c.out.texts[i].origin.y += dy
+
+// Lays out the block-level children of `box` (content width `cw`, height
+// `cbh` or -1) with margin collapsing (CSS 2.1 §8.3.1). (ox, oy) is the
+// content box's offset in `frag`. `can_top`: the box's top margin may
+// collapse with its first child's (then `mt` starts the strut).
+FlowResult layout_block_children(^Ctx c, i32 box, i32 frag, f32 cw, f32 cbh, f32 ox, f32 oy, bool can_top, f32 mt):
+    FlowResult r
+    r.at_top = true
+    r.first_baseline = NO_BASELINE
+    r.last_baseline = NO_BASELINE
+    Strut pending
+    if can_top:
+        strut_add(&pending, mt)
+    f32 y = 0.0
+    i32 ch = c.out.boxes[box].first_child
+    for ch >= 0:
+        Box cb = c.out.boxes[ch]
+        if (cb.flags & BOX_RENDERED_LEGEND) != 0:
+            // Laid out on the border by layout_block (controls.dado).
+            ch = cb.next_sibling
+            continue
+        if (cb.flags & BOX_OUT_OF_FLOW) != 0:
+            // Its static position: where its top margin edge would be.
+            f32 sy = y if r.at_top else y + strut_sum(pending)
+            // Position 3 §3.5.2: a zero-thickness rectangle across the content box.
+            defer_positioned(c, ch, frag, StaticKind.Block, base.Rect(ox, oy + sy, cw, 0.0), -1)
+            ch = cb.next_sibling
+            continue
+        BlockResult k = layout_block(c, ch, cw, cbh, frag, -1.0, 0)
+        strut_join(&pending, k.top)
+        if k.through:
+            // Positioned as if its bottom margin were zero (§8.3.1).
+            f32 py = y if (r.at_top && can_top) else y + strut_sum(pending)
+            place(c, k, ox + k.margin_left, oy + py)
+            strut_join(&pending, k.bottom)
+            ch = cb.next_sibling
+            continue
+        f32 off = strut_sum(pending)
+        if r.at_top:
+            r.at_top = false
+            if can_top:
+                r.top = pending
+                off = 0.0
+        f32 cy = y + off
+        place(c, k, ox + k.margin_left, oy + cy)
+        if k.first_baseline != NO_BASELINE && r.first_baseline == NO_BASELINE:
+            r.first_baseline = oy + cy + k.first_baseline
+        if k.last_baseline != NO_BASELINE:
+            r.last_baseline = oy + cy + k.last_baseline
+        y = cy + k.height
+        pending = k.bottom
+        ch = cb.next_sibling
+    r.y = y
+    r.pending = pending
+    return r
+
+// Lists 3 §3.1: an outside marker sits in the list item's start margin, its
+// end edge against the content box's start, its baseline on the first line's
+// (or, with no line, where a first line of its own would put it).
+void layout_marker(^Ctx c, i32 box, i32 frag, f32 first_baseline, f32 ox, f32 oy):
+    i32 mbox = c.out.boxes[box].marker
+    Box m = c.out.boxes[mbox]
+    i32 font = font_for(c, m.style, false)
+    []const char8 t = styletree.text_of(c.tree, m.node)
+    i32 begin = i32(#len(c.out.text))
+    c.out.text = #append(c.out.text, ..t)
+    i32 end = i32(#len(c.out.text))
+    Item it = shaped_item(c, mbox, m.style, begin, end, font, false, false)
+    f32 mw = measure_text(c, it, begin, end)
+    text.FontMetrics fm = metrics(c, font)
+    f32 lh = line_height(c, m.style)
+    f32 ah = fm.ascent + half_leading(lh, fm)
+    f32 baseline = first_baseline
+    if baseline == NO_BASELINE:
+        baseline = oy + ah
+    f32 mx = ox - mw
+    TextFragment tf
+    tf.box = mbox
+    tf.style = m.style
+    tf.parent = frag
+    tf.container = frag
+    tf.line = -1
+    tf.text_begin = begin
+    tf.text_len = end - begin
+    tf.glyph_begin = i32(#len(c.out.glyphs))
+    emit_glyphs(c, it, begin, end, begin)
+    tf.glyph_count = i32(#len(c.out.glyphs)) - tf.glyph_begin
+    tf.font = font
+    tf.origin = base.Point(mx, baseline)
+    tf.width = mw
+    tf.ascent = fm.ascent
+    tf.descent = fm.descent
+    tf.letter_spacing = letter_spacing_of(c, m.style)
+    tf.word_spacing = word_spacing_of(c, m.style)
+    i32 ti = i32(#len(c.out.texts))
+    c.out.texts = #append(c.out.texts, tf)
+    MarkerFragment mk
+    mk.box = mbox
+    mk.style = m.style
+    mk.parent = frag
+    mk.rect = base.Rect(mx, baseline - ah, mw, lh)
+    mk.text = ti
+    c.out.markers = #append(c.out.markers, mk)

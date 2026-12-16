@@ -2,7 +2,9 @@
 // document symbols and folding ranges in process; the checker's diagnostics,
 // hover and definition from the compiler (`compiler.dado`, `query.dado`). JSON-RPC
 // over stdio; full-text sync. An edit owes its diagnostics, paid once 300 ms
-// pass with no message (Rust's `IDLE`); opening and saving pay at once.
+// pass with no message (Rust's `IDLE`); opening and saving pay at once. The
+// protocol's own business (cancellation, configuration, watched files,
+// progress, unknown methods) is `protocol.dado`'s.
 package main
 
 import "core:io"
@@ -10,6 +12,7 @@ import "core:json"
 import "core:os"
 import "core:os/fs"
 import "language:fmt"
+import "core:time"
 import "language:syntax"
 
 type Server:
@@ -17,7 +20,19 @@ type Server:
     ref [](ref []char8) texts
     ref []i64 versions
     ref []bool dirty
+    // When each document was last edited, in ms on `epoch`: its owed check is
+    // paid `idle_ms` after.
+    ref []i64 edit_at
     bool down
+    // `dado.lsp.idleDelayMs`, the quiet an edit's check waits for (clamped by
+    // `idle_clamp`), the clock it is counted on, and what the server has run:
+    // diagnostic checks, and every question to the compiler (`dado/stats`).
+    i64 idle_ms
+    time.Instant epoch
+    i64 checks
+    i64 asks
+    // Requests being answered while a check runs (`protocol.dado`'s `serve_ahead`).
+    bool serving
     // The compiler (`compiler.dado`): the configured path, the workspace
     // root, whether it was looked for, and `dado.showWarnings`.
     ref []char8 configured
@@ -25,26 +40,76 @@ type Server:
     bool looked
     Compiler comp
     bool show_warnings
+    // What the client said at `initialize` it can do: answer
+    // `workspace/configuration`, register file watchers, show progress.
+    bool can_pull
+    bool can_watch
+    bool can_progress
+    // The input, read ahead while the compiler runs (`protocol.dado`), and
+    // whether it has ended.
+    ^In input
+    bool eof
+    // The ids of `$/cancelRequest`s read ahead and not yet taken, as keys.
+    ref [](ref []char8) cancelled
+    // The run in flight: the request's id key, or the document whose
+    // diagnostics are being checked; `stopped` once a cancel or a newer edit
+    // has stopped it. When the check began, and its progress, if it shows one.
+    ref []char8 run_id
+    ref []char8 run_uri
+    bool stopped
+    time.Instant run_began
+    bool progress_on
+    i64 progress_n
+    // The server's own requests: the last id given, and the pending
+    // `workspace/configuration`'s id key.
+    i64 out_n
+    ref []char8 config_pending
+    // workspace/symbol's rows by file (`refs.dado`), kept while its
+    // modification time stands.
+    ref [](ref []char8) ws_paths
+    ref []i64 ws_mtimes
+    ref [](ref []char8) ws_rows
+    {[]const char8: i64} ws_index
+    // References (`refs.dado`): each scanned file's text by stamp, and each
+    // file's `--refs=` answer for a word by stamp.
+    ref [](ref []char8) rf_paths
+    ref []i64 rf_stamps
+    ref [](ref []char8) rf_texts
+    {[]const char8: i64} rf_index
+    ref [](ref []char8) rf_roots
+    ref [](ref [](ref []char8)) rf_lists
+    ref [](ref []char8) oc_keys
+    ref []i64 oc_stamps
+    ref [](ref []char8) oc_raw
+    ref []i64 oc_gens
+    {[]const char8: i64} oc_index
+    i64 rf_gen
+    // What each file's last finished check kept (`ide.dado`), by path.
+    ref [](ref []char8) ide_keys
+    ref []Ide ides
+    // The file the compiler writes a check's dump to.
+    ref []char8 ide_path
 
-    i64 find(^self, string8 uri):
+    i64 find(^self, []const char8 uri):
         for i in 0..<#len(self.uris):
-            string8 u = self.uris[i]
+            []const char8 u = self.uris[i]
             if u == uri: return i
         return -1
 
-    void put(^self, string8 uri, string8 text, i64 version):
+    void put(^self, []const char8 uri, []const char8 text, i64 version):
         i64 i = self.find(uri)
         if i < 0:
             self.uris = #append(self.uris, copy(uri))
             self.texts = #append(self.texts, copy(text))
             self.versions = #append(self.versions, version)
             self.dirty = #append(self.dirty, false)
+            self.edit_at = #append(self.edit_at, 0)
             return
         #delete(self.texts[i])
         self.texts[i] = copy(text)
         self.versions[i] = version
 
-    void drop(^self, string8 uri):
+    void drop(^self, []const char8 uri):
         i64 i = self.find(uri)
         if i < 0: return
         #delete(self.uris[i])
@@ -54,35 +119,64 @@ type Server:
         self.texts[i] = self.texts[last]
         self.versions[i] = self.versions[last]
         self.dirty[i] = self.dirty[last]
+        self.edit_at[i] = self.edit_at[last]
         #truncate(self.dirty, last)
+        #truncate(self.edit_at, last)
         #truncate(self.uris, last)
         #truncate(self.texts, last)
         #truncate(self.versions, last)
 
-private ref []char8 copy(string8 s):
+private ref []char8 copy([]const char8 s):
     ref []char8 o
     syntax.put(&o, s)
     return o
 
 i32 main(i32 argc, ^rawptr argv):
-    []string8 args = os.args(argc, argv)
+    [][]const char8 args = os.args(argc, argv)
     if #len(args) > 1 && args[1] == "--version":
         ref []char8 v = #format("dado-lsp ", #DADO_VERSION, "\n")
         _ = io.write_bytes(io.stdout(), v)
         #delete(v)
         return 0
     Server s
+    s.idle_ms = IDLE_DEFAULT
+    s.epoch = time.instant()
     In inp
+    s.input = &inp
     for !s.down:
         ref []char8 body
         if !message(&s, &inp, &body): return 1
-        string8 b = body
+        []const char8 b = body
         handle(&s, b)
         #delete(body)
     return 0
 
-// The milliseconds the typing has to stop before an owed check is paid.
-private const i32 IDLE = 300
+// The milliseconds the typing has to stop before an owed check is paid, by
+// default (`dado.lsp.idleDelayMs`), and the bounds a setting is held to: 0 or
+// less is the lower one, never a check on every change.
+private const i64 IDLE_DEFAULT = 750
+private const i64 IDLE_MIN = 100
+private const i64 IDLE_MAX = 60000
+
+i64 idle_clamp(i64 ms):
+    if ms < IDLE_MIN: return IDLE_MIN
+    if ms > IDLE_MAX: return IDLE_MAX
+    return ms
+
+// The milliseconds since the server began.
+i64 now_ms(^Server s):
+    return time.as_milliseconds(time.elapsed(s.epoch))
+
+// The milliseconds until the first owed check is due: -1 when none is owed.
+private i64 next_due(^Server s):
+    i64 best = -1
+    i64 now = now_ms(s)
+    for i in 0..<#len(s.uris):
+        if !s.dirty[i]: continue
+        i64 left = s.edit_at[i] + s.idle_ms - now
+        if left < 0: left = 0
+        if best < 0 || left < best: best = left
+    return best
 
 private foreign "./wait.h":
     i32 lsp_wait(i32 ms)
@@ -97,54 +191,44 @@ private type In:
 // at the input's end.
 private bool message(^Server s, ^In inp, ^ref []char8 body):
     for:
-        string8 all = inp.buf
-        string8 have = all[inp.at..<#len(all)]
-        i64 h = 0
-        for h + 3 < #len(have) && have[h..<h + 4] != "\r\n\r\n": h += 1
-        if h + 3 < #len(have):
-            i64 n = -1
-            string8 head = have[0..<h]
-            i64 k = 0
-            for k < #len(head):
-                i64 e = k
-                for e < #len(head) && head[e] != '\n': e += 1
-                string8 l = head[k..<e]
-                if #len(l) > 15 && l[0..<15] == "Content-Length:":
-                    n = 0
-                    for c in l[15..<#len(l)]:
-                        if c >= '0' && c <= '9': n = n * 10 + i64(u8(c) - u8('0'))
-                k = e + 1
-            if n < 0:
-                inp.at += h + 4
-                continue
-            if h + 4 + n <= #len(have):
-                body^ = #append(body^, ..have[h + 4..<h + 4 + n])
-                inp.at += h + 4 + n
-                return true
+        []const char8 all = inp.buf
+        []const char8 have = all[inp.at..<#len(all)]
+        i64 at = 0
+        i64 n = 0
+        i64 skip = 0
+        if framed(have, &at, &n, &skip):
+            body^ = #append(body^, ..have[at..<at + n])
+            inp.at += at + n
+            return true
+        if skip > 0:
+            inp.at += skip
+            continue
         if inp.at > 0:
             ref []char8 rest
             rest = #append(rest, ..all[inp.at..<#len(all)])
             #delete(inp.buf)
             inp.buf = rest
             inp.at = 0
-        bool owed = false
-        for d in s.dirty:
-            if d: owed = true
-        if owed && lsp_wait(IDLE) == 0:
+        i64 due = next_due(s)
+        if due >= 0 && lsp_wait(i32(due)) == 0:
             pay(s)
             continue
+        if s.eof: return false
         [65536]char8 chunk
         i64 got = lsp_read(rawptr(&chunk[0]), 65536)
         if got <= 0: return false
         inp.buf = #append(inp.buf, ..chunk[0..<got])
     return false
 
-// Every owed check, paid.
+// Every owed check that is due, paid, until a message is waiting: it goes
+// first, and the rest stay owed until the input is quiet again.
 private void pay(^Server s):
     for i in 0..<#len(s.uris):
         if !s.dirty[i]: continue
+        if s.edit_at[i] + s.idle_ms > now_ms(s): continue
+        if pending(s): return
         s.dirty[i] = false
-        string8 u = s.uris[i]
+        []const char8 u = s.uris[i]
         publish(s, u)
 
 private void send(^json.Writer w):
@@ -176,7 +260,7 @@ private void done(^json.Writer w):
     send(w)
 
 // `v.k`, or `v` itself when it has none (so a missing path reads as "").
-private json.Value member(json.Value v, string8 k):
+private json.Value member(json.Value v, []const char8 k):
     try json.Value x = v.get(k) else:
         return v
     return x
@@ -194,28 +278,36 @@ private i64 number(json.Value v):
         return -1
     return n
 
-private string8 text_at(json.Value v, string8 a, string8 b, string8 c):
+private []const char8 text_at(json.Value v, []const char8 a, []const char8 b, []const char8 c):
     json.Value x = member(v, a)
     if #len(b) > 0: x = member(x, b)
     if #len(c) > 0: x = member(x, c)
-    try string8 t = x.text() else:
+    try []const char8 t = x.text() else:
         return ""
     return t
 
-private void handle(^Server s, string8 body):
+private void handle(^Server s, []const char8 body):
     try json.Document doc = json.parse_text(body) else:
         return
     json.Value root = doc.root()
-    string8 method = text_at(root, "method", "", "")
+    []const char8 method = text_at(root, "method", "", "")
     bool request = root.has("id")
     json.Value params = member(root, "params")
-    string8 uri = text_at(params, "textDocument", "uri", "")
+    []const char8 uri = text_at(params, "textDocument", "uri", "")
+    if #len(method) == 0:
+        // An answer to one of the server's own requests.
+        if request: answered(s, root)
+        doc.destroy()
+        return
     if method == "initialize":
-        string8 ru = text_at(params, "rootUri", "", "")
+        []const char8 ru = text_at(params, "rootUri", "", "")
         if #len(ru) > 0: s.root = path_of(ru)
         else: syntax.put(&s.root, text_at(params, "rootPath", "", ""))
         syntax.put(&s.configured, text_at(params, "initializationOptions", "compilerPath", ""))
         s.show_warnings = flag_on(member(member(params, "initializationOptions"), "showWarnings"))
+        i64 idle = 0
+        if idle_setting(member(params, "initializationOptions"), &idle): s.idle_ms = idle_clamp(idle)
+        capable(s, member(params, "capabilities"))
         json.Writer w = reply(id_of(root))
         w.object()
         w.key("capabilities")
@@ -230,6 +322,40 @@ private void handle(^Server s, string8 body):
         w.boolean(true)
         w.key("hoverProvider")
         w.boolean(true)
+        w.key("referencesProvider")
+        w.boolean(true)
+        w.key("documentHighlightProvider")
+        w.boolean(true)
+        w.key("renameProvider")
+        w.object()
+        w.key("prepareProvider")
+        w.boolean(true)
+        w.end_object()
+        w.key("signatureHelpProvider")
+        w.object()
+        w.key("triggerCharacters")
+        w.array()
+        for c in ("(", ","): w.text(c)
+        w.end_array()
+        w.end_object()
+        w.key("workspaceSymbolProvider")
+        w.boolean(true)
+        w.key("codeActionProvider")
+        w.object()
+        w.key("codeActionKinds")
+        w.array()
+        for k in ("quickfix", "source.fixAll"): w.text(k)
+        w.end_array()
+        w.end_object()
+        w.key("completionProvider")
+        w.object()
+        w.key("triggerCharacters")
+        w.array()
+        // A member, both halves of `import "core:strings"`, and the sigils
+        // of a compiler-owned name, which an editor reads as no word.
+        for c in (".", "\"", ":", "#", "@"): w.text(c)
+        w.end_array()
+        w.end_object()
         w.key("definitionProvider")
         w.boolean(true)
         w.end_object()
@@ -245,7 +371,14 @@ private void handle(^Server s, string8 body):
         w.null()
         done(&w)
     else if method == "exit": s.down = true
+    else if method == "initialized": started(s)
+    else if method == "workspace/didChangeConfiguration": reconfigure(s, params)
+    else if method == "workspace/didChangeWatchedFiles":
+        refs_watched(s, params)
+        owe_all(s)
+    else if method == "$/cancelRequest": forget(s, member(params, "id"))
     else if method == "textDocument/didOpen":
+        buffer_changed(s, uri, text_at(params, "textDocument", "text", ""), false)
         s.put(uri, text_at(params, "textDocument", "text", ""), number(member(member(params, "textDocument"), "version")))
         s.dirty[s.find(uri)] = false
         publish(s, uri)
@@ -253,26 +386,75 @@ private void handle(^Server s, string8 body):
         // Owed, not paid: a keystroke publishes nothing.
         json.Value ch = member(params, "contentChanges")
         i64 version = number(member(member(params, "textDocument"), "version"))
-        if ch.len() > 0: s.put(uri, text_at(last(ch), "text", "", ""), version)
+        if ch.len() > 0:
+            buffer_changed(s, uri, text_at(last(ch), "text", "", ""), true)
+            s.put(uri, text_at(last(ch), "text", "", ""), version)
         i64 i = s.find(uri)
         if i >= 0:
             if ch.len() == 0: s.versions[i] = version
             s.dirty[i] = true
+            s.edit_at[i] = now_ms(s)
     else if method == "textDocument/didSave":
         i64 i = s.find(uri)
         if i >= 0: s.dirty[i] = false
         publish(s, uri)
-    else if method == "textDocument/didClose": s.drop(uri)
+    else if method == "textDocument/didClose":
+        // What the disk says stands in for the buffer again.
+        i64 i = s.find(uri)
+        if i >= 0:
+            ref []char8 path = path_of(uri)
+            []const char8 ps = path
+            ref []char8 disk
+            try disk = fs.read_file(ps) else: disk = #make([]char8, 0)
+            []const char8 ds = disk
+            refs_changed(s, s.texts[i], ds)
+            ide_forget(s, ps)
+            #delete(disk)
+            #delete(path)
+        s.drop(uri)
+    else if request && !serves(method): unknown(id_of(root), method)
+    else if request && cancelled(s, id_of(root)): refuse(id_of(root), REQUEST_CANCELLED, "cancelled before it was answered")
+    else if method == "dado/page" || method == "dado/declarations":
+        // Cancellable as any request the compiler answers.
+        s.run_id = key_of(id_of(root))
+        s.stopped = false
+        page_request(s, id_of(root), method, text_at(params, "uri", "", ""))
+        #delete(s.run_id)
+        s.stopped = false
+    else if method == "dado/collections": collections_request(s, id_of(root))
+    else if method == "dado/stats":
+        json.Writer w = reply(id_of(root))
+        w.object()
+        w.key("checks")
+        w.int(s.checks)
+        w.key("asks")
+        w.int(s.asks)
+        w.key("idleMs")
+        w.int(s.idle_ms)
+        w.end_object()
+        done(&w)
+    else if method == "workspace/symbol":
+        json.Writer w = reply(id_of(root))
+        workspace_symbols(s, &w, text_at(params, "query", "", ""))
+        done(&w)
+    else if method == "textDocument/rename" || method == "textDocument/prepareRename":
+        s.run_id = key_of(id_of(root))
+        s.stopped = false
+        edit_request(s, id_of(root), method, params, uri)
+        #delete(s.run_id)
+        s.stopped = false
     else if request:
+        s.run_id = key_of(id_of(root))
+        s.stopped = false
         json.Writer w = reply(id_of(root))
         ref []char8 disk
         i64 i = s.find(uri)
-        string8 text = ""
+        []const char8 text = ""
         bool known = i >= 0
         if known: text = s.texts[i]
         else if #len(uri) > 0:
             ref []char8 path = path_of(uri)
-            string8 p = path
+            []const char8 p = path
             try disk = fs.read_file(p) else:
                 disk = #make([]char8, 0)
             known = #len(disk) > 0
@@ -282,21 +464,48 @@ private void handle(^Server s, string8 body):
         else if method == "textDocument/formatting": formatting(&w, uri, text)
         else if method == "textDocument/documentSymbol": symbols(&w, uri, text)
         else if method == "textDocument/foldingRange": folding(&w, uri, text)
-        else if method == "textDocument/hover" || method == "textDocument/definition":
+        else if method == "textDocument/hover" || method == "textDocument/definition" || method == "textDocument/completion" || method == "textDocument/references" || method == "textDocument/documentHighlight" || method == "textDocument/signatureHelp" || method == "textDocument/codeAction":
             json.Value pos = member(params, "position")
+            if method == "textDocument/codeAction": pos = member(member(params, "range"), "start")
             u32 at = offset_of(text, number(member(pos, "line")), number(member(pos, "character")))
             ref []char8 path = path_of(uri)
-            string8 ps = path
+            []const char8 ps = path
             if method == "textDocument/hover": hover(s, &w, ps, text, at)
+            else if method == "textDocument/completion": completion(s, &w, ps, text, at)
+            else if method == "textDocument/references": references(s, &w, ps, text, at, flag_on(member(member(params, "context"), "includeDeclaration")))
+            else if method == "textDocument/documentHighlight": highlights(s, &w, ps, text, at)
+            else if method == "textDocument/signatureHelp": signature_help(s, &w, ps, text, at)
+            else if method == "textDocument/codeAction":
+                json.Value rg = member(params, "range")
+                json.Value e = member(rg, "end")
+                u32 to = offset_of(text, number(member(e, "line")), number(member(e, "character")))
+                // `only` asks for kinds: a `source` or `source.fixAll` one the
+                // file's safe fixes, a `quickfix` one the fixes at the range;
+                // none asked, the quick fixes.
+                json.Value only = member(member(params, "context"), "only")
+                bool quick = !member(params, "context").has("only")
+                bool all = false
+                for i in 0..<only.len():
+                    []const char8 k = ""
+                    try json.Value v = only.at(i) else: continue
+                    try k = v.text() else: k = ""
+                    if k == "quickfix": quick = true
+                    if k == "source" || k == "source.fixAll" || #len(k) > 14 && k[0..<14] == "source.fixAll.": all = true
+                code_actions(s, &w, uri, ps, text, at, to, quick, all)
             else: definition(s, &w, ps, text, at)
             #delete(path)
         else: w.null()
-        done(&w)
+        if s.stopped:
+            w.destroy()
+            refuse(id_of(root), REQUEST_CANCELLED, "cancelled")
+        else: done(&w)
         #delete(disk)
+        #delete(s.run_id)
+        s.stopped = false
     doc.destroy()
 
 // `file:///a%20b` as `/a b`.
-private ref []char8 path_of(string8 uri):
+private ref []char8 path_of([]const char8 uri):
     ref []char8 out
     i64 i = 7 if #len(uri) > 7 && uri[0..<7] == "file://" else 0
     for i < #len(uri):
@@ -316,9 +525,9 @@ private i32 hexval(char8 c):
     return -1
 
 // One whole-document edit, `[]` when nothing changes, null when it does not format.
-private void formatting(^json.Writer w, string8 uri, string8 text):
+private void formatting(^json.Writer w, []const char8 uri, []const char8 text):
     ref []char8 path = path_of(uri)
-    string8 p = path
+    []const char8 p = path
     ref []char8 where
     ref []char8 why
     fmt.Style st = fmt.style_for(p, &where, &why)
@@ -327,7 +536,7 @@ private void formatting(^json.Writer w, string8 uri, string8 text):
     if st.line > 0 || fmt.format_text(p, text, &st, &out, &err) != 0: w.null()
     else:
         w.array()
-        string8 o = out
+        []const char8 o = out
         if o != text:
             Lines ls = lines(text)
             w.object()
@@ -345,17 +554,43 @@ private void formatting(^json.Writer w, string8 uri, string8 text):
     #delete(err)
 
 // The syntax errors of `uri` as a publishDiagnostics notification.
-private void publish(^Server s, string8 uri):
+private void publish(^Server s, []const char8 uri):
     i64 i = s.find(uri)
     if i < 0: return
-    string8 src = s.texts[i]
+    []const char8 src = s.texts[i]
     ref []char8 path = path_of(uri)
-    string8 p = path
+    []const char8 p = path
     ref []char8 out
     bool have = compiler_of(s)
     if have:
-        [1]string8 q = ["--emit=explained"]
-        out = ask(&s.comp, q[:], p, src)
+        // The check also writes what the editor's questions are answered
+        // from, to a file of the server's own (`ide.dado`).
+        ref [][]const char8 q
+        q = #append(q, "--emit=explained")
+        ref []char8 flag
+        if s.comp.ide:
+            if #len(s.ide_path) == 0:
+                ref []char8 tmp
+                try tmp = os.temp_dir() else: tmp = #make([]char8, 0)
+                syntax.put(&s.ide_path, tmp)
+                syntax.put(&s.ide_path, "/dado-lsp-")
+                syntax.put_num(&s.ide_path, os.pid())
+                syntax.put(&s.ide_path, ".ide")
+            syntax.put(&flag, "--ide-out=")
+            syntax.put(&flag, s.ide_path)
+            q = #append(q, flag)
+        begin_check(s, uri)
+        out = ask(&s.comp, q[:], p, src, s)
+        #delete(q)
+        #delete(flag)
+        if end_check(s):
+            // A newer edit or a close of this document stopped the check:
+            // what it would say is already out of date.
+            #delete(out)
+            #delete(path)
+            return
+        if s.comp.ide:
+            ide_keep(s, p, src)
     Lines ls = lines(src)
     json.Writer w = json.writer()
     w.object()
@@ -370,7 +605,7 @@ private void publish(^Server s, string8 uri):
     w.key("diagnostics")
     w.array()
     if have:
-        string8 o = out
+        []const char8 o = out
         explained_diagnostics(&w, &ls, o, src, p, s.show_warnings)
     else: whole_file_error(&w, &ls, MISSING)
     w.end_array()
@@ -391,7 +626,55 @@ private bool flag_on(json.Value v):
 // The compiler, looked for once (and again while it is missing).
 bool compiler_of(^Server s):
     if !s.comp.found:
-        string8 c = s.configured
-        string8 r = s.root
+        []const char8 c = s.configured
+        []const char8 r = s.root
         s.comp = find_compiler(c, r)
     return s.comp.found
+
+// A rename or its preparation: the edit, or the refusal as an error (a
+// name a rename may not touch, Q5: the project's, in an arm the build takes).
+private void edit_request(^Server s, json.Value id, []const char8 method, json.Value params, []const char8 uri):
+    ref []char8 disk
+    i64 i = s.find(uri)
+    []const char8 text = ""
+    if i >= 0: text = s.texts[i]
+    else:
+        ref []char8 path = path_of(uri)
+        []const char8 p = path
+        try disk = fs.read_file(p) else:
+            disk = #make([]char8, 0)
+        text = disk
+        #delete(path)
+    json.Value pos = member(params, "position")
+    u32 at = offset_of(text, number(member(pos, "line")), number(member(pos, "character")))
+    ref []char8 path = path_of(uri)
+    []const char8 ps = path
+    json.Writer w = reply(id)
+    []const char8 why = ""
+    if method == "textDocument/prepareRename": why = prepare_rename(s, &w, ps, text, at)
+    else: why = rename(s, &w, ps, text, at, text_at(params, "newName", "", ""))
+    if s.stopped:
+        w.destroy()
+        refuse(id, REQUEST_CANCELLED, "cancelled")
+    else if #len(why) > 0:
+        w.destroy()
+        refuse(id, 0 - 32803, why)
+    else: done(&w)
+    #delete(path)
+    #delete(disk)
+
+// A buffer opened or edited: kept references that its old text (the
+// buffer's, else the disk's) or its new one may move are dropped.
+private void buffer_changed(^Server s, []const char8 uri, []const char8 now, bool open):
+    i64 i = s.find(uri)
+    if open && i >= 0:
+        refs_changed(s, s.texts[i], now)
+        return
+    ref []char8 path = path_of(uri)
+    []const char8 ps = path
+    ref []char8 disk
+    try disk = fs.read_file(ps) else: disk = #make([]char8, 0)
+    []const char8 ds = disk
+    refs_changed(s, ds, now)
+    #delete(disk)
+    #delete(path)

@@ -1,0 +1,298 @@
+// package raylib_backend — Veneer's default Backend, on raylib 6.0.
+//
+// Text: the backend has no fonts of its own. It is created with the
+// `text.TextSystem` layout shapes with (the platform's: textsys/*), and
+// `draw_glyphs` asks that system to rasterise each glyph
+// (`TextSystem.rasterize`) at the device scale and a quarter-pixel subpixel
+// position, caching the images in RGBA texture atlases (glyphs.dado).
+// raylib's own font loading is not used.
+//
+// Painting: everything is drawn into a frame render texture with
+// premultiplied-alpha blending (so layers composite correctly), clipped in
+// software against the clip stack by default (raylib's scissor is available
+// as an option), and presented to the window / read back for PNG output.
+package raylib_backend
+
+import "vendor:raylib"
+import "vendor:veneer/base"
+import "vendor:veneer/backend"
+import "vendor:veneer/images"
+import "vendor:veneer/masks"
+import "vendor:veneer/text"
+
+// How the clip stack is applied.
+enum i32 ClipMode: (
+    // Every primitive is clipped on the CPU before it reaches raylib: exact,
+    // and independent of the renderer's scissor conventions.
+    Software,
+    // raylib's BeginScissorMode with the clip stack's top rectangle.
+    Scissor,
+)
+
+// How a finished frame is read back for `save_png`.
+enum i32 Readback: (
+    // Bind the frame's render texture and read it with LoadImageFromScreen
+    // (glReadPixels of the bound framebuffer). Works with raylib's software
+    // renderer, where LoadImageFromTexture answers zeros.
+    BoundScreen,
+    // LoadImageFromTexture of the frame's texture (OpenGL glGetTexImage).
+    Texture,
+)
+
+// The knobs a host may turn. `default_options()` gives sensible values; with
+// `auto_calibrate` the orientation and channel-order flags are measured at
+// `init_window` and overwrite what is set here.
+type Options:
+    // CSS px → device px (2 on a HiDPI display). 0 means: the window's
+    // render size over its screen size.
+    f32 scale
+    ClipMode clip
+    // Scissor rectangles are given with y measured from the top instead of
+    // from the bottom (raylib 6.0's software renderer mirrors scissor y).
+    bool scissor_flip_y
+    // Layers are composited with a vertically flipped source rectangle (the
+    // OpenGL render-texture convention).
+    bool layer_flip
+    Readback readback
+    // The read-back image is upside down.
+    bool readback_flip
+    // The read-back image has red and blue swapped.
+    bool readback_swap_rb
+    // Measure the four flags above with a few test renders at `init_window`.
+    bool auto_calibrate
+    // Small ellipses are drawn from anti-aliased coverage textures instead of
+    // raylib's (aliased) triangle fans.
+    bool smooth_ellipses
+    // Draw the frame to the window at `end_frame`.
+    bool present
+    // Keep raylib's INFO logging.
+    bool log_raylib
+    // Skia-style coverage preblending of grayscale glyphs (mask_gamma.dado):
+    // a contrast boost and gamma correction chosen by the text colour's
+    // luminance, as Chrome on Linux draws text. Off: raw coverage.
+    bool text_gamma
+    // Its contrast (Skia's SK_GAMMA_CONTRAST) and paint / device gamma
+    // (SK_GAMMA_EXPONENT; 1: linear, 0: sRGB).
+    f32 text_contrast
+    f32 text_gamma_exponent
+    // Take contrast, gamma and luminance treatment from the text system
+    // (TextSystem.mask_gamma) instead of the two fields above: Chrome on
+    // Linux's for FreeType, Chrome on macOS's for CoreText. Default on.
+    bool text_gamma_from_system
+
+// The defaults: scale 1, software clipping, calibration on.
+Options default_options():
+    Options o
+    o.scale = 1.0
+    o.clip = ClipMode.Software
+    o.scissor_flip_y = false
+    o.layer_flip = true
+    o.readback = Readback.BoundScreen
+    o.readback_flip = false
+    o.readback_swap_rb = false
+    o.auto_calibrate = true
+    o.smooth_ellipses = true
+    o.present = true
+    o.log_raylib = false
+    o.text_gamma = true  // Skia's SkMaskGamma (contrast 0.2, gamma 1.2): closest to Chrome 153 for dark text on light (mean |diff| 1.07 grey levels vs 1.6 off); light text on dark stays ~6 levels lighter than Chrome (ROADMAP)
+    o.text_contrast = 0.2
+    o.text_gamma_exponent = 1.2
+    o.text_gamma_from_system = true
+    return o
+
+// An anti-aliased ellipse coverage texture: size and sub-pixel offset in
+// quarter pixels.
+type EllipseTex:
+    i32 wq
+    i32 hq
+    i32 fx
+    i32 fy
+    i32 tw
+    i32 th
+    raylib.Texture2D tex
+
+// An open `push_layer`: its render texture (-1 for a layer drawn straight
+// through, opacity 1) and opacity.
+type Layer:
+    i32 rt
+    f32 opacity
+    // `rt` indexes `tcache` (a kept transform layer: transform.dado), not `rts`.
+    bool cache
+
+// The raylib backend. Make one with `create`, open a window with
+// `init_window`, and draw frames between `begin_frame` and `end_frame`.
+type RaylibBackend using backend.Backend:
+    Options opt
+    // The text system glyphs are rasterised with (layout's).
+    text.TextSystem ts
+    bool has_ts
+    // The glyph cache (glyphs.dado).
+    ref []Atlas atlases
+    ref []GlyphSlot slots
+    // glyph_key(…) → index in `slots`.
+    {u64: i32} slot_of
+    // Device scales glyphs were rasterised at (a key part).
+    ref []f32 scales
+    // The coverage tables of Options.text_gamma, LUM_BUCKETS × 256, built on
+    // first use.
+    ref []u8 gamma_tables
+    bool has_gamma_tables
+    // The mask gamma in use (used_mask_gamma, mask_gamma.dado), decided on
+    // first use.
+    text.MaskGamma mask_gamma
+    bool has_mask_gamma
+    // Scratch for one draw_glyphs: each glyph's slot and device pen.
+    ref []i32 draw_slots
+    ref []base.Point draw_pens
+    ref []EllipseTex ellipses
+    // Coverage masks (mask_draw.dado): their atlases, slots, key cache, and
+    // the planner's scratch.
+    ref []Atlas mask_atlases
+    ref []MaskSlot mask_slots
+    masks.Cache mask_cache
+    masks.Planner planner
+    // The frame each mask slot was last used in, the mask pixels used in
+    // this frame and the last (each slot once): the cache is dropped only
+    // when it holds more than MASK_BUDGET and twice what a frame uses, so a
+    // page whose masks exceed the budget does not re-render them every frame.
+    ref []u32 mask_seen
+    u32 frame_no
+    i64 mask_frame_px
+    i64 mask_last_px
+    // Image textures (image_draw.dado): the cache, image id → index, the
+    // bytes they hold, and how many image uploads there have been.
+    ref []ImageTex image_texs
+    {i32: i32} image_of
+    i64 image_bytes
+    i64 image_uploads
+    // Texture uploads (atlases, ellipses, images) since `create`, and their bytes:
+    // what a host or a bench reads to see that a steady frame uploads nothing.
+    i64 uploads
+    i64 upload_bytes
+    // Textures replaced mid-frame, freed at the end of the frame (a queued
+    // draw may still use them).
+    ref []raylib.Texture2D graveyard
+    // The clip stack, device px, snapped to whole pixels.
+    ref []base.Rect clips
+    ref []Layer layers
+    ref []raylib.RenderTexture2D rts
+    ref []bool rt_busy
+    ref []raylib.Vector2 poly_a
+    ref []raylib.Vector2 poly_b
+    raylib.RenderTexture2D frame
+    bool has_frame
+    // `frame` holds a finished frame (one `end_frame` since it was made), so
+    // `begin_frame_keep` can paint over it.
+    bool frame_valid
+    bool in_frame
+    bool window_open
+    // The frame's size, device px.
+    i32 width
+    i32 height
+    // Transforms (transform.dado): the innermost level's view — local CSS
+    // px p maps to target px (p - view) · view_scale (view_scale 0: the
+    // device scale, view 0) — and the open levels.
+    f32 view_x
+    f32 view_y
+    f32 view_scale
+    ref []TLevel tlevels
+    // Kept layers of animated transforms (transform.dado).
+    ref []TCache tcache
+    // Set by calibration: whether a read-back gave a recognisable image.
+    bool calibrated
+    bool readback_ok
+
+    void fill_rect(^self, base.Rect r, base.Color c):
+        paint_rect(self, r, c)
+
+    void fill_quad(^self, base.Point a, base.Point b, base.Point c, base.Point d, base.Color col):
+        paint_quad(self, a, b, c, d, col)
+
+    void fill_ellipse(^self, base.Rect bounds, base.Color c):
+        paint_ellipse(self, bounds, c)
+
+    void fill_mask(^self, base.Rect dst, masks.Mask m, base.Color c):
+        paint_mask(self, dst, m, c)
+
+    void draw_glyphs(^self, []text.PlacedGlyph glyphs, base.Point origin, base.Color c):
+        glyphs_draw(self, glyphs, origin, c)
+
+    void draw_image(^self, base.Rect dst, images.Image img, base.Rect src, f32 opacity):
+        paint_image(self, dst, img, src, opacity)
+
+    void push_clip(^self, base.Rect r):
+        clip_push(self, r)
+
+    void pop_clip(^self):
+        clip_pop(self)
+
+    void push_layer(^self, f32 opacity):
+        layer_push(self, opacity)
+
+    void pop_layer(^self):
+        layer_pop(self)
+
+    bool push_transform(^self, base.Affine m, base.Rect bounds, u64 key, i64 serial):
+        return transform_push(self, m, bounds, key, serial)
+
+    void pop_transform(^self):
+        transform_pop(self)
+
+    // Open a window of `w` × `h` CSS px (headless with raylib's memory
+    // platform) and, with `auto_calibrate`, measure the renderer's
+    // conventions. Call once, before the first frame.
+    void init_window(^self, i32 w, i32 h, []const char8 title):
+        frame_init_window(self, w, h, title)
+
+    // Follow a window now `w` × `h` CSS px (raylib's screen size): read its
+    // render size (device px; `w` × `h` when raylib reports none), and when
+    // that differs from the frame's, release the frame and the layer render
+    // textures so the next `begin_frame` makes them at the new size. The
+    // device scale becomes render size over `w`. Call between frames; true
+    // when the frame's size changed (what was drawn is gone: repaint).
+    bool resize(^self, i32 w, i32 h):
+        return frame_resize(self, w, h)
+
+    // Start a frame cleared to `bg`.
+    void begin_frame(^self, base.Color bg):
+        frame_begin(self, bg)
+
+    // Start a frame over the last one, for a partial repaint
+    // (`veneer.paint_dirty`): only `dirty` (CSS px, the damage rect) is
+    // cleared to `bg`, snapped to device pixels as `push_clip` snaps it;
+    // everything else keeps the last frame. `bg` should be opaque (a page's
+    // canvas is). False when there is no last frame to keep (the first
+    // frame, or the window was resized): the whole frame was cleared, as
+    // `begin_frame` does, and the caller must repaint everything.
+    bool begin_frame_keep(^self, base.Color bg, base.Rect dirty):
+        return frame_begin_keep(self, bg, dirty)
+
+    // Finish the frame: close open layers and clips, present it.
+    void end_frame(^self):
+        frame_end(self)
+
+    // Write the last finished frame to a PNG file; false on failure.
+    bool save_png(^self, []const char8 path):
+        return frame_save_png(self, path)
+
+    // Release every texture and render texture, and close the window (the
+    // text system is the caller's).
+    void shutdown(^self):
+        backend_shutdown(self)
+
+// A backend with options `o` that rasterises glyphs through `ts`, which must
+// be the text system the drawn glyphs were shaped with, and must outlive the
+// backend. No window is opened yet.
+RaylibBackend create(Options o, ^text.TextSystem ts):
+    RaylibBackend b
+    b.opt = o
+    b.ts = ts
+    b.has_ts = true
+    return b
+
+// The device scale in use: target px per CSS px of the innermost transform
+// level (transform.dado), the window's scale outside any.
+f32 device_scale(^RaylibBackend b):
+    if b.view_scale > 0.0:
+        return b.view_scale
+    return b.opt.scale if b.opt.scale > 0.0 else 1.0

@@ -1,0 +1,464 @@
+// package veneer — the public API of Veneer.
+//
+//     textsys_linux.LinuxText ts = textsys_linux.create()     // the platform's text system
+//     raylib_backend.RaylibBackend b = raylib_backend.create(o, &ts)
+//     veneer.Document doc = veneer.load(html, &opts, &ts)
+//     veneer.layout(&doc, &ts, base.Size(800.0, 600.0))
+//     veneer.paint(&doc, &b)                                  // or, scrolled:
+//     veneer.paint_scrolled(&doc, &b, base.Point(0.0, y))     // y ≤ scroll_range(&doc).h
+//     veneer.paint_view(&doc, &b)          // as doc.scroll says (scroll.dado)
+//     ref []char8 report = veneer.diagnostics_text(&doc, false)
+//
+// Scripting (SCRIPTING.md): the `Document` owns its lexbor document
+// (`doc.styled.doc`), which a script host may change between frames; after a
+// change, `restyle` styles the changed DOM again (then `layout` and `paint`
+// again). `load_dom` styles a document the host parsed itself. Set
+// `o.style.scripting` when the host runs the page's scripts: `<noscript>` is
+// then hidden and HTM0109 is not reported.
+//
+// Diagnostics policy: `diags`/`sources` hold what style and layout report;
+// `restyle` clears them and reports everything again for the DOM as it is
+// now (so a fixed problem disappears and nothing is reported twice).
+// `script_diags`/`script_sources` belong to the script host and are never
+// cleared by `restyle`; `diagnostics_text` renders both, style first.
+//
+// `load` parses and styles (every diagnostic about the input is collected
+// there). It takes the text system because computed values need font
+// metrics: `ex`, `ch`, `cap`, `ic` (and their `r*` forms) and `lh` with
+// `line-height: normal` resolve against the first available font of the
+// element's computed font (Values 4 §6.1.1), matched exactly as layout
+// matches it (`TextMetrics`). Pass the same text system to `layout`, which
+// shapes and measures text with it; `paint` draws the shaped glyphs through
+// a `backend.Backend` (backend/backend.dado), which must rasterise with that
+// same text system. backends/raylib is the default backend; textsys/* are
+// the text systems (fontconfig + FreeType + HarfBuzz, CoreText, DirectWrite).
+package veneer
+
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import "vendor:veneer/backend"
+import "vendor:veneer/text"
+import "vendor:veneer/style"
+import "vendor:veneer/anim"
+import "vendor:veneer/layout"
+import "vendor:veneer/paint"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/textcache"
+import "vendor:veneer/styletree"
+import "vendor:veneer/images"
+import "vendor:veneer/svg"
+import "vendor:veneer/resources"
+import "core:strings"
+import lexbor "vendor:lexbor"
+import forms "vendor:veneer/forms"
+
+// Everything `load` accepts: the style options (environment for media queries
+// and :hover/:target state, host user/author sheets, system colours and fonts).
+type Options:
+    style.Options style
+    // macOS key bindings for text editing in form controls (FORMS.md); the
+    // default is the platform's.
+    bool mac_keys
+    // Where images (and later fonts) come from: the host's loader, which
+    // must outlive every document loaded with these options. nil: nothing
+    // loads (images show their alt text), data: URLs included.
+    ^resources.LoaderRef loader
+    // The directory relative URLs resolve against (the HTML file's; a live
+    // page opened from a file uses the file's directory when this is "").
+    // A view of the host's text, copied by `load`.
+    []const char8 base_dir
+    // Load images between frames (`load_images`) instead of during the
+    // first layout and paint: a live page's first frame does not wait for
+    // them. Off: everything loads at once (static renders).
+    bool defer_images
+    // The device pixel ratio images are chosen (srcset) and gradients
+    // rasterised for (0: 1).
+    f32 device_scale
+
+Options default_options():
+    Options o
+    o.style = style.default_options()
+    when #OS == #DARWIN:
+        o.mac_keys = true
+    return o
+
+// A loaded document: sources, diagnostics, the styled tree (which owns the
+// lexbor document) and, after `layout`, its fragments.
+type Document:
+    // What style and layout reported, and the sources their spans point
+    // into (the HTML is source `styled.html_source`). Rebuilt by `restyle`.
+    diag.Sources sources
+    diag.List diags
+    // What scripts report (SCRIPTING.md: JS*, SCR*), and their sources: the
+    // script host adds to them; `restyle` never clears them. Source 0
+    // (`SCRIPT_HTML_SOURCE`) is the HTML, so an inline script can be a child
+    // source at its offset.
+    diag.Sources script_sources
+    diag.List script_diags
+    style.Styled styled
+    layout.Layout frags
+    bool laid_out
+    base.Size viewport
+    // The HTML the document was parsed from (owned): `restyle` locates the
+    // `<style>`s, `style=""`s and start tags that still match it.
+    ref []char8 html
+    // Shaped runs remembered across layouts (heap; freed by `destroy`). It
+    // belongs to the text system the document is laid out with.
+    textcache.Cache shapes
+    // What changed on screen since the last paint (damage.dado).
+    Damage damage
+    // What the last `update_layout` did, and its debug switch (update.dado).
+    UpdateInfo update
+    // The scroll offsets of the viewport and of each scroll container
+    // (scroll.dado): kept across restyles and relayouts.
+    ScrollState scroll
+    // Form state for static renders (forms.dado; unused by live, which keeps
+    // the DOM layer's store).
+    forms.Store static_forms
+    // The user's interaction with controls a live host shows (forms.dado).
+    ControlUi form_ui
+    // The styling session `restyle_with` keeps (style/session.dado): parsed
+    // sheets and the previous styles, reused from one restyle to the next.
+    // nil until the first restyle. When set, `sources` is the session's
+    // (`sources_shared`) and `styled` points into it.
+    ref style.Session session
+    // The animation engine (animate.dado; heap): nil — animations off.
+    ref anim.Engine anim
+    bool sources_shared
+    // What the last `restyle_with` did (its `changes` are valid until the next).
+    style.RestyleResult last_restyle
+    // The document's decoded images (heap; freed by `destroy`), the host's
+    // loader (nil: nothing loads) and the directory URLs resolve against
+    // (owned).
+    images.Store images
+    // Inline <svg> rasterization (svg/): its cache, whose images are in
+    // `images`. `svgs.scale` is the device scale they are drawn at
+    // (`set_device_scale`).
+    svg.Host svgs
+    ^resources.LoaderRef loader
+    ref []char8 base_dir
+    // The outcome of each `@font-face` rule (fonts.dado; heap).
+    FontLoads font_loads
+    // Images by URL, the load queue and the gradient rasters (heap).
+    images.Library library
+    // Options.device_scale.
+    f32 device_scale
+    // The heap array `styled.tree.replaced` refers to (imageload.dado).
+    ref []styletree.Replaced replaced_mem
+    // The `<canvas>` elements laid out, and their store images (canvas.dado; heap).
+    ref []CanvasEntry canvases
+
+// The index of the HTML in `Document.script_sources`.
+const i32 SCRIPT_HTML_SOURCE = 0
+
+// Parse `html`, gather and parse every stylesheet, run the cascade, with
+// the font-relative units measured by `ts`'s fonts (unless the caller set
+// its own `o.style.metrics`).
+Document load([]const char8 html, ^const Options o, ^text.TextSystem ts):
+    Document d
+    begin(&d, html)
+    set_resources(&d, o)
+    TextMetrics tm
+    style.Options so = style_options(o, ts, &tm, &d)
+    d.styled = style.style_document(html, &so, &d.sources, &d.diags)
+    return d
+
+// Style `doc`, a document the host parsed (or changed) itself from `html`,
+// as `load` does. The returned Document owns `doc` from then on (`destroy`
+// frees it); the caller must not destroy it.
+Document load_dom(lexbor.Document doc, []const char8 html, ^const Options o, ^text.TextSystem ts):
+    Document d
+    begin(&d, html)
+    set_resources(&d, o)
+    TextMetrics tm
+    style.Options so = style_options(o, ts, &tm, &d)
+    lexbor.Document owned = doc
+    d.styled = style.style_dom(&owned, html, &so, &d.sources, &d.diags)
+    return d
+
+// Style the document's DOM again after a script changed it: the style
+// diagnostics and sources are recomputed (`script_diags` are kept), and the
+// layout is dropped, so call `layout` (then `paint`) again. Pass the options
+// and text system `load` was given (or new ones: a changed Environment, such
+// as hover state, applies). Does nothing when the HTML could not be parsed.
+// Every element's style is computed again (sheets that did not change are
+// reused); `restyle_with` restyles only what a change list touched.
+void restyle(^Document d, ^const Options o, ^text.TextSystem ts):
+    style.Invalidation inv
+    inv.all = true
+    inv.complete = false
+    _ = restyle_with(d, o, ts, &inv)
+    release_layout(d)
+
+// Styles the document again after the changes `inv` describes (the DOM
+// mutation log, user-action and form state: style/invalidation.dado),
+// reusing the parsed sheets and every style the changes cannot reach
+// (style/session.dado). The answer says what changed: when its
+// `needs_layout` is false the previous layout stays valid (only paint-level
+// values changed, in place), and the diagnostics are left as they are;
+// otherwise call `layout` again. Kind None: nothing changed at all.
+style.RestyleResult restyle_with(^Document d, ^const Options o, ^text.TextSystem ts, ^const style.Invalidation inv):
+    style.RestyleResult none
+    if !d^.styled.ok:
+        return none
+    // The DOM may have changed: the static store's index is stale.
+    forms.dom_changed(&d^.static_forms)
+    if d^.session == nil:
+        d^.session = style.new_session()
+    else if d^.sources_shared:
+        // The styled store is the session's, grown by layout's anonymous-box styles.
+        style.session_adopt_store(d^.session, &d^.styled.store)
+    TextMetrics tm
+    style.Options so = style_options(o, ts, &tm, d)
+    so.anim = d^.anim
+    lexbor.Document doc = d^.styled.doc
+    []const char8 h = d^.html
+    style.RestyleResult r = style.session_restyle(d^.session, &doc, h, &so, inv)
+    d^.last_restyle = r
+    if r.kind == style.RestyleKind.None:
+        return r
+    u32 deps = d^.styled.form_deps
+    d^.styled = style.session_styled(d^.session)
+    d^.styled.form_deps = deps
+    // The session's sources only grow while it lives: take the table again
+    // (an incremental walk may have added a var() substitution's source).
+    if !d^.sources_shared:
+        d^.sources.free()
+    d^.sources = d^.session^.sources
+    d^.sources_shared = true
+    if r.needs_layout:
+        // On the heap: a live page restyles inside generation arenas it
+        // resets, and these may outlive several (paint-only restyles keep them).
+        diag.List fresh
+        using #heap:
+            copy_diags(&fresh, &d^.session^.cdiags)
+            copy_diags(&fresh, &d^.session^.wdiags)
+        d^.diags.free()
+        d^.diags = fresh
+        d^.laid_out = false
+    return r
+
+// The document's DOM styled from scratch (no session, no reuse), with
+// `o`'s state, into the current allocator; its diagnostics are dropped. For
+// tests and debugging: an incremental restyle must give the same tree and
+// values (`style.first_difference`).
+style.Styled style_from_scratch(^Document d, ^const Options o, ^text.TextSystem ts):
+    TextMetrics tm
+    style.Options so = style_options(o, ts, &tm, d)
+    lexbor.Document doc = d^.styled.doc
+    []const char8 h = d^.html
+    diag.Sources src
+    diag.List dl
+    return style.style_dom(&doc, h, &so, &src, &dl)
+
+// The last restyle's changes as layout change levels, one per styletree
+// node (layout.CHANGE_*; for `update_layout`), in the current allocator.
+ref []u8 restyle_changes(^Document d):
+    ref []u8 out = #make([]u8, #len(d^.styled.tree.nodes))
+    for c in d^.last_restyle.changes:
+        if c.node >= 0 && c.node < i32(#len(out)):
+            u8 v = u8(i32(c.level))
+            if v > out[c.node]:
+                out[c.node] = v
+    return out
+
+// Moves the document's diagnostics (style's, and what layout reported
+// since) onto the heap, so they outlive the allocator current during the
+// layout (a live page's generation arena). Call right after a layout, in
+// the same allocator scope.
+void keep_diagnostics(^Document d):
+    diag.List fresh
+    using #heap:
+        copy_diags(&fresh, &d^.diags)
+    d^.diags.free()
+    d^.diags = fresh
+
+// Appends a copy of every diagnostic of `from` to `to`.
+private void copy_diags(^diag.List to, ^diag.List from):
+    for it in from^.items:
+        diag.report(to, it.code, it.severity, it.why, it.span, it.message, it.reason, it.help)
+
+// Frees the lexbor document and the diagnostics. (The styled tree and the
+// fragments live in the caller's allocator: an arena per document.)
+void destroy(^Document d):
+    lexbor.destroy(&d^.styled.doc)
+    d^.styled.ok = false
+    release_layout(d)
+    forms.free_store(&d^.static_forms)
+    if d^.sources_shared:
+        diag.Sources none
+        d^.sources = none
+        d^.sources_shared = false
+    d^.sources.free()
+    d^.diags.free()
+    if d^.session != nil:
+        style.free_session(d^.session)
+        d^.session = nil
+    if d^.anim != nil:
+        anim.free_engine(d^.anim)
+        d^.anim = nil
+    d^.script_sources.free()
+    d^.script_diags.free()
+    #delete(d^.html)
+    free_scroll(&d^.scroll)
+    textcache.destroy(&d^.shapes)
+    images.free_library(&d^.library)
+    images.free_store(&d^.images)
+    free_font_loads(&d^.font_loads)
+    svg.free_host(&d^.svgs)
+    using #heap:
+        #delete(d^.replaced_mem)
+    d^.replaced_mem = nil
+    free_canvases(d)
+    using #heap:
+        #delete(d^.update.why)
+        #delete(d^.base_dir)
+    d^.base_dir = nil
+
+// The device scale (device px per CSS px) the backend draws `d` at, so
+// inline <svg>s are rasterized sharp (1 when never set). Hosts call it after
+// `load` and when the window's scale changes; a change re-rasterizes each
+// svg once, at its next paint.
+void set_device_scale(^Document d, f32 scale):
+    if scale > 0.0 && scale != d^.svgs.scale:
+        d^.svgs.scale = scale
+        d^.damage.all = true
+
+// Takes the loader and (a heap copy of) the base directory from `o`.
+private void set_resources(^Document d, ^const Options o):
+    d^.loader = o^.loader
+    using #heap:
+        d^.base_dir = strings.clone(o^.base_dir)
+    images.set_source(&d^.library, o^.loader, o^.base_dir)
+    d^.library.sync = !o^.defer_images
+    d^.device_scale = o^.device_scale
+
+// Keeps the HTML and registers it as script source 0.
+private void begin(^Document d, []const char8 html):
+    d^.svgs = svg.new_host(1.0)
+    d^.html = strings.clone(html)
+    _ = d^.script_sources.add("document", html, diag.SourceKind.Html, -1, 0)
+
+// The style options for a run: `o.style`, with `tm` (over `ts`) as the font
+// metrics unless the caller set its own, and `d`'s `@font-face` loading
+// (fonts.dado) unless the caller set its own host. `tm` must outlive the run.
+private style.Options style_options(^const Options o, ^text.TextSystem ts, ^TextMetrics tm, ^Document d):
+    style.Options so = o^.style
+    tm^.ts = ts^
+    if !so.has_metrics:
+        so.metrics = tm
+        so.has_metrics = true
+    tm^.fonts.ts = ts^
+    tm^.fonts.doc = d
+    if !so.has_fonts:
+        so.fonts = tm^.fonts
+        so.has_fonts = true
+    return so
+
+// style's font metrics, from a TextSystem: the face is matched with the same
+// family list and FontRequest layout asks for (layout/ctx.dado `font_for`),
+// and its metrics become ratios of the font size.
+type TextMetrics using style.FontMetricsSource:
+    text.TextSystem ts
+    // The document's `@font-face` host (fonts.dado), kept here so it lives
+    // as long as the style run.
+    FontHost fonts
+
+    // The ratios of the first available font of `s`'s computed font.
+    style.FontRatios ratios(^self, ^const computed.ComputedStyle s, ^const computed.StyleStore ss):
+        f32 size = s^.font.size
+        if size <= 0.0:
+            return style.DEFAULT_RATIOS
+        text.FontRequest rq
+        rq.size = size
+        rq.weight = s^.font.weight
+        rq.style = text.FontStyle.Normal
+        if s^.font.style.kind == computed.FontStyleKind.Italic:
+            rq.style = text.FontStyle.Italic
+        else if s^.font.style.kind == computed.FontStyleKind.Oblique:
+            rq.style = text.FontStyle.Oblique
+        rq.oblique_angle = s^.font.style.angle
+        rq.stretch = s^.font.stretch
+        ref [][]const char8 names = #make([][]const char8, 0)
+        for k in 0..<s^.font.family.count:
+            computed.FamilyEntry e = ss^.families[s^.font.family.begin + k]
+            if e.generic == computed.GenericFamily.Named:
+                names = #append(names, computed.text_of(ss, e.name))
+            else:
+                names = #append(names, layout.generic_name(e.generic))
+        i32 h = self.ts.font(names[:], rq)
+        #delete(names)
+        text.FontMetrics m = self.ts.metrics(h)
+        style.FontRatios r
+        r.ex = m.x_height / size
+        r.cap = m.cap_height / size
+        r.ch = m.zero_advance / size
+        r.ic = m.ic_advance / size
+        r.line = (m.ascent + m.descent + m.line_gap) / size
+        return r
+
+// Lay the document out for a viewport, shaping and measuring text with `ts`
+// (the text system `load` was given). Form controls show the state in `store`
+// (nil: their attribute defaults; forms.dado).
+void layout(^Document d, ^text.TextSystem ts, base.Size viewport, ^forms.Store store = nil):
+    release_layout(d)
+    d^.viewport = viewport
+    sync_replaced(d)
+    FormsSource fs = forms_source(d, store)
+    layout.ControlSourceRef src
+    src.source = fs
+    d^.frags = layout.layout_document(&d^.styled.tree, &d^.styled.store, ts, viewport, &d^.diags, &src, &d^.shapes)
+    d^.laid_out = true
+    d^.damage.all = true
+    d^.damage.content_serial += 1
+    sync_scroll(d)
+
+// Drops the layout: the controls' islands (heap) are freed.
+// (Safe to repeat: a released layout has no islands.)
+private void release_layout(^Document d):
+    layout.release_controls(&d^.frags)
+    d^.laid_out = false
+
+// Draw the laid-out document through `b` (call `layout` first); `b` rasterises
+// glyphs with the text system the document was laid out with. `caret_on`: the
+// host's caret blink phase (a focused text control's caret shows when true).
+void paint(^Document d, ^backend.Backend b, bool caret_on = true):
+    if !d^.laid_out:
+        return
+    // At scroll 0, culled to the viewport.
+    paint.Placement pl = paint.new_placement(&d^.frags)
+    set_image_context(d, &pl)
+    base.Rect vp = base.Rect(0.0, 0.0, d^.viewport.w, d^.viewport.h)
+    paint.paint_placed_in(&d^.frags, &d^.styled.store, &d^.styled.tree, b, vp, &pl, caret_on, true, vp, &d^.svgs, &d^.images)
+    mark_painted(d)
+
+// Every diagnostic, rendered as text in the style of Dado's own compiler:
+// style and layout first, then the scripts', with one summary.
+// `least` hides the less severe (`diag.Severity.Warning`: no notes).
+ref []char8 diagnostics_text(^Document d, bool color, diag.Severity least = diag.Severity.Note):
+    diag.Options ro = diag.default_options()
+    ro.color = color
+    ro.least = least
+    if d^.script_diags.count() == 0:
+        return diag.render_list(&d^.sources, &d^.diags, ro)
+    // One list over one table of sources: the script sources follow the
+    // style ones, their indices (and parents) shifted.
+    diag.Sources all
+    for it in d^.sources.items:
+        _ = all.add(it.name, it.text, it.kind, it.parent, it.base)
+    i32 shift = i32(#len(d^.sources.items))
+    for it in d^.script_sources.items:
+        i32 p = it.parent + shift if it.parent >= 0 else -1
+        _ = all.add(it.name, it.text, it.kind, p, it.base)
+    diag.List l
+    for it in d^.diags.items:
+        l.add(it)
+    for it in d^.script_diags.items:
+        diag.Diagnostic x = it
+        if x.span.source >= 0:
+            x.span.source += shift
+        l.add(x)
+    ref []char8 out = diag.render_list(&all, &l, ro)
+    all.free()
+    #delete(l.items)
+    return out

@@ -1,0 +1,290 @@
+// snap_sokol: render an HTML file to a PNG through the sokol backend
+// (backends/sokol), the counterpart of tools/snap (raylib). Text goes
+// through the platform's text system, as in tools/snap: textsys/linux
+// (fontconfig + FreeType + HarfBuzz), textsys/coretext on macOS,
+// textsys/directwrite on Windows.
+//
+//     snap_sokol page.html out.png [width] [height] [--scale S]
+//     snap_sokol page.html --window [width] [height]
+//
+// The page is painted into the backend's offscreen frame and read back with
+// glGetTexImage, so the window is only the GL context's carrier: sokol_app
+// opens one (an X11 window, so a display is needed — Xvfb will do), the first
+// frame renders and saves, and the program quits. `--scale 2` renders at 2x
+// device pixels (a HiDPI snapshot) whatever the display.
+//
+// Read-back exists only for OpenGL (backends/sokol/gl.dado). sokol_gfx's
+// default renderer is Metal on macOS and D3D11 on Windows, where `out.png`
+// is refused with a message saying so (tools/snap, raylib, writes PNGs
+// there). `--window` works everywhere.
+//
+// tools/snap_sokol_egl is the same snapshot with no window at all: its GL
+// context is a surfaceless EGL one (Mesa's EGL_PLATFORM_SURFACELESS_MESA), so
+// it needs no display (it needs EGL/egl.h and libEGL to build).
+//
+// `--window` is a minimal viewer instead: the page at the window's size
+// (HiDPI: the framebuffer's), re-laid out on resize, scrolled with the mouse
+// wheel, Up/Down, PageUp/PageDown/Space, Home/End; Escape or Q quits.
+//
+// Prints the diagnostics and exits 0 when a PNG was written.
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:os/fs"
+import "core:strings/parse"
+import "core:mem/arena"
+import "core:strings"
+import "vendor:sokol/sokol_app"
+import "vendor:sokol/sokol_gfx"
+import "vendor:sokol/sokol_glue"
+import "vendor:sokol/sokol_log"
+import "vendor:veneer/base"
+import "vendor:veneer"
+import "vendor:veneer/resources"
+import sokol_backend "vendor:veneer/backends/sokol"
+import textsys_linux "vendor:veneer/textsys/linux"
+import textsys_coretext "vendor:veneer/textsys/coretext"
+import textsys_directwrite "vendor:veneer/textsys/directwrite"
+
+// ── state shared with sokol_app's callbacks ────────────────────────────────
+
+// The text system (layout's and the backend's), the platform's.
+when #OS == #DARWIN:
+    private textsys_coretext.CoreText g_lt
+else when #OS == #WINDOWS:
+    private textsys_directwrite.DirectWrite g_lt
+else:
+    private textsys_linux.LinuxText g_lt
+private sokol_backend.SokolBackend g_b
+private veneer.Document g_doc
+private arena.Arena g_doc_mem
+private bool g_has_doc
+private ref []char8 g_html
+// The page's directory: images resolve against it.
+private ref []char8 g_base_dir
+private []const char8 g_out
+private f32 g_w
+private f32 g_h
+private f32 g_scale
+private bool g_window
+private i32 g_status
+// Viewer state: the CSS size laid out for, the scroll, a repaint is due.
+private f32 g_scroll
+private bool g_dirty
+private bool g_relayout
+
+i32 main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    when #OS == #DARWIN:
+        g_lt = textsys_coretext.create()
+        i32 r = run(args)
+        textsys_coretext.destroy(&g_lt)
+        return r
+    else when #OS == #WINDOWS:
+        g_lt = textsys_directwrite.create()
+        i32 r = run(args)
+        textsys_directwrite.destroy(&g_lt)
+        return r
+    else:
+        g_lt = textsys_linux.create()
+        i32 r = run(args)
+        textsys_linux.destroy(&g_lt)
+        return r
+
+private void usage():
+    fmt.println("usage: snap_sokol page.html out.png [width] [height] [--scale S]")
+    fmt.println("       snap_sokol page.html --window [width] [height]")
+
+// Parse the arguments, then render through the chosen context.
+private i32 run([]const []const char8 args):
+    g_w = 800.0
+    g_h = 600.0
+    g_scale = 1.0
+    g_status = 1
+    []const char8 page = ""
+    i32 npos = 0
+    i32 nnum = 0
+    i64 i = 1
+    for i < #len(args):
+        []const char8 a = args[i]
+        if a == "--window":
+            g_window = true
+        else if a == "--scale" && i + 1 < #len(args):
+            i += 1
+            try g_scale = parse.to_f32(args[i]) else:
+                g_scale = 1.0
+            if g_scale <= 0.0:
+                g_scale = 1.0
+        else if npos == 0:
+            page = a
+            npos += 1
+        else if npos == 1 && !g_window:
+            g_out = a
+            npos += 1
+        else:
+            i64 v = 0
+            try v = parse.to_i64(a) else:
+                v = 0
+            if v > 0 && nnum == 0:
+                g_w = f32(v)
+            else if v > 0 && nnum == 1:
+                g_h = f32(v)
+            nnum += 1
+        i += 1
+    if #len(page) == 0 || (!g_window && #len(g_out) == 0):
+        usage()
+        return 2
+    if !g_window && !sokol_backend.read_back_built():
+        fmt.println("snap_sokol: PNG output needs the OpenGL renderer (frame read-back is GL-only); this build renders with ", sokol_backend.renderer_name(), ". Use --window to view the page, or tools/snap (raylib) for a PNG.")
+        return 1
+    try g_html = fs.read_file(page) else:
+        fmt.println("snap_sokol: cannot read ", page)
+        return 1
+    g_base_dir = resources.dir_of(page)
+    open_window()
+    return g_status
+
+// (Re)load and lay out the page for a `w` × `h` CSS px viewport.
+private void load_page(f32 w, f32 h):
+    if g_has_doc:
+        veneer.destroy(&g_doc)
+        arena.destroy(&g_doc_mem)
+    g_doc_mem = arena.over(#heap)
+    using arena.allocator(&g_doc_mem):
+        veneer.Options o = veneer.default_options()
+        o.style.env.viewport_width = w
+        o.style.env.viewport_height = h
+        o.loader = resources.file_loader_ref()
+        o.base_dir = g_base_dir
+        []const char8 html = g_html
+        g_doc = veneer.load(html, &o, &g_lt)
+        veneer.layout(&g_doc, &g_lt, base.Size(w, h))
+    g_has_doc = true
+
+// Paint the page into a new frame of the backend.
+private void paint_page():
+    g_b.begin_frame(base.WHITE)
+    using arena.allocator(&g_doc_mem):
+        veneer.paint_scrolled(&g_doc, &g_b, base.Point(0.0, g_scroll))
+    g_b.end_frame()
+
+private void print_diagnostics():
+    ref []char8 report = veneer.diagnostics_text(&g_doc, false)
+    []const char8 r = report
+    fmt.println(r)
+    #delete(report)
+
+// ── sokol_app ──────────────────────────────────────────────────────────────
+
+private void open_window():
+    sokol_app.sapp_desc desc
+    desc.init_cb = on_init
+    desc.frame_cb = on_frame
+    desc.cleanup_cb = on_cleanup
+    desc.event_cb = on_event
+    desc.width = i32(g_w)
+    desc.height = i32(g_h)
+    desc.high_dpi = g_window
+    // The backend's passes have no depth buffer and one sample; presenting
+    // into the swapchain needs the same.
+    desc.depth_format = sokol_app.sapp_pixel_format.SAPP_PIXELFORMAT_NONE
+    desc.sample_count = 1
+    desc.window_title = "snap_sokol"
+    desc.logger.func = sokol_log.slog_func
+    sokol_app.sapp_run(&desc)
+
+private void on_init():
+    sokol_backend.Options bo = sokol_backend.default_options()
+    bo.scale = 0.0 if g_window else g_scale
+    g_b = sokol_backend.create(bo, &g_lt)
+    if !g_b.setup(sokol_glue.sglue_environment()):
+        fmt.println("snap_sokol: sokol_gfx / sokol_gp setup failed")
+        g_status = 1
+        sokol_app.sapp_quit()
+        return
+    if g_window:
+        g_relayout = true
+        return
+    load_page(g_w, g_h)
+    _ = g_b.resize(i32(g_w), i32(g_h), 0, 0)
+
+private void on_frame():
+    if !g_b.gfx_ready:
+        return
+    if !g_window:
+        paint_page()
+        g_status = 0 if g_b.save_png(g_out) else 1
+        if g_status != 0:
+            fmt.println("snap_sokol: could not read the frame back or write ", g_out)
+        print_diagnostics()
+        sokol_app.sapp_quit()
+        return
+    f32 dpi = sokol_app.sapp_dpi_scale()
+    if dpi <= 0.0:
+        dpi = 1.0
+    i32 fw = sokol_app.sapp_width()
+    i32 fh = sokol_app.sapp_height()
+    i32 cw = i32(f32(fw) / dpi + 0.5)
+    i32 ch = i32(f32(fh) / dpi + 0.5)
+    if g_relayout || cw != i32(g_w) || ch != i32(g_h):
+        g_w = f32(cw)
+        g_h = f32(ch)
+        bool first = !g_has_doc
+        load_page(g_w, g_h)
+        if first:
+            print_diagnostics()
+        g_relayout = false
+        g_dirty = true
+    if g_b.resize(cw, ch, fw, fh):
+        g_dirty = true
+    clamp_scroll()
+    if g_dirty:
+        paint_page()
+        g_dirty = false
+    g_b.present(sokol_glue.sglue_swapchain())
+
+private void on_cleanup():
+    g_b.shutdown()
+
+private void clamp_scroll():
+    f32 m = 0.0
+    if g_has_doc:
+        m = veneer.scroll_range(&g_doc).h
+    f32 old = g_scroll
+    if g_scroll > m:
+        g_scroll = m
+    if g_scroll < 0.0:
+        g_scroll = 0.0
+    if g_scroll != old:
+        g_dirty = true
+
+private void scroll_by(f32 dy):
+    g_scroll += dy
+    g_dirty = true
+    clamp_scroll()
+
+private void on_event(^const sokol_app.sapp_event ev):
+    if !g_window:
+        return
+    sokol_app.sapp_event_type t = ev^.type_
+    if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_MOUSE_SCROLL:
+        scroll_by(0.0 - ev^.scroll_y * 40.0)
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_RESIZED:
+        g_dirty = true
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_KEY_DOWN:
+        sokol_app.sapp_keycode k = ev^.key_code
+        if k == sokol_app.sapp_keycode.SAPP_KEYCODE_ESCAPE || k == sokol_app.sapp_keycode.SAPP_KEYCODE_Q:
+            sokol_app.sapp_request_quit()
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_DOWN:
+            scroll_by(40.0)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_UP:
+            scroll_by(-40.0)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_PAGE_DOWN || k == sokol_app.sapp_keycode.SAPP_KEYCODE_SPACE:
+            scroll_by(g_h * 0.9)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_PAGE_UP:
+            scroll_by(0.0 - g_h * 0.9)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_HOME:
+            scroll_by(-1.0e9)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_END:
+            scroll_by(1.0e9)

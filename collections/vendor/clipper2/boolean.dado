@@ -1,0 +1,386 @@
+// The boolean operations: upstream's `Clipper64` (AddSubject, AddOpenSubject, AddClip,
+// then Execute to paths), as one call over views.
+//
+// **The result rule** (result.dado). Each public entry point reserves its
+// result in the caller's ambient, opens a frame of its own (`owner_frame`), and calls one
+// of the fill functions below, which runs the engine in a nested scratch frame and fills
+// the result within the reserved capacity, spilling the rest. The fill function's frame
+// hands the spill out (hoisted into the owner's frame); the entry point grows the result
+// to the exact need and appends it (`take_spill`). Nothing runs twice.
+//
+// **The internal engine API** (for other entry points of this package, e.g. offset,
+// which unions its raw paths into a result it reserved itself):
+//
+//   boolean_fill(&closed, &open, cliptype, fillrule, subjects, open_subjects, clips,
+//                preserve_collinear, reverse_solution)       -> (code, closed_fill, open_fill)
+//   boolean_tree_fill(&tree, &open, ...same...)              -> (code, tree_fill, open_fill)
+//   boolean_fill_d(&closed, &open, ..., scale, pc, rs)       -> (code, closed_fill, open_fill)
+//   boolean_tree_fill_d(&tree, &open, ..., scale, pc, rs)    -> (code, tree_fill, open_fill)
+//
+// * Each **appends** to the sets it is given (they need not be empty) and never calls
+//   their allocator: it writes only within their capacity, and spills the rest
+//   (`fill_*`, result.dado). So it is safe to call with the sets in any allocator, from
+//   inside a scratch frame of the caller's or not; it is not a result-owning entry point
+//   and does not reserve.
+// * It opens its **own** nested scratch frame for the engine and closes it before it
+//   returns (`close_fill_frame`), so the engine leaves nothing behind in the caller's
+//   frame. A spill is hoisted out: it is the caller's frame's last allocation, and the
+//   returned fills say where. The caller either takes it into its sets (`take_spill`,
+//   from a frame of its own opened before the call: `owner_frame`) or, from a frame of
+//   its own, hands it on in turn (`close_fill_frame`).
+// * `code` is 0 (done), `E_UNDEFINED` (upstream's `Execute` answered false),
+//   `E_OUT_OF_MEMORY` (the engine's working state, or a spill), or `E_RANGE` (the `_d`
+//   forms: a scaled input past ±MAX_COORD).
+// * The `_d` forms take the scale (`clipperd_scale(precision)`), not the precision.
+package clipper2
+
+import "core:runtime"
+
+// `BooleanResult64`: what `boolean` answers — the closed paths of the solution, and
+// the open paths (the clipped open subjects). Both are sets in the caller's ambient
+// allocator; `r.destroy()` frees them.
+type BooleanResult64: (PathSet64 closed, PathSet64 open)
+    // Frees both sets of a `BooleanResult64` (only needed outside an arena).
+    void destroy(^self): destroy_boolean(self)
+
+// `subjects.boolean(cliptype, fillrule, open_subjects, clips, preserve_collinear =
+// true, reverse_solution = false)`: upstream's `Clipper64` — `AddSubject(subjects)`,
+// `AddOpenSubject(open_subjects)`, `AddClip(clips)`, then `Execute(cliptype, fillrule,
+// closed, open)` — with upstream's defaults. `subjects` and `clips` are closed
+// polygons; pass an empty view (no paths) for an input you do not have. It is a method
+// of the subjects view (`Paths64`; `PathsD` has the real form below): the three inputs
+// are peers, so the first is the receiver and the rest keep upstream's order.
+//
+// * `cliptype`: `Intersection`, `Union`, `Difference` (subjects minus clips) or `Xor`
+//   of the regions the fill rule makes of the subjects and of the clips. `NoClip`
+//   answers nothing.
+// * `fillrule`: which regions of a self-overlapping input are inside.
+// * `preserve_collinear`: keep vertices that lie on a straight run (only 180° spikes
+//   are removed); `false` removes every collinear vertex.
+// * `reverse_solution`: closed paths come out clockwise (negative area) instead of
+//   counter-clockwise, and open paths reversed.
+//
+// The result is upstream's exactly, vertex for vertex (its paths may come in another
+// order). Fails with `E_UNDEFINED` where upstream's `Execute` answers false (a
+// contradiction inside its sweep; upstream's own error code is then 0), and with
+// `E_OUT_OF_MEMORY`. Coordinates are not range-checked, as upstream's `Clipper64`
+// does not check them; inside ±`MAX_COORD` nothing overflows.
+private !BooleanResult64 boolean(ClipType cliptype, FillRule fillrule, Paths64 subjects, Paths64 open_subjects, Paths64 clips, bool preserve_collinear = true, bool reverse_solution = false):
+    try PathSet64 closed = new_set(Point64, est_closed_pts(subjects, clips), est_closed_paths(subjects, clips))
+    try PathSet64 open = new_set(Point64, est_pts(#len(open_subjects.pts), BOOLEAN_EST), est_open_paths(open_subjects)) else code:
+        destroy(&closed)
+        fail code
+    BooleanResult64 res = (closed, open)
+    owner_frame()
+    (i32 code, Fill cf, Fill of) = boolean_fill(&res.closed, &res.open, cliptype, fillrule, subjects, open_subjects, clips, preserve_collinear, reverse_solution)
+    bool drew = false
+    if code == 0:
+        code = take_spill(&res.closed, &cf, &drew)
+    if code == 0:
+        code = take_spill(&res.open, &of, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy_boolean(&res)
+        fail code
+    return res
+
+// Reservation estimates for a closed solution: the input's size and a margin (the
+// solution adds a point per crossing, and removes the vertices it cuts away).
+// (result.dado's `est_pts` and `est_paths`; generic over the views' point type).
+private i64 est_closed_pts(([]$P, []i64) subjects, ([]P, []i64) clips):
+    return est_pts(#len(subjects[0]) + #len(clips[0]), BOOLEAN_EST)
+
+private i64 est_closed_paths(([]$P, []i64) subjects, ([]P, []i64) clips):
+    return est_paths(count(subjects) + count(clips), est_closed_pts(subjects, clips), 3)
+
+private i64 est_open_paths(([]$P, []i64) open_subjects):
+    return est_paths(count(open_subjects), est_pts(#len(open_subjects[0]), BOOLEAN_EST), 2)
+
+// The engine over `subjects`, `open_subjects` and `clips`, its solution appended to
+// `closed` and `open` within their capacity and the rest spilled (the internal API: see
+// the file header).
+private (i32 code, Fill closed_fill, Fill open_fill) boolean_fill(^PathSet64 closed, ^PathSet64 open, ClipType cliptype, FillRule fillrule, Paths64 subjects, Paths64 open_subjects, Paths64 clips, bool preserve_collinear, bool reverse_solution):
+    Fill cf = fill_fixed()
+    Fill of = fill_fixed()
+    i32 code = boolean_run(closed, &cf, open, &of, cliptype, fillrule, subjects, open_subjects, clips, preserve_collinear, reverse_solution) using runtime.enter_temp()
+    if !close_fill_frame(&cf, &of) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, cf, of)
+
+// `boolean_fill`'s work, in its frame.
+private i32 boolean_run(^PathSet64 closed, ^Fill cf, ^PathSet64 open, ^Fill of, ClipType cliptype, FillRule fillrule, Paths64 subjects, Paths64 open_subjects, Paths64 clips, bool preserve_collinear, bool reverse_solution):
+    Plain lane
+    Engine E
+    if !engine_init(&E, lane):
+        return E_OUT_OF_MEMORY
+    if engine_execute(&E, cliptype, fillrule, subjects, open_subjects, clips, preserve_collinear, reverse_solution, false, false):
+        build_paths64(&E, lane, closed, cf, open, of)
+    return engine_code(&E)
+
+// `ClipperBase::ExecuteInternal` after the three `AddPaths` calls, in the oracle's order
+// (subjects, open subjects, clips). `tree` is upstream's `use_polytrees`; `d` is
+// ClipperD's output (see `Engine.small_tri_open`).
+private bool engine_execute(^Engine E, ClipType cliptype, FillRule fillrule, Paths64 subjects, Paths64 open_subjects, Paths64 clips, bool preserve_collinear, bool reverse_solution, bool tree, bool d):
+    Plain lane
+    E.preserve_collinear = preserve_collinear
+    E.reverse_solution = reverse_solution
+    E.small_tri_open = d
+    add_paths(E, subjects, PT_SUBJECT, false)
+    add_paths(E, open_subjects, PT_SUBJECT, true)
+    add_paths(E, clips, PT_CLIP, false)
+    return execute_internal(E, lane, cliptype, fillrule, tree)
+
+// The entry point's answer after a run: 0, E_OUT_OF_MEMORY or E_UNDEFINED.
+private i32 engine_code(^Engine E):
+    if E.oom:
+        return E_OUT_OF_MEMORY
+    if !E.succeeded:
+        return E_UNDEFINED
+    return 0
+
+// `r.destroy()`: frees both sets of a `BooleanResult64` (only needed outside an
+// arena). Each result type below has the same method.
+private void destroy_boolean(^BooleanResult64 r):
+    destroy(&r.closed)
+    destroy(&r.open)
+
+// ── polytree output ─────────────────────────────────────────────────────────
+
+// `BooleanTree64`: what `boolean_tree` answers — the closed solution as a polytree
+// (`PolyTree64`: node i's polygon is path i of `tree.polys`, parents before
+// children), and the open paths. `tree.polys` lists the polygons in upstream's
+// `PolyTreeToPaths64` order. `r.destroy()` frees it.
+type BooleanTree64: (PolyTree64 tree, PathSet64 open)
+    // Frees a `BooleanTree64` (only needed outside an arena).
+    void destroy(^self): destroy_boolean_tree(self)
+
+// `subjects.boolean_tree(cliptype, fillrule, open_subjects, clips, preserve_collinear
+// = true, reverse_solution = false)`: `boolean` with upstream's polytree output,
+// `Clipper64::Execute(cliptype, fillrule, polytree, open)`. Each node's `parent` is
+// the polygon that contains it (-1 at the top level), and `is_hole` is upstream's
+// `IsHole`: a node at an even depth (the top level is depth 1). Fails as `boolean`.
+// `paths.boolean_tree(Union, fillrule, <empty>, <empty>)` is upstream's
+// `Union(paths, fillrule, polytree)` as `ClipperOffset` runs it for polytree output.
+private !BooleanTree64 boolean_tree(ClipType cliptype, FillRule fillrule, Paths64 subjects, Paths64 open_subjects, Paths64 clips, bool preserve_collinear = true, bool reverse_solution = false):
+    i64 np = est_closed_paths(subjects, clips)
+    try PathSet64 polys = new_set(Point64, est_closed_pts(subjects, clips), np)
+    try PathSet64 open = new_set(Point64, est_pts(#len(open_subjects.pts), BOOLEAN_EST), est_open_paths(open_subjects)) else code:
+        destroy(&polys)
+        fail code
+    ref []PolyNode nodes = #make([]PolyNode, 0)
+    BooleanTree64 res = ((polys, nodes), open)
+    if nodes == nil:
+        destroy_boolean_tree(&res)
+        fail E_OUT_OF_MEMORY
+    res.tree.nodes = #reserve(res.tree.nodes, np)
+    owner_frame()
+    (i32 code, Fill tf, Fill of) = boolean_tree_fill(&res.tree, &res.open, cliptype, fillrule, subjects, open_subjects, clips, preserve_collinear, reverse_solution)
+    bool drew = false
+    if code == 0:
+        code = take_spill_tree(&res.tree, &tf, &drew)
+    if code == 0:
+        code = take_spill(&res.open, &of, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy_boolean_tree(&res)
+        fail code
+    return res
+
+// As `boolean_fill`, with the closed solution as a polytree appended to `tree`.
+private (i32 code, Fill tree_fill, Fill open_fill) boolean_tree_fill(^PolyTree64 tree, ^PathSet64 open, ClipType cliptype, FillRule fillrule, Paths64 subjects, Paths64 open_subjects, Paths64 clips, bool preserve_collinear, bool reverse_solution):
+    Fill tf = fill_fixed()
+    Fill of = fill_fixed()
+    i32 code = boolean_tree_run(tree, &tf, open, &of, cliptype, fillrule, subjects, open_subjects, clips, preserve_collinear, reverse_solution) using runtime.enter_temp()
+    if !close_fill_frame(&tf, &of) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, tf, of)
+
+private i32 boolean_tree_run(^PolyTree64 tree, ^Fill tf, ^PathSet64 open, ^Fill of, ClipType cliptype, FillRule fillrule, Paths64 subjects, Paths64 open_subjects, Paths64 clips, bool preserve_collinear, bool reverse_solution):
+    Plain lane
+    Engine E
+    if !engine_init(&E, lane):
+        return E_OUT_OF_MEMORY
+    if engine_execute(&E, cliptype, fillrule, subjects, open_subjects, clips, preserve_collinear, reverse_solution, true, false):
+        build_tree64(&E, lane, open, of)
+        if !E.oom:
+            append_tree64(&E, lane, tree, tf)
+    return engine_code(&E)
+
+// `r.destroy()`: frees a `BooleanTree64` (only needed outside an arena).
+private void destroy_boolean_tree(^BooleanTree64 r):
+    destroy_tree(&r.tree)
+    destroy(&r.open)
+
+// ── the D layer: ClipperD ───────────────────────────────────────────────────
+
+// `BooleanResultD` and `BooleanTreeD`: the real forms' answers, as
+// `BooleanResult64` and `BooleanTree64` in `f64`.
+type BooleanResultD: (PathSetD closed, PathSetD open)
+    // Frees a `BooleanResultD`.
+    void destroy(^self): destroy_boolean_d(self)
+
+// `BooleanTreeD`: the polytree answer in `f64`.
+type BooleanTreeD: (PolyTreeD tree, PathSetD open)
+    // Frees a `BooleanTreeD`.
+    void destroy(^self): destroy_boolean_tree_d(self)
+
+// `subjects.boolean(cliptype, fillrule, open_subjects, clips, precision = 2,
+// preserve_collinear = true, reverse_solution = false)` on a `PathsD`: upstream's
+// `ClipperD(precision)` with `Execute` to paths. The inputs are scaled by
+// `clipperd_scale(precision)` (a power of two near 10^precision) and rounded to
+// integers, clipped exactly as `boolean`, and scaled back by its reciprocal. Fails
+// with `E_PRECISION` when `precision` is outside ±8 (upstream's constructor throws),
+// with `E_RANGE` when a scaled input exceeds ±`MAX_COORD`, and otherwise as `boolean`.
+private !BooleanResultD boolean_d(ClipType cliptype, FillRule fillrule, PathsD subjects, PathsD open_subjects, PathsD clips, i32 precision = 2, bool preserve_collinear = true, bool reverse_solution = false):
+    (i32 _, i32 perr) = check_precision_range(precision)
+    if perr != 0:
+        fail E_PRECISION
+    f64 scale = clipperd_scale(precision)
+    try PathSetD closed = new_set(PointD, est_closed_pts(subjects, clips), est_closed_paths(subjects, clips))
+    try PathSetD open = new_set(PointD, est_pts(#len(open_subjects.pts), BOOLEAN_EST), est_open_paths(open_subjects)) else code:
+        destroy(&closed)
+        fail code
+    BooleanResultD res = (closed, open)
+    owner_frame()
+    (i32 code, Fill cf, Fill of) = boolean_fill_d(&res.closed, &res.open, cliptype, fillrule, subjects, open_subjects, clips, scale, preserve_collinear, reverse_solution)
+    bool drew = false
+    if code == 0:
+        code = take_spill(&res.closed, &cf, &drew)
+    if code == 0:
+        code = take_spill(&res.open, &of, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy_boolean_d(&res)
+        fail code
+    return res
+
+// `ClipperD::AddSubject` and friends: `ScalePaths<int64_t, double>(paths, scale)`, which
+// throws E_RANGE (checking the bounds first) before scaling anything.
+private !PathSet64 scale_in(PathsD paths, f64 scale):
+    try (PathSet64 out, i32 err) = scale_paths_to_64(paths, scale, scale)
+    if err & E_RANGE != 0:
+        fail E_RANGE
+    return out
+
+// Appends `src` to `out` through the fill `f`, scaled by `inv_scale`, as `BuildPathD`
+// writes each point (`lastPt.x * inv_scale`).
+private bool fill_scaled(^PathSetD out, ^Fill f, Paths64 src, f64 inv_scale):
+    for i in 0..<count(src):
+        for q in path(src, i):
+            if !fill_point(out, f, (f64(q.x) * inv_scale, f64(q.y) * inv_scale)):
+                return false
+        if !fill_end(out, f):
+            return false
+    return true
+
+// As `boolean_fill`, for `ClipperD`: the inputs scaled by `scale` in the frame, the
+// solution built there, and appended scaled back to `closed` and `open`. Also answers
+// `E_RANGE`.
+private (i32 code, Fill closed_fill, Fill open_fill) boolean_fill_d(^PathSetD closed, ^PathSetD open, ClipType cliptype, FillRule fillrule, PathsD subjects, PathsD open_subjects, PathsD clips, f64 scale, bool preserve_collinear, bool reverse_solution):
+    Fill cf = fill_fixed()
+    Fill of = fill_fixed()
+    i32 code = boolean_run_d(closed, &cf, open, &of, cliptype, fillrule, subjects, open_subjects, clips, scale, preserve_collinear, reverse_solution) using runtime.enter_temp()
+    if !close_fill_frame(&cf, &of) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, cf, of)
+
+private i32 boolean_run_d(^PathSetD closed, ^Fill cf, ^PathSetD open, ^Fill of, ClipType cliptype, FillRule fillrule, PathsD subjects, PathsD open_subjects, PathsD clips, f64 scale, bool preserve_collinear, bool reverse_solution):
+    Plain lane
+    try PathSet64 s = scale_in(subjects, scale) else code:
+        return code
+    try PathSet64 o = scale_in(open_subjects, scale) else code:
+        return code
+    try PathSet64 c = scale_in(clips, scale) else code:
+        return code
+    Engine E
+    if !engine_init(&E, lane):
+        return E_OUT_OF_MEMORY
+    if engine_execute(&E, cliptype, fillrule, paths_of(s), paths_of(o), paths_of(c), preserve_collinear, reverse_solution, false, true):
+        // the integer solution in the frame's own scratch, then scaled into the result
+        try PathSet64 c64 = new_set(Point64, 0, 0) else code:
+            return code
+        try PathSet64 o64 = new_set(Point64, 0, 0) else code:
+            return code
+        Fill g1 = fill_growable()
+        Fill g2 = fill_growable()
+        build_paths64(&E, lane, &c64, &g1, &o64, &g2)
+        f64 inv_scale = 1.0 / scale
+        if !E.oom && (!fill_scaled(closed, cf, paths_of(c64), inv_scale) || !fill_scaled(open, of, paths_of(o64), inv_scale)):
+            set_oom(&E)
+    return engine_code(&E)
+
+// `r.destroy()`: frees a `BooleanResultD`.
+private void destroy_boolean_d(^BooleanResultD r):
+    destroy(&r.closed)
+    destroy(&r.open)
+
+// `subjects.boolean_tree(cliptype, fillrule, open_subjects, clips, precision = 2,
+// preserve_collinear = true, reverse_solution = false)` on a `PathsD`: the real
+// `boolean` with polytree output, upstream's `ClipperD::Execute(cliptype, fillrule,
+// polytreeD, open)`. Fails as the real `boolean`.
+private !BooleanTreeD boolean_tree_d(ClipType cliptype, FillRule fillrule, PathsD subjects, PathsD open_subjects, PathsD clips, i32 precision = 2, bool preserve_collinear = true, bool reverse_solution = false):
+    (i32 _, i32 perr) = check_precision_range(precision)
+    if perr != 0:
+        fail E_PRECISION
+    f64 scale = clipperd_scale(precision)
+    i64 np = est_closed_paths(subjects, clips)
+    try PathSetD polys = new_set(PointD, est_closed_pts(subjects, clips), np)
+    try PathSetD open = new_set(PointD, est_pts(#len(open_subjects.pts), BOOLEAN_EST), est_open_paths(open_subjects)) else code:
+        destroy(&polys)
+        fail code
+    ref []PolyNode nodes = #make([]PolyNode, 0)
+    BooleanTreeD res = ((polys, nodes), open)
+    if nodes == nil:
+        destroy_boolean_tree_d(&res)
+        fail E_OUT_OF_MEMORY
+    res.tree.nodes = #reserve(res.tree.nodes, np)
+    owner_frame()
+    (i32 code, Fill tf, Fill of) = boolean_tree_fill_d(&res.tree, &res.open, cliptype, fillrule, subjects, open_subjects, clips, scale, preserve_collinear, reverse_solution)
+    bool drew = false
+    if code == 0:
+        code = take_spill_tree(&res.tree, &tf, &drew)
+    if code == 0:
+        code = take_spill(&res.open, &of, &drew)
+    close_owner_frame(drew)
+    if code != 0:
+        destroy_boolean_tree_d(&res)
+        fail code
+    return res
+
+// As `boolean_fill_d`, with the closed solution as a polytree appended to `tree`.
+private (i32 code, Fill tree_fill, Fill open_fill) boolean_tree_fill_d(^PolyTreeD tree, ^PathSetD open, ClipType cliptype, FillRule fillrule, PathsD subjects, PathsD open_subjects, PathsD clips, f64 scale, bool preserve_collinear, bool reverse_solution):
+    Fill tf = fill_fixed()
+    Fill of = fill_fixed()
+    i32 code = boolean_tree_run_d(tree, &tf, open, &of, cliptype, fillrule, subjects, open_subjects, clips, scale, preserve_collinear, reverse_solution) using runtime.enter_temp()
+    if !close_fill_frame(&tf, &of) && code == 0:
+        code = E_OUT_OF_MEMORY
+    return (code, tf, of)
+
+private i32 boolean_tree_run_d(^PolyTreeD tree, ^Fill tf, ^PathSetD open, ^Fill of, ClipType cliptype, FillRule fillrule, PathsD subjects, PathsD open_subjects, PathsD clips, f64 scale, bool preserve_collinear, bool reverse_solution):
+    Plain lane
+    try PathSet64 s = scale_in(subjects, scale) else code:
+        return code
+    try PathSet64 o = scale_in(open_subjects, scale) else code:
+        return code
+    try PathSet64 c = scale_in(clips, scale) else code:
+        return code
+    Engine E
+    if !engine_init(&E, lane):
+        return E_OUT_OF_MEMORY
+    if engine_execute(&E, cliptype, fillrule, paths_of(s), paths_of(o), paths_of(c), preserve_collinear, reverse_solution, true, true):
+        try PathSet64 o64 = new_set(Point64, 0, 0) else code:
+            return code
+        Fill g = fill_growable()
+        build_tree64(&E, lane, &o64, &g)
+        f64 inv_scale = 1.0 / scale
+        if !E.oom:
+            append_tree_d(&E, tree, tf, inv_scale)
+        if !E.oom && !fill_scaled(open, of, paths_of(o64), inv_scale):
+            set_oom(&E)
+    return engine_code(&E)
+
+// `r.destroy()`: frees a `BooleanTreeD`.
+private void destroy_boolean_tree_d(^BooleanTreeD r):
+    destroy_tree(&r.tree)
+    destroy(&r.open)
+

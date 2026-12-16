@@ -1,0 +1,481 @@
+// package dom — the live document shared by Veneer's two script runtimes
+// (SCRIPTING.md). It is at once:
+//
+// - the Dado-side DOM layer the JavaScript runtime (script/js) builds its
+//   DOM subset on, and the DadoScript runtime runs pages against; and
+// - the API a DadoScript page script calls directly (`dom.get_by_id("x")`).
+//
+// So every public function a script may call takes and answers only what
+// crosses the DadoScript seam: `string8`, integers, `bool`, `f64`, the
+// distinct type `Node`, `ref []char8` / `ref []Node` answers, and the kept
+// handler pair `(!void(rawptr, i64) proc, rawptr data)`. Functions that take
+// or answer lexbor types (`attach`, `node_of`, `lexbor_of`) are host-only.
+//
+// A node is a `Node`: a 1-based index into the selected document's node
+// table (0 = none), stable for the document's life (lexbor never frees a node
+// while its document lives; see vendor:lexbor's mutate.dado). Both
+// runtimes see the same handles, so a node a JavaScript listener created is
+// the same `Node` a DadoScript listener receives.
+//
+// Several documents may be attached; `select(id)` makes one current (the
+// frame loop is single-threaded; a host selects a page's document before it
+// calls into that page's scripts).
+package dom
+
+import "core:strings"
+import lexbor "vendor:lexbor"
+
+// A node of the current document, as a script holds it: 1-based index into
+// the node table, 0 for none.
+distinct type Node: i64
+
+// The window, as an event target: events whose path reaches the document
+// node go on to it (DOMContentLoaded, load, bubbling clicks).
+const Node WINDOW = Node(-1)
+
+// What a DOM function fails with (a script sees an `Error` with the code;
+// `last_error()` answers the message).
+distinct enum i32 Failure:
+    // No document is attached (or the selected one was detached).
+    NO_DOCUMENT = 601,
+    // The handle names no node of the current document.
+    BAD_HANDLE,
+    // The node is not an element where one is required.
+    NOT_ELEMENT,
+    // lexbor failed (memory), or the operation is invalid in the DOM's
+    // terms (an event dispatched twice, an unknown event id).
+    DOM_FAILURE,
+    // A class token that is empty or holds whitespace, or a tag or attribute
+    // name that cannot be one.
+    INVALID_TOKEN,
+    // The insertion would break the tree (DOM HierarchyRequestError,
+    // NotFoundError for `insert_before`'s reference).
+    HIERARCHY,
+    // A selector that does not parse or is out of the subset.
+    SELECTOR_SYNTAX,
+    // The operation is invalid for the element's state (HTML InvalidStateError:
+    // `setSelectionRange` on a checkbox, `stepUp` on text; forms.dado).
+    INVALID_STATE,
+
+// document.readyState (HTML §3.1.3), as the host drives it.
+enum i32 ReadyState: (Loading, Interactive, Complete)
+
+// One registered event listener.
+private type Listener:
+    i64 id
+    Node target
+    ref []char8 kind
+    (!void(rawptr, i64) proc, rawptr data) handler
+    bool once
+    bool capture
+    bool removed
+
+// One event, live from `event_new` (or `dispatch`) to `event_free`.
+private type EventRec:
+    i64 id
+    bool live
+    ref []char8 kind
+    bool bubbles
+    bool cancelable
+    bool default_prevented
+    bool stop
+    bool stop_immediate
+    bool dispatching
+    bool trusted
+    Node target
+    Node current_target
+    i32 phase
+    f64 time_stamp
+    i32 failures
+    // Keyboard/Mouse/Input/SubmitEvent fields (payload.dado).
+    EventPayload extra
+
+// One attached document: its node table, listeners and events.
+private type DocState:
+    i64 id
+    bool attached
+    lexbor.Document doc
+    ref []lexbor.Node nodes
+    {u64: i64} index
+    i64 generation
+    ref []Listener listeners
+    i64 next_listener
+    ref []EventRec events
+    i64 next_event
+    i32 dispatch_depth
+    f64 now
+    // The layout provider (layout.dado): the page host that answers layout
+    // queries for this document; `has_layout` false: none registered.
+    LayoutQueries layout
+    bool has_layout
+    // document.readyState: the host sets it at each transition
+    // (`set_ready_state`); a newly attached document is loading.
+    ReadyState ready
+    // The mutation log (below): records since the host last cleared it,
+    // their texts, and whether it overflowed (records were dropped).
+    ref []MutRec muts
+    ref []char8 mut_text
+    bool mut_overflow
+    // `<script>` elements fragment parsing made (html.dado: innerHTML and
+    // friends), by lexbor node address: HTML marks them "already started",
+    // so the page host never runs them.
+    {u64: bool} fragment_scripts
+    // Pointer capture of the mouse (pointer 1; payload.dado, Pointer Events
+    // §10): the pending capture target a script set, the active one the
+    // host last processed, and the buttons the host says are down.
+    Node capture_pending
+    Node capture_active
+    i64 pointer_buttons
+
+// The current document's state; `docs` keeps the others (and a stale copy of
+// the current one, written back by `select`).
+private DocState st
+private ref []DocState docs
+private i64 current_id = 0
+
+private ref []char8 last_msg
+private i32 last_code = 0
+
+private type NodePtr: ^lexbor.DomNode
+
+// ── failures ─────────────────────────────────────────────────────────────────
+
+// Records `f` and its message for `last_error()` and answers `f` (written
+// `fail failed(Failure.X, "…")`).
+private Failure failed(Failure f, []const char8 message):
+    using #heap:
+        #delete(last_msg)
+        last_msg = strings.clone(message)
+    last_code = i32(f)
+    return f
+
+// The message of the last failure a DOM function reported ("" before any).
+ref []char8 last_error():
+    []const char8 m = last_msg
+    return strings.clone(m)
+
+// The code of the last failure a DOM function reported (0 before any).
+i32 last_error_code():
+    return last_code
+
+// The Failure a lexbor mutation code becomes.
+private Failure from_lexbor(i32 code, []const char8 what):
+    if code == lexbor.ERR_NOT_ELEMENT:
+        return failed(Failure.NOT_ELEMENT, #format(what, ": not an element"))
+    if code == lexbor.ERR_INVALID_NAME:
+        return failed(Failure.INVALID_TOKEN, #format(what, ": not a valid name"))
+    if code == lexbor.ERR_HIERARCHY:
+        return failed(Failure.HIERARCHY, #format(what, ": the insertion would break the tree (HierarchyRequestError)"))
+    if code == lexbor.ERR_NOT_CHILD:
+        return failed(Failure.HIERARCHY, #format(what, ": the reference node is not a child of the parent (NotFoundError)"))
+    if code == lexbor.ERR_WRONG_DOCUMENT:
+        return failed(Failure.HIERARCHY, #format(what, ": the nodes belong to different documents"))
+    return failed(Failure.DOM_FAILURE, #format(what, ": lexbor failed (code ", code, ")"))
+
+// ── documents ────────────────────────────────────────────────────────────────
+
+// Attaches `d` (owned by the host, which must keep it alive until `detach`)
+// and selects it; answers its document id for `select`.
+i64 attach(^lexbor.Document d):
+    save_current()
+    DocState s
+    s.id = i64(#len(docs)) + 1
+    s.attached = true
+    s.doc = d^
+    s.next_listener = 1
+    s.next_event = 1
+    s.ready = ReadyState.Loading
+    using #heap:
+        docs = #append(docs, s)
+    st = s
+    current_id = s.id
+    return s.id
+
+// Selects the attached document `id` as the current one; answers whether it
+// is attached.
+bool select(i64 id):
+    if id == current_id:
+        return st.attached
+    if id < 1 || id > #len(docs) || !docs[id - 1].attached:
+        return false
+    save_current()
+    st = docs[id - 1]
+    current_id = id
+    return true
+
+// The current document's id (0 when none was ever attached).
+i64 current():
+    return current_id
+
+// Detaches the current document: its handles, listeners and events are
+// forgotten (the lexbor document itself is the host's and is not destroyed).
+void detach():
+    if current_id == 0 || !st.attached:
+        return
+    using #heap:
+        for i in 0..<#len(st.listeners):
+            #delete(st.listeners[i].kind)
+        for i in 0..<#len(st.events):
+            #delete(st.events[i].kind)
+            free_payload(&st.events[i].extra)
+        #delete(st.listeners)
+        #delete(st.events)
+        #delete(st.nodes)
+        #delete(st.muts)
+        #delete(st.mut_text)
+    st.attached = false
+    st.has_layout = false
+    forms_forget(current_id)
+    {u64: i64} fresh
+    st.index = fresh
+    {u64: bool} no_scripts
+    st.fragment_scripts = no_scripts
+    st.capture_pending = Node(0)
+    st.capture_active = Node(0)
+    docs[current_id - 1] = st
+
+private void save_current():
+    if current_id >= 1 && current_id <= #len(docs):
+        docs[current_id - 1] = st
+
+// Whether a document is attached and selected.
+bool attached():
+    return current_id != 0 && st.attached
+
+// How many mutations went through this package since `attach` (any change of
+// it means the host restyles, relayouts and repaints).
+i64 generation():
+    return st.generation
+
+private void touched():
+    st.generation += 1
+    forms_dom_changed()
+
+// ── mutation log (host side) ─────────────────────────────────────────────────
+//
+// Besides `generation()`, every mutation is recorded so the host can restyle
+// only what it touched: a `ChildList` record for
+// each child inserted into or removed from a parent (`set_text` on an
+// element records one removal per old child and the insertion of the new
+// text node; a move records the removal from the old parent first), a
+// `Text` record for a text or comment node whose data changed, and an
+// `Attribute` record (name lowercased, the old value) for each attribute set
+// to a different value or removed. The host drains the log once per frame
+// (`mutation_count`, `mutation_*`, `clear_mutations`). Past MUTATION_CAP
+// records the log stops recording and `mutations_overflowed()` answers true:
+// the host then treats everything as changed.
+
+// What a mutation record is about.
+enum i32 MutKind: (ChildList, Text, Attribute)
+
+// How many records the log keeps before it overflows.
+const i64 MUTATION_CAP = 8192
+
+// One record (texts as ranges of DocState.mut_text).
+private type MutRec:
+    MutKind kind
+    lexbor.Node target
+    lexbor.Node child
+    bool inserted
+    i32 name_begin
+    i32 name_len
+    i32 old_begin
+    i32 old_len
+    bool had_old
+
+private i32 put_mut_text([]const char8 t, bool lower):
+    i32 b = i32(#len(st.mut_text))
+    using #heap:
+        for c in t:
+            char8 d = c
+            if lower && c >= 'A' && c <= 'Z':
+                d = char8(i32(c) + 32)
+            st.mut_text = #append(st.mut_text, d)
+    return b
+
+private bool log_room():
+    if st.mut_overflow:
+        return false
+    if #len(st.muts) >= MUTATION_CAP:
+        st.mut_overflow = true
+        return false
+    return true
+
+// Records that `child` was inserted into (or removed from) `parent`.
+private void log_child(lexbor.Node parent, lexbor.Node child, bool inserted):
+    if parent == nil || !log_room():
+        return
+    MutRec r
+    r.kind = MutKind.ChildList
+    r.target = parent
+    r.child = child
+    r.inserted = inserted
+    using #heap:
+        st.muts = #append(st.muts, r)
+
+// Records that text/comment node `n`'s data changed.
+private void log_text(lexbor.Node n):
+    if !log_room():
+        return
+    MutRec r
+    r.kind = MutKind.Text
+    r.target = n
+    using #heap:
+        st.muts = #append(st.muts, r)
+
+// Records that attribute `name` of `el` changed from `old` (`had`: it was present).
+private void log_attr(lexbor.Node el, []const char8 name, []const char8 old, bool had):
+    if !log_room():
+        return
+    MutRec r
+    r.kind = MutKind.Attribute
+    r.target = el
+    r.name_len = i32(#len(name))
+    r.name_begin = put_mut_text(name, true)
+    r.old_len = i32(#len(old))
+    r.old_begin = put_mut_text(old, false)
+    r.had_old = had
+    using #heap:
+        st.muts = #append(st.muts, r)
+
+// How many records the current document's mutation log holds.
+i64 mutation_count():
+    return #len(st.muts)
+
+// Whether the log overflowed since it was last cleared (records were dropped:
+// treat everything as changed).
+bool mutations_overflowed():
+    return st.mut_overflow
+
+// The kind of record `i`.
+MutKind mutation_kind(i64 i):
+    return st.muts[i].kind
+
+// The node record `i` is about: the parent (ChildList), the text node
+// (Text) or the element (Attribute).
+lexbor.Node mutation_target(i64 i):
+    return st.muts[i].target
+
+// ChildList: the child inserted or removed (else nil).
+lexbor.Node mutation_child(i64 i):
+    return st.muts[i].child
+
+// ChildList: whether the child was inserted (false: removed).
+bool mutation_inserted(i64 i):
+    return st.muts[i].inserted
+
+// Attribute: the attribute's name, lowercased (a view, valid until `clear_mutations`).
+[]const char8 mutation_name(i64 i):
+    MutRec r = st.muts[i]
+    []const char8 all = st.mut_text
+    return all[r.name_begin..<r.name_begin + r.name_len]
+
+// Attribute: the value before the change ("" when it was absent).
+[]const char8 mutation_old_value(i64 i):
+    MutRec r = st.muts[i]
+    []const char8 all = st.mut_text
+    return all[r.old_begin..<r.old_begin + r.old_len]
+
+// Attribute: whether the attribute was present before the change.
+bool mutation_had_old(i64 i):
+    return st.muts[i].had_old
+
+// Empties the mutation log (the host drained it).
+void clear_mutations():
+    #truncate(st.muts, 0)
+    #truncate(st.mut_text, 0)
+    st.mut_overflow = false
+
+// The host's clock for `timeStamp` (`performance.now()` milliseconds).
+void set_now(f64 now):
+    st.now = now
+
+// Sets the current document's readyState (host side). The host sets it at
+// each transition, before it fires `readystatechange` at the document, so
+// listeners of either runtime read the new state.
+void set_ready_state(ReadyState s):
+    st.ready = s
+
+// The current document's readyState as a host enum ("complete" when no
+// document is attached).
+ReadyState ready_state_value():
+    if !attached():
+        return ReadyState.Complete
+    return st.ready
+
+// document.readyState of the current document: "loading", "interactive" or
+// "complete" ("complete" when no document is attached).
+[]const char8 ready_state():
+    ReadyState r = ready_state_value()
+    if r == ReadyState.Loading:
+        return "loading"
+    if r == ReadyState.Interactive:
+        return "interactive"
+    return "complete"
+
+// ── handles ──────────────────────────────────────────────────────────────────
+
+// The handle of a lexbor node of the current document (registered on first
+// sight; nil is Node(0)). Host side: hit-testing answers lexbor nodes.
+Node node_of(lexbor.Node n):
+    if n == nil || !attached():
+        return Node(0)
+    u64 key = lexbor.node_key(n)
+    i64 h = 0
+    try h = st.index[key] else:
+        using #heap:
+            st.nodes = #append(st.nodes, n)
+            h = #len(st.nodes)
+            st.index[key] = h
+    return Node(h)
+
+// The lexbor node behind a handle, or nil (WINDOW, 0, stale or unknown).
+lexbor.Node lexbor_of(Node n):
+    i64 i = i64(n)
+    if !attached() || i < 1 || i > #len(st.nodes):
+        return nil
+    return st.nodes[i - 1]
+
+// Whether `n` names a node of the current document.
+bool exists(Node n):
+    return lexbor_of(n) != nil
+
+// Whether `a` and `b` are the same node (both 0 counts as the same).
+bool same(Node a, Node b):
+    return i64(a) == i64(b)
+
+private !void need_document():
+    if !attached():
+        fail failed(Failure.NO_DOCUMENT, "no document is attached")
+    return
+
+private !lexbor.Node need(Node n):
+    try need_document()
+    lexbor.Node p = lexbor_of(n)
+    if p == nil:
+        fail failed(Failure.BAD_HANDLE, #format("Node(", i64(n), ") names no node of this document"))
+    return p
+
+private !lexbor.Node need_element(Node n):
+    try lexbor.Node p = need(n)
+    if !lexbor.is_element(p):
+        fail failed(Failure.NOT_ELEMENT, #format("Node(", i64(n), ") is not an element"))
+    return p
+
+// ── host side ────────────────────────────────────────────────────────────────
+
+// The current document serialized back to HTML (from the current allocator);
+// "" when none is attached.
+ref []char8 serialize():
+    ref []char8 out
+    if !attached():
+        return out
+    return lexbor.serialize_document(&st.doc)
+
+// The lexbor document of the current document (host side: restyle after a
+// generation change). Its `html` is nil when none is attached.
+lexbor.Document document():
+    lexbor.Document d
+    if attached():
+        d = st.doc
+    return d

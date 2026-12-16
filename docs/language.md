@@ -249,7 +249,11 @@ rather than seen through by every reader afterwards. So no one-slot
 wrapper exists to be compared, dumped or mangled two ways, and a
 declaration of one named position over an `i32` *is* `i32`. Keeping the
 wrapper and teaching each consumer to erase it writes one rule into
-dozens of places and gets it wrong in one of them.
+dozens of places and gets it wrong in one of them. The collapse is of
+what is *made* a one-slot tuple: a declaration of one position, a
+one-element literal such as `["a"]`, and a name whose type is inferred
+from either. A type **written** `[1]T` is not made that way, and is an
+array of one (below).
 
 **The one name a one-slot declaration gives names the whole element**,
 there being nothing else for it to name. With `type Outer: (Inner r)`,
@@ -273,8 +277,8 @@ public f64 at(Cfg c, i64 e):
 **An array is a tuple whose slots share a type.** `TypeArena::array` is
 `TypeArena::tuple` over N copies of one id and nothing else, so `[N]T`
 is not a second kind of type with rules of its own: `[0]T` is the
-empty tuple and `[1]T` is its element, both by the collapse above
-rather than by a case written here.
+empty tuple, and a written `[1]T` is a tuple of one slot that the
+collapse above leaves alone, since it was written as an array.
 
 Being subscriptable is then a consequence and not a grant. Every slot
 is the same width, so slot k sits k widths from the front and a
@@ -305,18 +309,15 @@ slot, so twenty of a six-slot declaration mangles to 612 characters and
 has to be cut back to the 63 C guarantees, with a hash on the end to
 keep two long names from becoming one.
 
-**A name written `[1]T` still windows as a run of one.** By the
-collapse a `[1]u32` is a `u32`, so handed where a `[]u32` is wanted
-it is one `u32`, and refused (`ERR0504`). But the `[1]` a local or a
-parameter was declared with asks for a run of one, and that is all a
-window needs: `one[:]` over `[1]u32 one` is a `[]u32` one long over
-the binding's own storage, with no heap. It is so for every `T`, so
-`[1]string8 s` windows to a `[]string8` holding one string, never to
-the string's characters. The run being one long, its bounds are
-**constants**, written or named: `one[0..<1]`, or the empty
-`one[1..<1]`; a bound computed at run time is refused (`ERR0504`),
-its help naming `one[:]`. The window is a view of the frame's
-storage, so it does not outlive the frame (`ERR0826`).
+**A written `[1]T` is an array of one, and does not collapse.** A type
+spelled `[1]u32` is one `u32` slot held as an array, so it is
+subscripted `one[0]`, windowed `one[:]`, walked and passed where a
+`[1]u32` is wanted, as `[2]u32` is, and it is not a `u32`: a `u32` is
+not a `[1]u32`, nor the reverse. It is so for every `T`, so `[1][]const char8
+s` is an array holding one string. The one-slot collapse stays for what
+is *made* a one-slot tuple: a declaration of one position, a literal of
+one element — `["a"]` is the string — and a name whose type is inferred
+from either, which are still their element.
 
 ```dado
 package doc_sample
@@ -325,8 +326,8 @@ private i64 count([]const u32 xs):
     return #len(xs)
 
 public i64 counted():
-    [1]u32 one = [4]
-    return count(one[:]) + count(one[1..<1])
+    [1]u32 one
+    return count(one[:])
 ```
 
 
@@ -637,6 +638,39 @@ the copy's block leaves what was taken out of the original live; and
 records made to share a block by assignment after they are declared (`f = e`,
 or `f.pool = e.pool`) and handed to a function that relies on its
 parameters reaching distinct blocks (`use2(&e, &f)`) are not warned of.
+
+**A record read from a map is a copy that shares the map's blocks.**
+`(Npc d, _) = defs[1]`, an accessor that answers the entry, a list's
+element and any other whole-record copy hold the `ref` buffers the
+original holds, not buffers of their own, so `#delete(d.anims)` frees
+the block the map's entry still points at, and a later read through the
+map is a use after free. The paragraph above names the copies it does
+not follow; a read out of a map is not among the ones it does, and a
+free through such a copy, whether written in place or by a callee that
+takes the record, is neither warned of nor refused, so only C's
+AddressSanitizer (`--sanitize`) finds it. The bare handle is followed,
+`ref []i32 b = a` then `#delete(b)` and a read of `a`, which is why the
+same free through a record looks safe and is not. Treat such a copy as
+read-only: read it, never free it or grow its `ref` slots. To own a
+buffer, `#copy` the slot into a `ref` of its own, and free that:
+
+```dado
+package doc_sample
+
+public type Npc:
+    ref []i32 anims
+    i32 id
+
+// `#copy` makes a block nobody else holds, so freeing it leaves the
+// entry's own `anims` alone.
+public i32 first_anim({i32: Npc} defs, i32 id):
+    (Npc d, _) = defs[id]
+    ref []i32 mine = #copy(d.anims)
+    i32 v = mine[0]
+    #delete(mine)
+    return v
+```
+
 An answer out of a handle inside a slot's block
 (`&e.polys[i].pts[0]`) is not stale when that inner handle is freed or
 grown. A `ref` handed into a container is followed as one copy in one
@@ -652,6 +686,82 @@ live. Swapping two
 the old block, as any rebinding does; `(a, b) = (b, a)` hands each block to
 its new name.
 
+### Text is a run of code units
+
+Dado has no string type of its own. Text is a run of `char8`, `char16`
+or `char32` code units: a view, `[]char8` or `[]const char8` (and the
+same at each width); owned, `ref []char8`; fixed, `[N]char8`. Whether a
+value is text is decided by its element type alone, `const` or not: a
+run of `charN` prints, formats and serializes as text, and
+`#is_text(T)` asks it (`#is_string` still answers, and is deprecated).
+`#len` counts units and `for c in s` walks units, as over any run.
+Code points are the library's: `core:chars` is the one decoder, at
+every width, and reads ill-formed text as `TextDecoder` does, one
+U+FFFD for each maximal subpart and an unpaired surrogate as U+FFFD;
+`strings.next(&it, &c)` and `strings.codepoints_of(s)` walk and
+collect code points as `char32` from a run of any width, and
+`strings.to_utf8`, `strings.to_utf16` and `strings.to_utf32` convert between widths.
+
+**A string literal takes its type from where it is placed**, and the
+compiler encodes it at that width when the program is compiled. Placed
+in a `[]const charN` it is a view of read-only storage, and nothing is
+copied. Placed in a writable `[]charN` it is copied into the frame each
+time the statement runs, as C's `char s[] = "abc"` is, so a write
+through one run of a loop is not seen by the next; the view does not
+outlive the frame (`ERR0826`). It also fills a `[N]charN` of exactly
+`N` units at that width, and becomes a `cstring` (below). With nothing to take a type from, it is a
+`[]const char8`. A character literal its type cannot hold is refused
+(`ERR0510`; `char8(…)` wraps on purpose), and so is an escape that
+leaves no code point at a wide width (`ERR0541`); at `char8`, `"\xff"`
+is one byte. The escapes are `\n`, `\r`, `\t`, `\f`, `\0`, `\\`, `\"`
+and `\'`, `\xHH` for one byte of the UTF-8 text, and `\u{H…}` for a
+code point by one to six hex digits, encoded at the literal's width: `"\u{1F600}"` is four
+`char8`, two `char16` or one `char32`. Any other is `ERR0107`.
+
+**There is no string8, string16 or string32.** A program that
+names one is refused (`ERR0401`) with the run to write instead,
+`[]const char8`, `[]const char16` or `[]const char32`; `dado fix
+strings` rewrites a package's types to them.
+
+**Runs compare and key by their elements.** `==` and `!=` compare unit
+by unit, and `<`, `<=`, `>` and `>=` order two runs lexicographically
+wherever the element type is ordered: code-point order at `char8` and
+`char32`, unit order at `char16`. A `[]T` beside a `[]const T` compares
+as the `[]const T` it lends, and so does owned text: a `ref []charN`
+beside a view, a literal or another `ref []charN` of its width compares
+by contents, with no copy. A `ref []T` of any other element type
+compares by contents under `==` and `!=` too, beside another `ref []T`
+or a view of the same element type; it has no order, so `<`, `<=`, `>`
+and `>=` are refused. Text of two widths does not compare
+(`ERR0504`); convert one first. A `[]const T` is a map key when `T`
+is one: the map copies each new key into its own allocator, and a lookup
+copies nothing; a writable `[]T` key is refused, with the read-only
+type as the repair. `const` in front of an element type is on that
+element, so `[]const []const char8` is a read-only window of read-only
+text; only a `const []T` standing alone is refused.
+
+**A nil `ref` prints as `nil`.** Printing or `#format` writes a
+`ref []char8` that holds no block as the three letters `nil`, so "no
+allocation" reads apart from "an allocation of nothing"; the window it
+lends prints empty. Format the window (`[]const char8 v = r`) where an
+empty run should print as nothing.
+
+```dado
+package doc_sample
+
+public bool before([]const char8 a, []const char8 b):
+    return a < b
+
+public i64 wide_units():
+    []const char16 w = "hé"
+    return #len(w)
+
+public char8 first_of_copy():
+    []char8 k = "loop"
+    k[0] = 'L'
+    return k[0]
+```
+
 ### Arrays and slices: a read-only window is `[]const T`
 
 A window nothing is written through is `[]const T`, the word on its
@@ -662,6 +772,38 @@ run written in place (`[a, 2, 3]`) all stand where one is wanted,
 so a function that only reads asks for `[]const T` and every caller
 reaches it; the other direction, handing one to a `[]T` that could
 write, is refused (`ERR0504`). A window over a `const` array is one.
+
+**Const is a property of the access path.** A window taken over a place
+reached through a `const` value or a `^const` pointer is a `[]const T`
+whatever the slot was declared as: `r^.bones[:]` of a `^const Rig` is
+one, and so is the window of a `[]T` slot or a `ref []T` slot read
+the same way, where through a `^Rig` each is a `[]T`. A type that
+receives it is spelled `[]const T` too, a parameter, a declared local, a
+slot of a tuple that is returned; a `[]T` there is refused (`ERR0504`,
+and `ERR0701` for a tuple's slot). The slot read as a value, `r^.win`
+unsliced, is not a window of the path and keeps its declared type, and a
+write through the path, `r^.bones[0] = 1`, is `ERR0606`. To write, take
+the record by `^T`; to read, ask for `[]const T`.
+
+```dado
+package doc_sample
+
+public type Rig:
+    [4]i32 bones
+    ref []i32 dyn
+    i32 n
+
+private i32 total([]const i32 xs):
+    i32 sum = 0
+    for x in xs:
+        sum += x
+    return sum
+
+// Through a `^const Rig` both windows are `[]const i32`, so the
+// reader that asks for one takes them.
+public (i32, []const i32) read(^const Rig r):
+    return (total(r^.bones[:]) + total(r^.dyn[:]), r^.bones[:])
+```
 
 **The word is a promise about the place, never part of a value read
 from it.** An element of a `[]const u32` indexes, `f64(x)` of a
@@ -711,9 +853,10 @@ Either side is a fixed array, a window or a `ref []T`; the destination
 is written through, so it is a place and not `[]const T` (`ERR0606`).
 The elements are moved as they are, by memory, so the source's element
 type is the destination's (`ERR0618`): a copy converts nothing, and a
-conversion is a loop you write. Text and maps are refused (`ERR0619`):
-a string is immutable and shares its bytes, and a map's entries have
-no positions. **The two runs may overlap**, as `memmove`'s may, so
+conversion is a loop you write. Text is a run like any other, so a
+writable `[]char8` takes a copy of text at its width; a map and a
+`cstring` are refused (`ERR0619`): a map's entries have no positions,
+and a `cstring` has no length. **The two runs may overlap**, as `memmove`'s may, so
 `xs[1..<n] = xs[0..<n - 1]` shifts a run up by one.
 
 A copy writes into a block and never moves it, so a view of the
@@ -741,55 +884,106 @@ forms and refuses them (`ERR0606`, `ERR0405`).
 
 ### Bytes and text are views of each other
 
-A `string8`, a `[]char8` and a `[]u8` are the same two words — a
-pointer to 8-bit units and a count — and a conversion between any
-two of them is a **view**: the same bytes under the other type, no
-copy, nothing read. `string8(b)` of a `[]u8` or a `[]char8` is text;
-a window is reached through its name, since `[]char8(b)` written in
+A `[]char8`, a `[]const char8` and a `[]u8` are the same two words —
+a pointer to 8-bit units and a count — and a conversion between them is
+a **view**: the same bytes under the other type, no copy, nothing read.
+A window is reached through its name, since `[]char8(b)` written in
 place reads as a function type: `Chars(b)` for `type Chars: []char8`,
 `Bytes(s)` for `type Bytes: []u8`, either way. `const` elements are
-kept and never dropped, so a `[]const u8` becomes a `[]const char8` or
-a `string8`, and a `[]char8` from it is refused (`ERR0504`). A
-`ref []u8` converts through the window it lends and still owns its
-block, and the result is a view of that block like any other: read
-after the block moves or is freed, it is warned of (`WRN0803`), and
-of storage on the frame it does not outlive the frame (`ERR0826`).
+kept and never dropped, so a `[]const u8` becomes a `[]const char8`, and
+a `[]char8` from it is refused (`ERR0504`). A `ref []u8` converts
+through the window it lends and still owns its block, and the result is
+a view of that block like any other: read after the block moves or is
+freed, it is warned of (`WRN0803`), and of storage on the frame it does
+not outlive the frame (`ERR0826`).
 
 ```dado
 package doc_sample
 
 type Chars: []char8
+type Text: []const char8
 
-public string8 as_text([]u8 b):
-    return string8(b)
+public []const char8 as_text([]u8 b):
+    return Text(b)
 
 public []char8 as_chars([]u8 b):
     return Chars(b)
 ```
 
 **A view conversion never checks that the bytes are UTF-8**: it is
-O(1) and never fails, so it cannot read them. A `string8` is UTF-8 by
+O(1) and never fails, so it cannot read them. A `char8` run is UTF-8 by
 convention, and nothing relies on it for safety: `#len` counts bytes,
 `for` walks units, `==` and a map key compare bytes, and printing
 writes them as they are. `core:chars`' decoders answer U+FFFD for a
 malformed sequence and move on. Bytes from outside the program that
 must be text are asked first, with `chars.valid(s)`.
 
-**A string literal becomes a `cstring` where one is wanted, and then it
-holds no NUL.** A `cstring` is a pointer and a terminator with no length
-beside it, so C reads it to its first NUL: `cstring s = "a\0b"` would
-hand C `"a"` and lose the rest, and it is refused (`ERR0540`). The same
-literal fits a `string8`, a `string16` or a `string32`, whose length
-counts the NUL as one more unit of text.
+**A `cstring` is C's string: a pointer and a terminator, no length.**
+A string literal becomes one where one is wanted, NUL-terminated in
+read-only storage with nothing copied, and then it holds no NUL: C reads
+a `cstring` to its first NUL, so `cstring s = "a\0b"` would hand C `"a"`
+and lose the rest, and it is refused (`ERR0540`). A `const` or
+`@const` whose value is a string literal is that literal there.
+
+**An owned `ref []char8` passes where a `cstring` is wanted**, and
+nothing is copied or allocated: the program checks that the unit just
+past the run's length, read inside its allocation, is 0, and passes the
+run's own pointer. Where it is not, the program stops, naming
+`strings.terminated` and `strings.clone_to_cstring`; a dev or sanitized
+build also stops at a NUL inside the run, the run-time half of
+`ERR0540`. `#format` and the text `core:strings` makes end in that 0;
+the memory verbs add no NUL for C: `#append`, `#resize` and
+`#copy_into` neither write it nor keep it, and `#truncate` zeroes the
+units it drops because that is what it does to them, not for C. `#cap`
+reports the truth.
+`strings.terminated(&r)` puts the 0 back, growing the run when it has
+no room, and `strings.clone_to_cstring(s)` copies a view into such a
+run, failing when the text holds a NUL.
+
+**A view, a fixed array, a pointer and a run of `char16` or `char32`
+are refused where a `cstring` is wanted** (`ERR0504`), because nothing
+says a 0 follows their last unit. `cstring(p)` over a `rawptr` or a
+`^char8` is the written, unchecked claim that one does; no conversion
+makes a `cstring` of a run. A wide run is transcoded with
+`strings.to_utf8` first. **A `cstring` becomes text through
+`strings.from_cstring(c)`**, a view of C's bytes up to the NUL, or
+`strings.clone_from_cstring(c)`, a copy; no conversion makes text of
+one. On the C side of an `export` or an emitted header, a run of text
+is a pointer and a length, `{ void *ptr; int64_t len; }`, as every slice is.
 
 **`==` and `!=` on a `cstring` compare addresses, not text.** A
 `cstring` is C's `char *`, and the two operators ask what C's do:
 whether both sides are one pointer, or `nil`. Two `cstring`s spelling
 the same text in different buffers are not `==`, and whether two equal
 literals share an address is the C compiler's choice. To compare the
-text, view both first: `string8(a) == string8(b)` compares bytes. A
-`cstring` has no order (`<` is `ERR0607`), and it is not compared with
-a `string8` or a `rawptr` (`ERR0504`).
+text, read both first with `strings.from_cstring`. A `cstring` has no order
+(`<` is `ERR0607`), and it is not compared with a run or a `rawptr`
+(`ERR0504`).
+
+### `#len`, `#size` and `#alignof` measure a place and never run it
+
+The operand of `#len`, `#size` and `#alignof` is an inert place: a
+name, a slot of one, an index, or what a named pointer points at. It is
+measured, never evaluated, so a call written there would be typed and
+its effects dropped, and the call is refused (`ERR0542`), even where the
+length is a fact of the type, because the rule is one rule. Bind the
+value to a local first, as the diagnostic says:
+
+```dado
+package doc_sample
+
+public type Frame:
+    []i32 slot
+    i32 n
+
+public Frame frame(^Frame f):
+    return f^
+
+// `#len(frame(f).slot)` is refused; the named local is a place.
+public i64 slot_len(^Frame f):
+    Frame fr = frame(f)
+    return #len(fr.slot)
+```
 
 ### What a frame takes back
 
@@ -933,7 +1127,7 @@ public ref []i32 push2(ref []i32 xs, i32 a, i32 b):
 public void push_into(^ref []i32 out, i32 v):
     out^ = #append(out^, v)
 
-public ref []char8 greet(string8 name):
+public ref []char8 greet([]const char8 name):
     ref []char8 b = nil
     b = #append(b, .."hello, ")
     return #append(b, ..name)
@@ -1058,15 +1252,15 @@ An integer literal takes the type it is written for, and a value that
 type does not hold **wraps**, exactly as the conversion does at run
 time: `u8 f = 300` holds 44, `i8 c = 200` holds -56, and `u32 x = -1`
 holds 4294967295. Because that is rarely what was meant, it is a
-lint — a warning while writing, an error under `--strict` — whose repair
+lint (`LNT0505`, an error under `dado` check and build) whose repair
 is to write the conversion, `u8(300)`, which says the wrap is on
 purpose and is accepted. The rule is the same wherever a number meets a
 type: a constant's initializer, a value folded from other constants, an
 untyped constant at its use, a default argument, an enum member, a
 `#LEN`, a slot of an array literal, and a literal meeting no type at
 all, which is an `i32`. A character literal that does not fit its
-character type keeps its low bits on the same terms, and `char8('é')`
-says so on purpose.
+character type is an error instead (`ERR0510`): a character is not a
+number written loosely, and `char8('é')` keeps the low bits on purpose.
 
 **The arithmetic over literals is done in the type the literals took.**
 A literal written for a float is a float, an integer one included, so
@@ -1209,6 +1403,27 @@ public u64 misalignment(const rawptr p):
 public rawptr address(u64 n):
     return rawptr(#c.uintptr_t(n))
 ```
+
+### A pointer keeps its `const` on the way to `rawptr`
+
+A `^const T` converts implicitly to a `const rawptr`, as a `const T *`
+goes to `const void *` in C, so a foreign function that takes a
+`const rawptr` is handed a `^const T` as it stands. `rawptr(p)` of a
+`^const T` is a `const rawptr`: the conversion forgets the type and
+keeps the `const`, and so is `rawptr(s)` of a `[]const T` or of text.
+A `^T` converts to either.
+
+**`const` never becomes writable.** No conversion drops it
+(`ERR0544`): a `const rawptr` converts to a `^const T` and never to a
+`rawptr` or a `^T`, and a view conversion moves bytes between `char8`
+and `u8` and keeps a read-only window read-only (`type Ro: []const u8`,
+then `Ro(s)`). Where a C header leaves out a `const` its function keeps,
+the `foreign` binding may write it (a `const rawptr` parameter), and
+the emitter casts for C; that is the one place a declaration is trusted.
+`#unconst(p)` answers a `const rawptr` as a `rawptr`, or a `^const T` as
+a `^T`: the escape hatch for a promise the program knows to be stale and
+no signature can state, reported at every use (`WRN0544`) and kept out of
+the standard library and the tools.
 
 ### A union is one of its members, and a member converts into it
 
@@ -1897,7 +2112,7 @@ other rule follows from.
 
 ### A failure is a code, and never a value
 
-A function whose return type carries `!` can fail: `!i32 measure(string8 s):`
+A function whose return type carries `!` can fail: `!i32 measure([]const char8 s):`
 ends either by `return`, which succeeds, or by `fail` with a nonzero `i32`,
 which does not. A failure is never stored — no value's type holds one — so a
 failable call is made only by `try`, at the start of a statement. With
@@ -1907,7 +2122,7 @@ in, which must be failable too, and `return` of the call passes it on whole.
 suite.
 
 **`E!T` says which codes.** With an enum in front of the mark,
-`Why!i32 measure(string8 s):` fails only with a member of `Why` — an `enum`
+`Why!i32 measure([]const char8 s):` fails only with a member of `Why` — an `enum`
 or a `distinct enum` backed by `i32`. Every `fail` in it fails with a
 `Why`, and every failure it passes on comes from a call failing with the
 same enum, so the code a caller binds is a `Why` and one of its members.
@@ -1934,7 +2149,7 @@ package doc_sample
 
 distinct enum i32 Why: (EMPTY = 1, TOO_LONG)
 
-public Why!i32 measure(string8 s):
+public Why!i32 measure([]const char8 s):
     if #len(s) == 0:
         fail Why.EMPTY
     if #len(s) > 8:
@@ -1942,7 +2157,7 @@ public Why!i32 measure(string8 s):
     return i32(#len(s))
 
 // Every member is named, so no `else` is written and none is missing.
-public i32 size(string8 s):
+public i32 size([]const char8 s):
     try i32 n = measure(s) else why:
         switch why:
             case Why.EMPTY:
@@ -1963,7 +2178,7 @@ every boundary the code is the same `i32` either way.
 `#trace()` answers where the program is, as a `ref []Location`
 innermost first: the place it is written, then the place of each call
 the run is inside, out to `main` (or a thread's first function). A
-`Location` is `(string8 file, i32 line, i32 column, string8 function)`,
+`Location` is `([]const char8 file, i32 line, i32 column, []const char8 function)`,
 DadoScript's four fields, and the function is named with its package,
 `main.update`, a method with its type's, `main.Box.get`. The run is
 minted on the ambient allocator and the caller frees it, `#delete(t)`.
@@ -2013,7 +2228,7 @@ package doc_sample
 
 import "core:fmt"
 
-public void log(string8 msg, Location at = #location()):
+public void log([]const char8 msg, Location at = #location()):
     fmt.println(at.file, ":", at.line, ": ", msg)
 
 public void start():
@@ -2091,9 +2306,25 @@ Nor does it hide what a `using` promised: a trait's methods are reached
 through the trait wherever the trait is visible, a `private` type's
 among them, and the type's other methods stay as private as it is.
 
+**Another package cannot write a `private` type's name**, in a type
+position as anywhere: `pkg.Name` of a `private` type is refused
+(`ERR0413`), and the shape it stands for is what the other package may
+write instead. A `foreign` type is the exception. Its identity is C's,
+which is public, so a package that names the C type names the one
+everyone does.
+
 The file-scoped form narrows a name to one file of a package and is
 otherwise `private`: both emit the same C linkage, and the whole
 difference is which Dado file may write the name.
+
+**`private` is per package, not per file.** Two declarations of one
+name in one package collide (`ERR0406`) whatever either is marked, the
+file-scoped form included, so a `private` helper in one file takes the
+name from every other file of its package. A `@test` file sees the
+package's other files and not another test file: a helper it declares
+collides with a declaration of the package that has its name, and is
+unknown to every other test file. Two test files may therefore each
+declare a helper of one name.
 
 `export` is `public` plus a promise outside Dado: the symbol is emitted
 under the name as written, unmangled, for something that is not this
@@ -2242,6 +2473,30 @@ public i64 nothing():
     return total()
 ```
 
+**A parameter whose whole type is a trait cannot be defaulted.** It is
+a binder, instantiated once per implementer, and a call that leaves it
+to its default writes nothing that says which implementer to bind, so
+that call is refused (`ERR0504`) whatever the default is, `nil` among
+them. A parameter that may be absent holds the trait in a record
+instead, whose empty value is the default:
+
+```dado
+package doc_sample
+
+public trait Source:
+    i32 get(^self)
+
+public type Opts:
+    Source src
+    i32 scale
+
+// `Opts()` is the empty record: no source, and a scale of 0.
+public i32 use(i32 a, Opts o = Opts()):
+    if o.scale == 0:
+        return a
+    return a + o.src.get()
+```
+
 Defaults are **trailing-only**, and the refusal is at the declaration
 rather than at some later call. A positional call fills slots left to
 right, so a gap in the middle would be a slot the call could not say it
@@ -2353,6 +2608,28 @@ It is an expression and not a statement: written on a line of its own it
 is a value thrown away, and refused as one. What runs something only
 when a condition holds is an `if`.
 
+### An empty block says `pass`
+
+A block is never empty: the `:` that opens one is followed by an
+indented line, so an arm, a loop body, a `case` or a function with
+nothing to do writes `pass`, the statement that does nothing:
+
+```dado
+package doc_sample
+
+public i32 clamp_low(i32 n):
+    i32 out = n
+    if n < 0:
+        out = 0
+    else:
+        pass
+    return out
+```
+
+It is the one spelling. Assigning a place to itself, `x = x`, is not
+another: it does nothing, so it is linted (`LNT0606`), and the lint's
+help names `pass`.
+
 
 The loop is where the refusal is sharpest, and where the axiom shows up for the
 last time in this arc.
@@ -2400,7 +2677,7 @@ through, and what it binds is what it counts in.
 type was written with, in the order it declares them. It is not a loop:
 the body is written out once per slot and each copy is checked on its
 own, so `slot` has that slot's own type — no box, no tag, no dispatch at
-run time — and `name` is that slot's name as a `string8` constant, the
+run time — and `name` is that slot's name as a `[]const char8` constant, the
 text `#names` gives for the same position.
 
 ```dado
@@ -2410,7 +2687,7 @@ type Point: (i32 x, i32 y)
 
 // Written out twice: once with `name` = "x" and `slot` = `p.x`, once
 // with "y" and `p.y`.
-public i32 sum_except(Point p, string8 skipped):
+public i32 sum_except(Point p, []const char8 skipped):
     i32 total = 0
     for name, slot in #slots(p):
         if name != skipped:
@@ -2497,8 +2774,8 @@ type and one body cannot see it as two.
 
 **The `else` stays, and it is not where a member goes.** A `switch`
 whose arms name members of one `enum` is told about every declared
-member no arm names — a warning while writing and an error under
-`--strict`, as an unread name is — so adding a member shows every
+member no arm names — a lint, an error under `dado` check and build,
+as an unread name is — so adding a member shows every
 `switch` it reaches instead of routing it silently into the `else`.
 The `else` is for a value that is no member at all — so over a failure
 bound from an `E!` call, which is always a member, it may be left out
@@ -2599,6 +2876,26 @@ There are four exits and all four unwind: the end of the block, a
 to the function; a `break` or `continue` unwinds up to the loop. What a
 deferred statement may **not** be is anything that leaves the scope it is
 unwinding — a `return`, a `break`, a `continue`, another `defer`.
+
+Several statements are deferred together with `defer:` over an indented
+suite. Its lines run in the order they are written, as one deferred
+unit that takes its place among the scope's other defers like a single
+`defer` does, and each line is held to what a single `defer` takes:
+
+```dado
+package doc_sample
+
+public i64 total(i64 n):
+    ref []i64 sizes = #make([]i64, 0)
+    ref []i64 seen = #make([]i64, 0)
+    defer:
+        #delete(sizes)
+        #delete(seen)
+    for i in 0..<n:
+        sizes = #append(sizes, i)
+        seen = #append(seen, i)
+    return #len(sizes) + #len(seen)
+```
 
 An exit that leaves several scopes leaves them **one at a time**,
 innermost first: each scope's deferred statements, then the allocator
@@ -2874,8 +3171,9 @@ build publishes — **public declarations only**, from both dialects:
   exported class with its constructor, fields and methods, each package
   function, every type as the DadoScript spelling and as what a JavaScript
   caller receives;
-* **the public channels** (`dado.channels`): name, kind, capacity and the
-  index a reader of the channel directory finds it at.
+* **the public channels** (`dado.channels`): name, kind, capacity, the
+  message's fields, and an index, its place in name order among all
+  the program's channels.
 
 Every entry carries its `dialect`, its `span` (file, line, column and
 byte range) and its `doc`: the `//` comment lines directly above the
@@ -2894,6 +3192,323 @@ with the types it needs, and `dts`, the TypeScript declarations of what
 the scripts publish (`--emit=js-package`'s `index.d.ts` is written by
 it). `./dado build --manifest=h,dts` runs them beside the build; a path
 in the list names a third-party one.
+
+
+## C beside Dado
+
+A program that uses a C library names it where the program is written, and the
+compiler writes the C around it; so the places a header, a `.c` file and a
+macro meet are the compiler's rules and nothing a C build file would say.
+
+### A header goes into every unit, and a `.c` file beside the package is its own
+
+A `foreign "x.h":` block names a header, and the generated C includes
+it at the top of **every** unit the program is cut into, not only the
+one that calls it. That is right for a header that declares and wrong for
+one that also defines: a function or an object a header holds outside
+static is then defined once per unit, and the link refuses it
+(`duplicate symbol`). A single-header library whose implementation is
+unguarded, such as a generated amalgamation, cannot be named in a
+`foreign` block; name the library's ordinary headers, and compile the
+amalgamation as a `.c` file (below).
+
+**A define clause whose name ends `_IMPL` or `_IMPLEMENTATION` is an
+implementation switch.** The usual single-header library defines its
+functions only where the program asks, a define of its implementation
+macro before the include, and the clause asks it for the program once:
+
+    foreign "stb_truetype.h" define "STB_TRUETYPE_IMPLEMENTATION" link "-lm":
+
+The switch, the program's other defines and the headers go into a unit
+of their own, compiled once while nothing of theirs moves; every other
+unit includes the header without the switch, so it sees the declarations
+and none of the bodies. Any other define clause is written above the
+includes of every unit, as a feature macro must be, since one read
+after `<stdint.h>` is read by nothing.
+
+**A `.c` file in a package's directory is compiled and linked with the
+program**, found by directory and not by a `foreign` block, so one that
+merely sits beside the `.dado` files is in the build. It sees the
+package's directory as an include path, so the header beside it is found
+by its bare name. That is the other way to run a header's implementation:
+a sidecar of two lines, the implementation macro defined and the header
+included, beside a `foreign "x.h":` block that has no define clause,
+defines everything once. A `.c` file that is not meant to be part of the
+package has to move out of its directory, and a sidecar that defines
+`main`, or a name the generated program defines, is a link error naming
+both files.
+
+**A sidecar is compiled with the program's warning flags, but a warning
+in it does not fail the build.** It gets `-Wall -Wextra -pedantic` and
+no general `-Werror`, so a third party's warnings print, and only a call
+of an undeclared function or an integer and a pointer converted without
+a cast are errors. The other words of a flags clause, a `-D` or an `-I`,
+reach a sidecar's compile; its `-Wno-` words do not, since they quiet the
+header's own include in the generated C and nothing else. To quiet a
+sidecar, write the pragma in it, before the include
+that warns:
+
+    #pragma GCC diagnostic ignored "-Wunused-parameter"
+    #include "lexbor_single.h"
+
+**C's `_Bool` is `#c.bool`, and it is not `bool`.** The two are one type
+in the emitted C and two in Dado, so a `#c.bool` is not a condition
+(`ERR0702`), does not mix with a `bool` under `&&` or `||`, and takes no
+`true` or `false` where it is declared, assigned or answered (`ERR0504`, `ERR0701`). The conversion
+is written in each direction, `bool(ok)` and `#c.bool(true)`:
+
+```dado
+package doc_sample
+
+public bool both(#c.bool a, bool b):
+    return bool(a) && b
+
+public #c.bool flag(bool b):
+    return #c.bool(b)
+```
+
+### Paths, macros, names and memory where C meets Dado
+
+**A relative `-L` in a `link` clause, and a relative `-I` in a `flags`
+clause, name a directory of the package that wrote the block**, from
+wherever `dado` runs: `link "-Lvendor -lpf"` finds `<package>/vendor`,
+written `-Lvendor` or `-L vendor`. An absolute path is taken as
+written, and `DADO_LDFLAGS` and `DADO_CFLAGS` add flags to every build.
+
+**A header's macros are in force in every package's C.** Every unit
+includes every `foreign` block's header, so a macro one defines applies
+to the C of every package in the program, not only the package that
+named the header: a header that defines `total` (as zlib's `Z_PREFIX`
+renames its functions) renames a local `total` of another package too.
+A macro that stands for a name renames the declaration and each use
+alike, and the program builds.
+
+**A sentinel macro is a foreign `const`.** A header that spells a value
+as a macro, as SQLite's `SQLITE_TRANSIENT` is `((sqlite3_destructor_type)-1)`,
+is bound by declaring the macro's name as a constant of the type it is
+passed as, and the C names the macro:
+
+    type Destructor: void(rawptr)
+
+    foreign "sqlite3.h":
+        const Destructor SQLITE_TRANSIENT
+
+A function value is never made from an address, so
+`Destructor(rawptr(i64(-1)))` is refused (`ERR0504`).
+
+**The C names `dado_<package>_<function>` are the compiler's.** A
+`foreign` function whose C name has that form, one single underscore between
+two identifiers after `dado_`, is refused (`ERR1029`), as is one named
+as a function this program emits. Any other name is free: `dado__x`
+(a doubled underscore is the mangling's escaped one), `dado_sys_sbx_peek`, or
+a name without the prefix.
+
+**A (pointer, length) pair from C is a window: `p[0..<n]`.** A range
+over a `^T` makes a `[]T` over C's memory (`[]const T` over a
+`^const T`), nothing copied. Nothing checks `n` against what C
+allocated: the length is the program's claim, as `cstring(p)`'s NUL is,
+and the window is checked against `n` from then on.
+
+
+## What `dado` decides before the compiler runs
+
+What the driver defaults, where it keeps its caches and which compiler it
+takes a name to be change whether a program builds, and what a check means,
+without a word of any of it in the source.
+
+### Checks, builds, runs and tests are strict, and the target is a variable
+
+**The driver passes `--strict` to the compiler** on every dado check,
+build, run and test, so a lint that is a warning while the compiler
+is run by hand — `LNT0412` for a name never read, `LNT0731` for a
+`switch` over an `enum` that does not name every member — is an error
+here. `--lenient` drops the flag and makes them warnings again. A
+lint's note says so: "a lint, an error here because `dado`
+check/build/run/test pass `--strict`; `--lenient` makes it a warning".
+
+**`DADO_TARGET` is the target a check reads.** `#OS` and `#ARCH` are
+those of the C compiler's own target unless the environment names a
+triple, and a `when` arm the target does not select is not checked: a
+package whose code all sits under `when #OS == #DARWIN:` checks as
+empty on Linux and says ok. To check the arms another system takes,
+name it:
+
+    DADO_TARGET=aarch64-apple-darwin dado check game
+    DADO_TARGET=x86_64-pc-windows-gnu dado check game
+
+A dado build with it set is a cross-compile, and needs a C compiler
+that builds for the triple, which `--cc` names.
+
+### An install keeps its caches inside its own folder
+
+An installed toolchain puts everything it makes under its own folder, so
+that uninstalling it, which deletes the folder, leaves the home directory
+as it found it: zig's two caches and the script engine's archives go
+under the install's `cache/` (`cache/zig-global`, `cache/zig-local`,
+`cache/quickjs`). A checkout of the repository sets none of this and
+uses zig's own defaults.
+
+Three variables move them, and one already set is left alone:
+`ZIG_GLOBAL_CACHE_DIR`, `ZIG_LOCAL_CACHE_DIR` and `DADO_QJS_CACHE`.
+`XDG_CACHE_HOME` and `DADO_BUILD_DIR` do not move the zig caches, nor
+does anything else: a build asks zig for the folders above and zig says
+so when it cannot open one. **An install the user cannot write to**, a
+read-only mount or a system folder, cannot make its `cache/`, so a
+build there needs all three set to a folder that can be written:
+
+    ZIG_GLOBAL_CACHE_DIR=/tmp/z/g ZIG_LOCAL_CACHE_DIR=/tmp/z/l \
+    DADO_QJS_CACHE=/tmp/z/q dado build game
+
+Without them the build stops with "zig's cache is not writable", beneath
+zig's own line naming the folder, and prints the three variables as the
+build resolved them, so the folder to change is the one named there.
+`dado where` prints the same three, empty when the environment does not
+set them.
+
+### The update check asks the network, and can be switched off
+
+Before a command an installed toolchain may ask the repository whether
+its collections or the release moved, at most once an interval, and say
+so in a line; a checkout of the repository is moved with git and is
+never asked about. The answer is remembered in the install's state
+file. `DADO_NO_UPDATE_CHECK=1`, the option `--no-update-check`, and a
+run under `CI` or `DADO_GATE` turn off all of it: the network question,
+the lines it prints, and the writes to the state file. On an install
+whose folder cannot be written the state cannot be saved, so the
+network question is skipped for the run, and one warning a run says that
+the update check's state could not be saved, that nothing is wrong with
+the program, and names the switch that silences it.
+
+### An unchanged build does not link, so the output's time stays
+
+A build whose objects are all unchanged does not link. A link's key is
+every word of the link command, the compiler's identity and the size and
+time of each file the command reads, and the driver records the key with
+the output's own size and time once a link is made; when the key is the
+same and nothing has written the output since, the program is left as it
+is. That saves the link's 0.1 to 0.3 seconds of a build with nothing to
+do, and one link per test of a test run. The consequence is visible: a
+source edited without changing the C it makes, a comment or a touched
+file, leaves the output with its old modification time, so a script that
+rebuilds when the source is newer than the output sees it newer on every
+run and runs the build each time. The build is not wrong, only a
+no-op. Touch the output after the build, or compare content instead of
+times; a touched output is written over as far as the record is
+concerned, so the next build links once more and the times settle.
+
+### A compiler whose name starts with zig is treated as zig
+
+`--cc PROG` runs the program as one word, as written, with one
+exception: `--cc zig` is the pinned zig, run as zig cc, which is also
+the default. A zig named by path is run as that one word. The driver then
+reads the program's file name to decide which compiler it is. A name that
+starts with zig (zig, zig.exe, a wrapper called zigcc) is taken to be
+zig; a name that starts with tcc is tcc, which dev builds only support;
+anything else is run once with `--version` and is gcc or clang by what it
+says. A wrapper around zig that is named otherwise is therefore read as
+clang, since zig cc --version says so, and gets what clang gets:
+
+* the link of a many-file build has no `-flto` under zig, and its `-O0`
+  becomes `-O2` there; any other name keeps both, so a release build is
+  linked with `-flto=thin`;
+* zig has no AddressSanitizer runtime, so a debug or test build with
+  it is sanitized by UBSan alone and says so; any other name is asked for
+  `-fsanitize=address,undefined`, and a zig behind a wrapper that is not
+  named for it builds that without a runtime to back it;
+* a command line too long for the system goes to a response file, quoted
+  as zig reads it for a name starting with zig, which refuses a word
+  holding a quote, and as GCC does for the rest;
+* an `export` is made visible in a native program with `-rdynamic`
+  under zig or tcc, where another compiler gets one
+  `--export-dynamic-symbol` per symbol.
+
+A wrapper that is meant to be zig keeps a name starting with zig.
+
+### What `dado where` prints
+
+`dado where` prints one `key=value` line per part of the toolchain, and
+`--format=json` the same keys and values, which is the form for a
+script. Its help lists every key; they are, in order:
+
+    root=             the toolchain's root
+    compiler=         the compiler dadoc
+    lsp=              the language server
+    collections=      where import "core:x" resolves
+    imports_project=  where the project's imports resolve
+    imports_install=  where the install's imports resolve
+    project=          where project: resolves
+    overlay=          the project's collections overlay
+    overlay_replaces= the standard packages the overlay replaces
+    layout=           monorepo (a checkout) or install
+    build=            the project's build folder
+    cc=               the C compiler a build would use
+    cc_sanitized=     the one a build with C's sanitizers would
+    zig_global_cache= ZIG_GLOBAL_CACHE_DIR as the environment sets it
+    zig_local_cache=  ZIG_LOCAL_CACHE_DIR as the environment sets it
+    qjs_cache=        DADO_QJS_CACHE as the environment sets it
+
+Every key is always printed and an empty value is one that is not there,
+so `cc=` with nothing after it says there is no C compiler to be found,
+and a script may rely on the line. In an install the three cache keys
+are its own folders unless the environment names others.
+
+### Where a program goes, what a test is told, and what a dev build costs
+
+**A program goes into the project's `build/`**, under the package's
+path: `dado build tools/hub` writes `build/tools/hub` (and its C beside
+it). The project is the nearest directory up from the package holding
+a `dado.json`, else the top of the git work tree the package is in, so
+a package in a larger repository builds into that repository's `build/`
+unless a `dado.json` (`{}` is enough) marks its own root. `-o` names
+the program's path, and `DADO_BUILD_DIR` the whole build directory.
+`dado where` prints the directory as `build`.
+
+**`dado test` tells each test where its package is.** It sets
+`DADO_TEST_DIR` to the absolute directory of the test's package, so a
+test opens a file beside it wherever `dado test` ran:
+`path.join(os.get_env("DADO_TEST_DIR"), "fixture.txt")`. The working
+directory is the one `dado test` ran in, and `#location()` names its
+file by a short relative path for reading, not one to open.
+
+**Dado's checks cost 10–20x in a tight loop over runs.** A dev build
+(`dado build`, `dado run`) compiles the C at `-O0` with Dado's
+run-time checks (`--dado-checks`), and `dado test` and `--debug` add
+C's sanitizers; a loop that does little per element pays for them on
+every step. Time a program with `--release`: the C at `-O2`, optimised
+together at the link, with none of the checks.
+
+### A package by its address
+
+**`dado build`, `dado run`, `dado check`, `dado warnings`, `dado emit`,
+`dado test` and `dado doc` take a package as an import names it**, as
+well as by its directory:
+
+    dado test core:strings
+    dado check vendor:enet
+    dado build vendor:sokol/sokol_time
+
+The address is looked up as `import "vendor:enet"` written in a package
+of the working directory is: in the project's collections overlay
+first, then in the collections `dado where` prints; `imports:` in the
+project's `imports/` and then the install's, and `project:` under the
+project. A package that is not there is refused naming each directory
+looked in, and a name before the colon that no collection has is
+refused listing the collections there are.
+
+**The text before the first colon is a collection** when no `/` or `\`
+comes before it, it is two or more lower-case letters, digits or underscores
+starting with a letter, and a collection of that name is there.
+Anything else is a path, so a Windows path (`C:\game\tools`, `c:game`)
+is never an address, and a directory whose name does start with a
+collection's name and a colon is written `./vendor:old`.
+
+**Its program goes into the working directory's project**, not beside
+the collections: the project's `build/` (or `./build` where there is no
+project), at `build/collections/<collection>/<path>`, so
+`dado build vendor:veneer/tools/snap` writes
+`build/collections/vendor/veneer/tools/snap`; a package of the
+project's own overlay keeps its path in the project. `-o` names the
+program, as for any package.
 
 
 ## Shaders: DadoGL, reserved
@@ -3078,8 +3693,17 @@ a string by code point.
 
 A string is JavaScript's: `s.len()` counts UTF-16 code units, `s[i]` is
 one of them as a string, and `s[a..<b]` cuts at them; `code_point_at`
-reads a code point's number and `bytes` the UTF-8. The methods are the
-admitted lists — 26 for an array, 9 for a map, 19 for a string and
+reads a code point's number and `bytes` the UTF-8. Characters are code
+points: `s.count()` counts them and `s.chars()` lists them as a new
+`[]string`, one code point each, in the order `for c in s` walks them — a
+surrogate pair is one, and a lone surrogate one of its own, as JavaScript's
+`for…of` reads it. A character past U+FFFF (an emoji, a rarer CJK
+ideograph) is two units, so `s[i]` on text that may hold one is
+`LNT1310`, a lint, unless the unit is compared against a literal
+(`s[i] == "("`) or the text is a literal itself. Grapheme clusters, what a
+reader sees as one character, are not there yet: `s.graphemes()` is
+refused (`ERR1305`). The methods are the
+admitted lists — 26 for an array, 9 for a map, 21 for a string and
 `decode_utf8` on a `[]byte` — and another language's name for one is
 refused naming DadoScript's (`ERR1305`): `size()` is `len()`, `push(v)` is `append(v)`.
 The methods that take a function — `sort`, `filter`, `map`, `reduce`,
@@ -3262,8 +3886,8 @@ declares it is not, since every value is a member: a `switch` naming
 every member covers them all. A Dado enum the script names is open, as
 Dado holds it — a value of one need not be a member — so a `switch`
 over one needs `else`, as Dado's does (see *Enums, `distinct` types and
-unions cross the seam*). A member no arm names is reported as a warning
-— an error under `--strict` — so a member added later shows every
+unions cross the seam*). A member no arm names is reported as a lint,
+an error under `dado` check and build, so a member added later shows every
 `switch` it reaches.
 
 ### A script's failures
@@ -3285,7 +3909,8 @@ Dado's `try` does, over one call or one index, and its `else` binds the
 the scope when the `try` declares its name. A bare `try` is allowed and
 passes the failure on, as an untried call does. `defer` runs its statement
 at every exit of its scope, in reverse order, and `defer fail` only when a
-failure is leaving it.
+failure is leaving it; `defer:` over a suite defers its lines as one,
+run in the order written.
 
 Faults are ordinary failures: an index past either end, a missing key, an
 integer division by zero and an `assert` that does not hold each raise an
@@ -3390,7 +4015,7 @@ containers. **A value goes into an `any` freely**: `any a = 5`, or
 appending a `string` to a `[]any`, writes no conversion. **A value comes
 out of one checked**: `int n = a`, returning `a` from a method that
 answers an `int`, passing it where a `string` is taken, or writing
-`int(a)` or `float(a)`, checks what it holds when the line runs and
+`int(a)`, `float(a)` or `bool(a)`, checks what it holds when the line runs and
 raises a fault — an `Error` of code 70, `any is not an int: "abc"` —
 when it is something else. An array or a map is checked element by
 element as it comes out, and an instance of a script's class, an
@@ -3405,7 +4030,9 @@ What an `any` holds is reached the way JavaScript reaches it: a member,
 a member or an index. Each answers another `any`. Nothing computes with
 one directly — no operator, no condition, no `for` over it, no map keyed
 by it — so the conversion is written first, and that is the one place
-its type is checked: `int(a) + 1`, not `a + 1`. `string(a)` and `print`
+its type is checked: `int(a) + 1`, not `a + 1`, and `if bool(a):`, not
+`if a:`. `bool(x)` takes only an `any` (or a `bool`): DadoScript has no
+truthiness, so `bool(n)` of an `int` is refused, naming `n != 0`. `string(a)` and `print`
 write whatever it holds.
 
 **`globalThis` is an `any`**: the engine's global object, the door to
@@ -3442,8 +4069,11 @@ Every other method is called through the handle: `g.hit(3)`. The
 compiler checks the method against the class, with the count of its
 arguments and the type of each: a script's `int` parameter takes any
 integer (a `u64` by its bits), its `float` an `f32` or `f64`, its `bool`
-a `bool`, and its `string` a copy of a `string8` or a `ref([]char8)`. A
-script's array, `[]int`, takes a Dado slice, a `ref([]T)` or an array
+a `bool`, and its `string` a copy of text of any width, `[]const char8`,
+`[]const char16` or `[]const char32`, the `ref []charN` that owns one, or a
+`cstring` (see *Maps, strings of every width, matrices and functions cross
+the seam*). A
+script's array, `[]int`, takes a Dado slice, a `ref []T` or an array
 whose elements cross; its fixed array, `[2]float`, a Dado array or shape
 of as many slots, `[2]f32` or `Vec2`; and a tuple a Dado tuple of as many
 slots. A Dado enum, `distinct` type or union the method's signature names
@@ -3452,8 +4082,10 @@ takes a value of one of its members' types (see *Enums, `distinct` types
 and unions cross the seam*).
 One call from Dado carries at most 16 arguments, and a call passing more
 is refused (`ERR1221`). It answers what the method returns, as Dado holds it: an int as `i64`, a
-float as `f64`, a bool as `bool`, a string as a `ref([]char8)`, an array
-as a `ref([]T)` of those — each made on the ambient allocator, which the
+float as `f64`, a bool as `bool`, a string as a new run of text at the
+width of the run that receives it — `ref []char16 s = g.name()` — and as
+a `ref []char8` where nothing gives one, an array
+as a `ref []T` of those — each made on the ambient allocator, which the
 program ends with `#delete` — a fixed array as a Dado array of those,
 `[2]float` as `[2]f64`, a tuple as a Dado tuple of those, and a Dado
 enum or union as itself.
@@ -3641,9 +4273,21 @@ are the band from `INT32_MIN`, so no script's own code can mean one.
 
 In that `else`, `#script_error()` answers the failure's text — what its
 error sink was given: the script's `Error` as `error 16: …` with the lines
-of its trace, or the runtime's sentence. It is a `string8` borrowed until
+of its trace, or the runtime's sentence. It is a `[]const char8` borrowed until
 the `else` ends; `#format(#script_error())` keeps a copy. Anywhere else `#script_error()` is
 refused, since there is no failure for it to mean.
+
+**A caught failure's text still goes to the error sink**, standard
+error unless the VM was given another, because the sink is written as
+the script fails, before Dado's `else` runs. To keep a failure the
+program handles quiet, give the VM a sink that writes nothing,
+`#script_vm(err: fmt.discard())`, or scope one over the call:
+
+    Sink quiet = fmt.discard()
+    try r = p.boom(2) using err: quiet else code:
+        fmt.println("caught ", code, ": ", #script_error())
+
+`#script_error()` still answers the text in the `else`.
 
 A failure that leaves the main function ends the program with the code's status,
 whose low eight bits the operating system keeps — and a code whose low
@@ -3789,8 +4433,8 @@ imports through the import's name, as a Dado file does. It sees what a Dado
 file of its package sees. The function takes and answers scalars — a
 sized integer, `f32` or `f64`, `bool`, `char8`, `char16`, `char32`, a
 string of any width or a `cstring` — and slices, arrays, tuples and maps
-of them, and it may answer a new string or array as `ref([]char8)` or
-`ref([]T)`, or a Dado function as a value. A Dado array, and a shape
+of them, and it may answer a new string or array as `ref []charN` or
+`ref []T`, or a Dado function as a value. A Dado array, and a shape
 whose slots share one type, is the script's fixed array, `[2]f32` its
 `[2]float` (see *Arrays and tuples cross the seam*); a matrix and a
 `#soa` array are the arrays they are, and a map is the script's map (see
@@ -3799,7 +4443,10 @@ A Dado enum, `distinct` type or union is the script's own, by the type
 the signature names (see *Enums, `distinct` types and unions cross the
 seam*). It may take or answer a handle of a script class, `npc.Goblin`,
 which the script passes and receives as its own instance. It may be
-failable.
+failable, written `!T`. One that names its failure enum, `Why!i32`, is
+refused at the script's call (`ERR1206`): a script's failure carries a
+number and a message and not a Dado enum, so the script calls a `!T`
+function that calls it and fails with the code's number.
 
 The script passes its own values and the compiler converts them. A
 script's `int` is Dado's, so it adapts to the width it meets as a Dado
@@ -3812,8 +4459,10 @@ bits. A float passed to an
 direction: a float passed to an integer parameter is refused, naming
 `int(x)`, and an int passed to an `f32` or `f64` — or as an element of
 an array or a slice of them — is refused, naming `float(x)`. A literal
-adapts to the float it meets, as in Dado, so `half(2)` is a call. A string crosses as a copy,
-read as UTF-8, and a `char32` takes a string of exactly one code point.
+adapts to the float it meets, as in Dado, so `half(2)` is a call. A string crosses as a copy
+at the width of the parameter (see *Maps, strings of every width, matrices
+and functions cross the seam*), and a `char32` takes a string of exactly
+one code point.
 A `char8` is a byte, which a script holds as an int: it wraps into one as
 a `u8` does. A `char16` takes a string of exactly one UTF-16 code unit —
 JavaScript's own character — and any other string raises when the call
@@ -3969,7 +4618,7 @@ A script's `[]T` is a JavaScript array, and so is its tuple. Both cross
 the seam **as a copy, for the call**, element by element — a slice's
 copy lent, its writes copied back (below) — and an element
 crosses as it would alone: into a script's `[]int` a Dado program passes a
-slice, a `ref([]T)` or an array of integers, and a Dado function a script
+slice, a `ref []T` or an array of integers, and a Dado function a script
 calls with a `[]int` may take it as a `[]i32`, each element wrapping as a
 lone `int` would. A **fixed array crosses as the same type**: a Dado
 array, `[4]f32`, and a declared shape whose slots share one type, like
@@ -3993,8 +4642,10 @@ width, matrices and functions cross the seam*).
 The glue reads a script's array by each element's tag and never converts
 one kind into another: an element of the wrong kind raises, naming the
 function, the parameter and where the element is (`at [2][0]`). A `[]T`
-answered to Dado is a create verb's: a `ref([]T)` on the ambient allocator,
-its strings `ref([]char8)`, each Dado's to end with `#delete`.
+answered to Dado is a create verb's: a `ref []T` on the ambient allocator,
+its strings new runs at the width the receiving type gives them
+(`ref []ref []char16`), `ref []char8` where nothing does, each Dado's to
+end with `#delete`.
 
 A run or a construction that crosses a container is a run like any
 other: it enters its engine before it builds a single argument, so on an
@@ -4017,9 +4668,9 @@ an array, a tuple or another slice is lent the same way, its elements
 written in place. A lent array keeps its length, as a Dado `[]T`
 parameter does: a script that grows or shrinks one fails the run with
 `script.TYPE`, naming the argument, and nothing of it comes back — grow
-a copy. New text comes back where the lender owns it: a `ref([]char8)`
+a copy. New text comes back where the lender owns it: a `ref []char8`
 element takes the script's new string on its own allocator, but a
-`string8` is a view and takes none, and a script writing one fails the
+`[]const char8` is a view and takes none, and a script writing one fails the
 run with `script.TYPE`. One storage passed for two parameters is one
 array on the other side: `held.f(xs, xs)` hands the script one array,
 and a script's `f(a, a)` hands Dado one slice, when both parameters are
@@ -4070,7 +4721,7 @@ over, and it crosses as that crosses, with nothing added.
 
 **A Dado union is a script's union**, the pair `[member, payload]`, its
 members the types Dado's cross as, in Dado's order: `union Value: (i32,
-f64, string8)` is the script's union of `int`, `float` and `string`, read
+f64, []const char8)` is the script's union of `int`, `float` and `string`, read
 with Dado's narrowing `switch` — `case int n:` — and made with
 `Value(x)`, which picks the member by the value's type. A union two of
 whose members a script holds as one type, which no `case` could tell
@@ -4090,19 +4741,19 @@ alone. A field of an enum or a union is not reached through a handle yet.
 
 **A Dado map is a script's map**, a JavaScript `Map`, copied entry by
 entry, each key and each value crossing as it would alone — a
-`{string8: i64}` is a script's `{string: int}`, and a value may be an
+`{[]const char8: i64}` is a script's `{string: int}`, and a value may be an
 array or another map. A map crosses keyed by an integer, a `bool`, a
 string or, where a Dado function's signature names one, a Dado enum: a
 float keys no Dado map, so a script's map keyed by one has none to arrive
 as. Dado's map is copied into a new script map — and when the script
 wrote it, Dado's map is cleared and rebuilt with the script's entries as
 the call returns (or calls back into Dado), on its own allocator; one a
-Dado function answers is ended once it is copied, as a `ref([]T)`
+Dado function answers is ended once it is copied, as a `ref []T`
 answered is, and a new array answered holds no map — and a script's map
 is read into a new Dado map: the one a Dado function takes
 is Dado's for the call, and the one a script's method answers is Dado's
 own on the ambient allocator, its string keys the map's copies, ended
-with `#delete`, its `ref([]char8)` values each ended by themselves. A
+with `#delete`, its `ref []charN` values each ended by themselves. A
 value of the wrong kind raises where it crosses, naming the entry by its
 place in the map's order and its key or value: `at [1][1]`. Dado promises
 no order: the script's map has its own. The rebuilt map keeps its table
@@ -4112,22 +4763,35 @@ handle keeps the table it had, as a `ref` grown through one copy leaves
 another holding the old block, so pass a map a script may grow as the
 variable that owns it. A map inside a tuple or an array passed by value
 is rebuilt only in its own table, and a map whose values are views or
-own storage — a `string8`, a slice, a map, a `ref` — is not rebuilt: a
+own storage — a `[]const char8`, a slice, a map, a `ref` — is not rebuilt: a
 script's writes that cannot be taken fail the run with `script.TYPE`. A
 Dado map lent to a script is locked for the run, as an array is: a Dado
 function the script calls that writes it fails the run with
 `script.LENT`.
 
-**A `string16`, a `string32` and a `cstring` are a script's `string`**,
-transcoded each way, as parameters, answers and elements. A `string16`
-is UTF-16, JavaScript's own, so its units cross as they are, an unpaired
-surrogate included. A `string32` is read through the UTF-8 a `string8`
-is read as, so it keeps an unpaired surrogate as a `string8` keeps it,
-and a code point past U+10FFFF is written as U+FFFD. A `cstring` is
-UTF-8 up to its NUL, so a script's string holding a NUL character raises
-where it crosses into one. A script's method answers Dado its `string`
-as Dado's own new `ref([]char8)`, whatever width Dado gave it; a field
-and a script's package function take a `string8` only.
+**Text of every width is a script's `string`**, which is JavaScript's:
+UTF-16 units, an unpaired surrogate allowed. Each width crosses by one
+rule, as a parameter, an answer and an element, each way, natively and on
+the web alike, and `core:chars` decodes wherever one width becomes
+another:
+
+| Dado | ↔ a script's `string` |
+|---|---|
+| `[]const char16`, `ref []char16` | unit for unit, an unpaired surrogate included |
+| `[]const char8`, `ref []char8` | transcoded: into Dado an unpaired surrogate is U+FFFD; into the script UTF-8 that is ill-formed is U+FFFD, a piece at a time, as `TextDecoder` reads it |
+| `[]const char32`, `ref []char32` | transcoded through code points: into Dado an unpaired surrogate is U+FFFD; into the script a surrogate or a value past U+10FFFF is |
+| `cstring` | UTF-8 up to its NUL, as a `[]const char8`; a script's string holding a NUL character raises where it crosses into one |
+| `char8`; `char16`; `char32` | an `int`; a string of one UTF-16 unit; a string of one code point |
+
+**A script's answer arrives at the width Dado receives it in.** A
+script's method, a field read through a handle and every string inside an
+answered array, tuple or map are Dado's own new run, on the ambient
+allocator, at the width of the run that receives it: `ref []char16 s =
+held.name()` takes the units as they are, `ref []char32` the code points,
+and `ref []char8`, or a place that names no width — `auto`, an argument
+of `fmt.println` — UTF-8. An answer is never a view: one bound to
+`[]const char16` is a new `ref []char16` lent as it. A field and a
+script's package function take a `[]const char8` only.
 
 **A matrix and a `#soa` array are the arrays they are.** A matrix
 `[R,C]T` is the shape it tags, `[C][R]T` — its columns, each of its rows,

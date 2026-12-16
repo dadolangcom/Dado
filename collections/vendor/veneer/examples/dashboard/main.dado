@@ -1,0 +1,689 @@
+// dashboard: Fernhill Ops, a fictitious operations dashboard (overview,
+// mail with ~200 messages, composer, contacts, settings) written as an
+// ordinary web page (index.html + app.css + data.js + app.js) and run on a
+// live page (package live) with the JavaScript runtime, painted with the
+// raylib backend.
+//
+//     dashboard [page.html] [-v] [--lodpi]       interactive window (1440×900)
+//     dashboard [page.html] --session out_dir    scripted session, headless
+//
+// Veneer loads no `<link rel=stylesheet>` (SUBSET.md, HTML), so this host
+// reads `app.css` from the page's directory and passes it as an author sheet
+// (`style.Options.author_sheets`), which is where a browser would apply the
+// `<link>`. The `<link>` itself still gets its HTM0107 warning. That, the
+// command line, opening the page and the backend-independent half of the
+// forms host are shared with the sokol host (examples/dashboard_sokol) in
+// package dashboard_shared (examples/dashboard/shared).
+//
+// The window prints only warnings and errors; -v adds the notes (JavaScript
+// console output arrives as JS0101 notes) and the final DOM when it closes.
+//
+// --session runs a fixed list of input steps (clicks, hovers, typed text,
+// keys) against simulated time (one live.frame every 16 ms of it, no real
+// clock), aims each pointer event at the centre of an element's border box
+// taken from the page's own layout, writes out_dir/step-NN-*.png after each
+// step, checks the final state of the DOM and exits 0 when every check
+// passed. README.md lists the steps and what each PNG should show.
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:os/fs"
+import "core:path"
+import "core:math"
+import "core:strings"
+import "core:strings/parse"
+import "core:mem/arena"
+import "vendor:raylib"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer"
+import "vendor:veneer/live"
+import "vendor:veneer/dom"
+import shared "shared"
+import raylib_backend "vendor:veneer/backends/raylib"
+import raylib_live "vendor:veneer/backends/raylib/live_input"
+import textsys_linux "vendor:veneer/textsys/linux"
+import textsys_coretext "vendor:veneer/textsys/coretext"
+import textsys_directwrite "vendor:veneer/textsys/directwrite"
+
+private const []const char8 USAGE = "usage: dashboard [page.html] [-v] [--lodpi] [--session out_dir]"
+
+// The viewport (CSS px) of the window and of the session.
+private const i32 WIDTH = shared.WIDTH
+private const i32 HEIGHT = shared.HEIGHT
+// Simulated time per frame in the session, ms.
+private const f64 FRAME_MS = 16.0
+
+i32 main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    when #OS == #DARWIN:
+        textsys_coretext.CoreText ts = textsys_coretext.create()
+        i32 r = run(&ts, args)
+        textsys_coretext.destroy(&ts)
+        return r
+    else when #OS == #WINDOWS:
+        textsys_directwrite.DirectWrite ts = textsys_directwrite.create()
+        i32 r = run(&ts, args)
+        textsys_directwrite.destroy(&ts)
+        return r
+    else:
+        textsys_linux.LinuxText ts = textsys_linux.create()
+        i32 r = run(&ts, args)
+        textsys_linux.destroy(&ts)
+        return r
+
+private i32 run(^text.TextSystem ts, []const []const char8 args):
+    shared.Args cl
+    if !shared.parse_args(args, true, USAGE, &cl):
+        return 2
+    // The app's state: made in place here and never moved.
+    ref shared.App a = #new(shared.App)
+    defer #delete(a)
+    shared.init(a, cl.page_path, cl.verbose || cl.session, cl.hidpi)
+    i32 status = 0
+    if cl.session:
+        status = run_session(a, ts, cl.page_path, cl.out_dir)
+    else:
+        status = run_window(a, ts, cl.page_path)
+    shared.close(a)
+    return status
+
+// Opens the page at the window's size and prints its diagnostics.
+private bool open_page(^shared.App a, ^text.TextSystem ts, []const char8 page_path):
+    return shared.open_page(a, ts, page_path, WIDTH, HEIGHT)
+
+private void drain(^shared.App a):
+    shared.drain(a)
+
+// Paints the page into the backend's frame.
+private void paint_page(^shared.App a, ^raylib_backend.RaylibBackend b):
+    b.begin_frame(base.WHITE)
+    using arena.allocator(&a^.paint_mem):
+        veneer.paint_scrolled(&a^.page.doc, b, base.Point(0.0, 0.0))
+    arena.reset(&a^.paint_mem)
+    b.end_frame()
+
+// The centre of the first element matching `selector`, in viewport
+// coordinates (the page itself never scrolls: its panes do); false when
+// nothing matches or it has no box.
+private bool centre_of(^live.Page p, []const char8 selector, ^base.Point at):
+    _ = dom.select(p^.dom_id)
+    try dom.Node n = dom.query(selector) else:
+        return false
+    if i64(n) == 0:
+        return false
+    base.Rect r
+    if !live.border_box(p, n, &r):
+        return false
+    at^ = base.Point(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    return true
+
+// ── the scripted session ────────────────────────────────────────────────────
+
+// Look: nothing. Click/Hover: the pointer at `selector`. Type: click
+// `selector` (when given), then type `keys` one character at a time. Key:
+// press the named key `keys` (DOM key value) with `mods`. Context: a
+// right-button click at `selector` (contextmenu). Drag: press and move across
+// `selector`'s border box through the waypoints in `keys` ("fx,fy fx,fy …",
+// fractions of the box; 4 moves of one frame each between waypoints, points
+// rounded to whole px), then release (dash_session.mjs's `drag`). Perf:
+// `after_ms / FRAME_MS` frames measured while only the elements matching
+// `selector` animate (`measure_frames`). Idle: wait `after_ms`, then nothing
+// may ask for a frame (`check_idle`). Both are looks in dash_session.mjs.
+private enum i32 Act: (Look, Click, Hover, Type, Key, Context, Drag, Perf, Idle)
+
+private type Step:
+    []const char8 png
+    Act act
+    []const char8 selector
+    []const char8 keys
+    u8 mods
+    f64 after_ms
+    []const char8 what
+
+private Step look([]const char8 png, f64 ms, []const char8 what):
+    return Step(png, Act.Look, "", "", 0, ms, what)
+
+private Step click([]const char8 png, []const char8 sel, []const char8 what):
+    return Step(png, Act.Click, sel, "", 0, 100.0, what)
+
+private Step hover([]const char8 png, []const char8 sel, []const char8 what):
+    return Step(png, Act.Hover, sel, "", 0, 100.0, what)
+
+private Step typed([]const char8 png, []const char8 sel, []const char8 keys, []const char8 what):
+    return Step(png, Act.Type, sel, keys, 0, 100.0, what)
+
+private Step key([]const char8 png, []const char8 k, u8 mods, []const char8 what):
+    return Step(png, Act.Key, "", k, mods, 100.0, what)
+
+private Step context([]const char8 png, []const char8 sel, []const char8 what):
+    return Step(png, Act.Context, sel, "", 0, 100.0, what)
+
+private Step drag([]const char8 png, []const char8 sel, []const char8 path_text, []const char8 what):
+    return Step(png, Act.Drag, sel, path_text, 0, 100.0, what)
+
+private Step perf([]const char8 png, []const char8 sel, i32 frames, []const char8 what):
+    return Step(png, Act.Perf, sel, "", 0, f64(frames) * FRAME_MS, what)
+
+private Step idle([]const char8 png, f64 ms, []const char8 what):
+    return Step(png, Act.Idle, "", "", 0, ms, what)
+
+// `st`, waiting `ms` after its input instead of 100.
+private Step wait(Step st, f64 ms):
+    Step r = st
+    r.after_ms = ms
+    return r
+
+// The views load in 640 ms (app.js LOAD_MS): a step that opens one for the
+// first time waits LOADED; one that shows a toast waits until it slid in.
+private const f64 LOADED = 760.0
+private const f64 TOAST_IN = 304.0
+
+// A step whose png is "" writes no PNG (an intermediate input).
+private ref []Step session_steps():
+    ref []Step s
+    // Overview
+    s = #append(s, look("step-01-overview", LOADED, "the page as opened: Overview (its figures loaded)"))
+    s = #append(s, hover("step-02-chart-hover", ".bars .bar-col:nth-child(2)", "hover Friday's bar: its tooltip"))
+    s = #append(s, typed("", "#task-input", "Call Ridgeway about pallets", "type a task"))
+    s = #append(s, key("step-03-task-added", "Enter", 0, "Enter submits the task form"))
+    s = #append(s, click("step-04-task-done", "#tasks .task:first-child .task-check", "tick the new task"))
+    // Mail
+    s = #append(s, wait(click("step-05-mail", ".nav [data-view=mail]", "open Mail from the sidebar (the Inbox loads)"), LOADED))
+    s = #append(s, click("step-06-open-message", "#msg-list .msg:nth-child(2)", "open the second message"))
+    s = #append(s, key("step-07-j-next", "j", 0, "j: next message"))
+    s = #append(s, key("step-08-s-star", "s", 0, "s: star it"))
+    s = #append(s, click("", "#msg-list .msg:nth-child(3) .msg-check", "select row 3"))
+    s = #append(s, click("step-09-two-selected", "#msg-list .msg:nth-child(4) .msg-check", "select row 4: bulk actions"))
+    s = #append(s, wait(click("step-10-archived", "[data-bulk=archive]", "archive both: toast with Undo"), TOAST_IN))
+    s = #append(s, typed("step-11-search", "#search", "invoice", "search for invoice"))
+    s = #append(s, key("step-12-search-cleared", "Escape", 0, "Escape clears the search"))
+    s = #append(s, click("step-13-move-menu", "#move-btn", "open the Move to menu"))
+    s = #append(s, key("step-14-menu-closed", "Escape", 0, "Escape closes it"))
+    // Compose
+    s = #append(s, click("step-15-compose", "#new-message", "New message"))
+    s = #append(s, wait(click("step-16-compose-errors", "#c-send", "Send with nothing filled in: inline errors"), TOAST_IN))
+    s = #append(s, typed("", "#c-to", "maya.okafor@fernhill.example", "type the recipient"))
+    s = #append(s, typed("", "#c-subject", "Second shift at East Yard", "type the subject"))
+    s = #append(s, typed("", "#c-body", "Can we staff a second shift next week? ", "type the body (a contenteditable editor)"))
+    s = #append(s, key("", "a", live.MOD_CTRL, "Ctrl+A selects the body's text"))
+    s = #append(s, click("step-17-compose-filled", "[data-fmt=bold]", "Bold: execCommand bolds it, the B tool shows on"))
+    s = #append(s, wait(key("step-18-sent", "Enter", live.MOD_CTRL, "Ctrl+Enter sends: back to mail, toast"), TOAST_IN))
+    // Contacts
+    s = #append(s, wait(click("", ".nav [data-view=contacts]", "open Contacts (the directory loads)"), LOADED))
+    s = #append(s, click("step-19-contact", "#contact-list .contact:nth-child(3)", "pick the third contact"))
+    // Settings
+    s = #append(s, click("step-20-settings", ".nav [data-view=settings]", "open Settings"))
+    s = #append(s, click("", "[data-tab=preferences]", "Preferences tab"))
+    s = #append(s, click("step-21-prefs-compact", "input[name=density][value=compact]", "choose Compact density"))
+    s = #append(s, wait(click("step-22-saved", "#s-save", "Save changes: toast"), TOAST_IN))
+    s = #append(s, click("step-23-inbox-compact", "#folders [data-folder=inbox]", "Inbox in compact density"))
+    // Discard flow
+    s = #append(s, click("", "#new-message", "New message"))
+    s = #append(s, typed("", "#c-subject", "Never mind", "type a subject"))
+    s = #append(s, click("step-24-discard-dialog", "#c-discard", "Discard: confirmation dialog"))
+    s = #append(s, wait(click("step-25-discarded", "#confirm-ok", "confirm: back to mail, toast"), TOAST_IN))
+    s = #append(s, look("step-26-toast-gone", 4500.0, "wait for the toast to time out"))
+    // Pointer input (SCRIPTING.md): a row's context menu
+    s = #append(s, context("step-27-row-menu", "#msg-list .msg:nth-child(6)", "right-click row 6: its menu (innerHTML) at the pointer"))
+    s = #append(s, click("step-28-row-starred", "#row-menu [data-row-act=star]", "Add star from the menu: row 6 starred, menu closed"))
+    // <canvas>: the Insights view (a chart with a reveal and a tooltip, a sketch pad)
+    // The series loads (624 ms), then the reveal: 112 ms of it.
+    s = #append(s, wait(click("step-29-insights-reveal", ".nav [data-view=insights]", "open Insights: the chart mid-reveal (requestAnimationFrame)"), 736.0))
+    s = #append(s, look("step-30-insights", 800.0, "the reveal has finished"))
+    s = #append(s, hover("step-31-trend-hover", "#trend-canvas", "hover the chart: the nearest point grows, its tooltip shows"))
+    s = #append(s, drag("step-32-sketch-stroke", "#sketch", "0.1,0.7 0.25,0.25 0.4,0.6 0.55,0.3", "draw a stroke on the sketch pad"))
+    s = #append(s, click("", "#sketch-colors [data-brush-color=\"#e11d48\"]", "red brush"))
+    s = #append(s, click("", "#sketch-sizes [data-brush-size=\"12\"]", "bold brush"))
+    s = #append(s, drag("step-33-brush-changed", "#sketch", "0.2,0.85 0.5,0.8 0.8,0.2", "a second stroke, red and bold"))
+    s = #append(s, click("step-34-undo", "#sketch-undo", "Undo: the second stroke is gone"))
+    s = #append(s, click("step-35-export", "#sketch-export", "Export PNG: the drawing shows in the <img> beside"))
+    // Loading states (the figures refresh, a folder and the chart load).
+    s = #append(s, click("", ".nav [data-view=overview]", "back to Overview (its figures are loaded)"))
+    s = #append(s, wait(click("step-36-refreshing", "#refresh", "Refresh: icon spinner, progress bar, skeleton KPIs and bars mid-shimmer"), 320.0))
+    s = #append(s, perf("step-37-refreshing-later", "#refresh .ico, #loadbar, #kpis .sk, #chart .sk", 12, "still refreshing: only the spinner, bar and shimmer move (measured)"))
+    s = #append(s, look("step-38-toast-sliding", 160.0, "loaded: the figures back, the toast 48 ms into its slide"))
+    s = #append(s, look("step-39-refreshed", 304.0, "the toast fully in"))
+    s = #append(s, wait(click("step-40-archive-loading", "#folders [data-folder=archive]", "Archive, first time: skeleton rows mid-shimmer, progress bar"), 320.0))
+    s = #append(s, look("step-41-archive-loaded", 400.0, "the Archive list loaded"))
+    s = #append(s, wait(click("", ".nav [data-view=insights]", "Insights again: the reveal runs and ends"), 912.0))
+    s = #append(s, wait(click("", "#trend-refresh", "Refresh the chart: its spinner"), 160.0))
+    s = #append(s, perf("step-42-chart-spinner", "#trend-spinner", 16, "the chart spinner alone animates (measured)"))
+    s = #append(s, look("step-43-chart-reloaded", 1008.0, "the series loaded and revealed again"))
+    s = #append(s, click("", "#folders [data-folder=inbox]", "back to the Inbox (the final checks are about it)"))
+    s = #append(s, idle("step-44-idle", 1600.0, "the toast has slid out: nothing animates, nothing is scheduled"))
+    return s
+
+// Runs frames until `ms` of simulated time has passed (at least one).
+private void advance(^shared.App a, ^text.TextSystem ts, f64 ms):
+    f64 end = a^.now + ms
+    step_frame(a, ts)
+    for a^.now < end:
+        step_frame(a, ts)
+
+// One frame; an incremental layout refused by a text-range guard of
+// layout/reuse.dado (`splice refused: … bytes …`) is printed: it names the
+// text whose bytes were inconsistent (the update fell back to a full layout).
+private void step_frame(^shared.App a, ^text.TextSystem ts):
+    a^.now += FRAME_MS
+    i32 l0 = a^.page.layouts + a^.page.forced_layouts
+    _ = live.frame(&a^.page, ts, a^.now)
+    if a^.page.layouts + a^.page.forced_layouts != l0:
+        []const char8 why = a^.page.doc.update.why
+        if strings.contains(why, "splice refused") && strings.contains(why, "bytes"):
+            fmt.println("layout guard at t = ", i64(a^.now), " ms: ", why)
+
+// Pointer move, press and release of `button` at `at`, one frame each.
+private void click_at(^shared.App a, ^text.TextSystem ts, base.Point at, i32 button = live.BUTTON_PRIMARY):
+    live.pointer_move(&a^.page, at)
+    advance(a, ts, FRAME_MS)
+    live.pointer_down(&a^.page, at, button)
+    advance(a, ts, FRAME_MS)
+    live.pointer_up(&a^.page, at, button)
+    advance(a, ts, FRAME_MS)
+
+// A key press and release; a one-character key types itself (as the raylib
+// host sends typed characters), a named key types nothing.
+private void press(^shared.App a, ^text.TextSystem ts, []const char8 k, u8 mods):
+    []const char8 txt = k if #len(k) == 1 && (mods & (live.MOD_CTRL | live.MOD_META)) == 0 else ""
+    live.key_down(&a^.page, k, txt, mods)
+    live.key_up(&a^.page, k, mods)
+    advance(a, ts, FRAME_MS)
+
+// Types ASCII `s` one character per frame.
+private void type_text(^shared.App a, ^text.TextSystem ts, []const char8 s):
+    for i in 0..<#len(s):
+        []const char8 c = s[i..<i + 1]
+        u8 mods = live.MOD_SHIFT if s[i] >= 'A' && s[i] <= 'Z' else 0
+        live.key_down(&a^.page, c, c, mods)
+        live.key_up(&a^.page, c, mods)
+        advance(a, ts, FRAME_MS)
+
+// The waypoints of a drag across `sel`'s border box (see Act.Drag), whole px.
+private ref []base.Point drag_points(^live.Page p, []const char8 sel, []const char8 path_text):
+    ref []base.Point out
+    _ = dom.select(p^.dom_id)
+    try dom.Node n = dom.query(sel) else:
+        return out
+    base.Rect r
+    if i64(n) == 0 || !live.border_box(p, n, &r):
+        return out
+    for pair in strings.split(path_text, " "):
+        ([]const char8 fx, []const char8 fy, bool found) = strings.split_first(pair, ",")
+        if !found:
+            continue
+        f64 x = 0.0
+        f64 y = 0.0
+        try x = parse.to_f64(fx) else:
+            continue
+        try y = parse.to_f64(fy) else:
+            continue
+        out = #append(out, base.Point(f32(math.nearest(f64(r.x) + f64(r.w) * x)), f32(math.nearest(f64(r.y) + f64(r.h) * y))))
+    return out
+
+// Presses at the first waypoint, moves through the rest (4 moves a segment,
+// one frame each, whole px), releases.
+private bool drag_along(^shared.App a, ^text.TextSystem ts, []const char8 sel, []const char8 path_text):
+    ref []base.Point pts = drag_points(&a^.page, sel, path_text)
+    if #len(pts) == 0:
+        fmt.println("dashboard: no box for `", sel, "`")
+        return false
+    fmt.println("drag on `", sel, "` from (", i64(pts[0].x), ", ", i64(pts[0].y), ")")
+    live.pointer_move(&a^.page, pts[0])
+    advance(a, ts, FRAME_MS)
+    live.pointer_down(&a^.page, pts[0], live.BUTTON_PRIMARY)
+    advance(a, ts, FRAME_MS)
+    for i in 1..<#len(pts):
+        for k in 1..=4:
+            f64 x = math.nearest(f64(pts[i - 1].x) + f64(pts[i].x - pts[i - 1].x) * f64(k) / 4.0)
+            f64 y = math.nearest(f64(pts[i - 1].y) + f64(pts[i].y - pts[i - 1].y) * f64(k) / 4.0)
+            live.pointer_move(&a^.page, base.Point(f32(x), f32(y)))
+            advance(a, ts, FRAME_MS)
+    base.Point last = pts[#len(pts) - 1]
+    live.pointer_up(&a^.page, last, live.BUTTON_PRIMARY)
+    advance(a, ts, FRAME_MS)
+    #delete(pts)
+    return true
+
+// Points at `sel`; false (and a message) when it has no box.
+private bool aim(^shared.App a, []const char8 sel, ^base.Point at):
+    if !centre_of(&a^.page, sel, at):
+        fmt.println("dashboard: no box for `", sel, "`")
+        return false
+    fmt.println("pointer at (", i64(at^.x), ", ", i64(at^.y), ") on `", sel, "`")
+    return true
+
+private i32 run_session(^shared.App a, ^text.TextSystem ts, []const char8 page_path, []const char8 out_dir):
+    if !fs.is_dir(out_dir):
+        try fs.create_dir(out_dir) else:
+            fmt.println("dashboard: cannot create ", out_dir)
+            return 1
+    raylib_backend.Options bo = raylib_backend.default_options()
+    bo.present = false
+    raylib_backend.RaylibBackend b = raylib_backend.create(bo, ts)
+    b.init_window(WIDTH, HEIGHT, "dashboard session")
+    if !open_page(a, ts, page_path):
+        b.shutdown()
+        return 1
+    i32 failures = 0
+    ref []Step steps = session_steps()
+    for st in steps:
+        fmt.println("── ", st.png if #len(st.png) > 0 else "(no png)", ": ", st.what, " (t = ", i64(a^.now), " ms) ──")
+        base.Point at
+        if st.act == Act.Click || st.act == Act.Hover || st.act == Act.Context:
+            if !aim(a, st.selector, &at):
+                failures += 1
+            else if st.act == Act.Click:
+                click_at(a, ts, at)
+            else if st.act == Act.Context:
+                click_at(a, ts, at, live.BUTTON_SECONDARY)
+            else:
+                live.pointer_move(&a^.page, at)
+        else if st.act == Act.Type:
+            if #len(st.selector) > 0:
+                if aim(a, st.selector, &at):
+                    click_at(a, ts, at)
+                else:
+                    failures += 1
+            type_text(a, ts, st.keys)
+        else if st.act == Act.Key:
+            press(a, ts, st.keys, st.mods)
+        else if st.act == Act.Drag:
+            if !drag_along(a, ts, st.selector, st.keys):
+                failures += 1
+        if st.act == Act.Perf:
+            if !measure_frames(a, ts, st.selector, i32(st.after_ms / FRAME_MS)):
+                failures += 1
+        else:
+            advance(a, ts, st.after_ms)
+        if st.act == Act.Idle && !check_idle(a, ts):
+            failures += 1
+        drain(a)
+        if #len(st.png) == 0:
+            continue
+        paint_page(a, &b)
+        a^.page.needs_paint = false
+        ref []char8 base_name = #format(st.png, ".png")
+        []const char8 bn = base_name
+        ref []char8 file = path.join(out_dir, bn)
+        #delete(base_name)
+        []const char8 fs_ = file
+        if b.save_png(fs_):
+            fmt.println("wrote ", fs_)
+        else:
+            fmt.println("dashboard: cannot write ", fs_)
+            failures += 1
+        #delete(file)
+    #delete(steps)
+    failures += check_final(a)
+    if a^.verbose:
+        fmt.println("── final DOM (#app's class, toast, counts) ──")
+    fmt.println("dashboard: ", a^.page.restyles, " restyles, ", a^.page.layouts, " layouts, ", failures, " failure(s)")
+    b.shutdown()
+    return 0 if failures == 0 else 1
+
+// ── performance ─────────────────────────────────────────────────────────────
+
+// The union of two rects (an empty one is none).
+private base.Rect union_rect(base.Rect a, base.Rect b):
+    if base.is_empty(a):
+        return b
+    if base.is_empty(b):
+        return a
+    f32 x0 = a.x if a.x < b.x else b.x
+    f32 y0 = a.y if a.y < b.y else b.y
+    f32 x1 = base.right(a) if base.right(a) > base.right(b) else base.right(b)
+    f32 y1 = base.bottom(a) if base.bottom(a) > base.bottom(b) else base.bottom(b)
+    return base.Rect(x0, y0, x1 - x0, y1 - y0)
+
+// Whether `inner` lies inside `outer`.
+private bool inside(base.Rect inner, base.Rect outer):
+    return inner.x >= outer.x && inner.y >= outer.y && base.right(inner) <= base.right(outer) && base.bottom(inner) <= base.bottom(outer)
+
+// The union of the border boxes of the elements matching `sel`, each grown
+// by what a rotation can reach outside it ((√2 − 1)/2 of its larger side)
+// and 3 px (antialiasing, damage rounded out to whole pixels); empty when
+// none has a box.
+private base.Rect animated_area(^live.Page p, []const char8 sel):
+    base.Rect u = base.Rect(0.0, 0.0, 0.0, 0.0)
+    _ = dom.select(p^.dom_id)
+    ref []dom.Node all
+    try all = dom.query_all(sel) else:
+        return u
+    for n in all:
+        base.Rect r
+        if !live.border_box(p, n, &r):
+            continue
+        f32 m = (r.w if r.w > r.h else r.h) * 0.2072 + 3.0
+        u = union_rect(u, base.Rect(r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m))
+    #delete(all)
+    return u
+
+// Runs `n` frames while only the elements matching `sel` animate (a
+// spinner, the progress bar, skeleton shimmer) and checks the performance
+// contract: no restyle and no layout in any of them,
+// each frame's damage non-empty (it animates) and inside those elements'
+// area (`animated_area`), and the page asking for the next frame at once.
+// The damage is taken after each frame as a painting host would
+// (mark_painted); the step's PNG is a full paint anyway.
+private bool measure_frames(^shared.App a, ^text.TextSystem ts, []const char8 sel, i32 n):
+    ^live.Page p = &a^.page
+    base.Rect area = animated_area(p, sel)
+    if base.is_empty(area):
+        fmt.println("dashboard: no box for `", sel, "`")
+        return false
+    veneer.mark_painted(&p^.doc)
+    p^.needs_paint = false
+    i32 r0 = p^.restyles
+    i32 l0 = p^.layouts
+    i32 still = 0
+    i32 outside = 0
+    i32 asleep = 0
+    base.Rect all = base.Rect(0.0, 0.0, 0.0, 0.0)
+    for k in 0..<n:
+        a^.now += FRAME_MS
+        _ = live.frame(p, ts, a^.now)
+        _ = dom.select(p^.dom_id)
+        base.Rect d = veneer.dirty_rect(&p^.doc)
+        veneer.mark_painted(&p^.doc)
+        p^.needs_paint = false
+        if base.is_empty(d):
+            still += 1
+        else if !inside(d, area):
+            outside += 1
+        all = union_rect(all, d)
+        if live.next_wakeup(p) > a^.now:
+            asleep += 1
+    i32 restyles = p^.restyles - r0
+    i32 layouts = p^.layouts - l0
+    fmt.println("perf `", sel, "` over ", n, " frames: ", restyles, " restyles, ", layouts, " layouts; damage (", i64(all.x), ", ", i64(all.y), ", ", i64(all.w), " x ", i64(all.h), ") in area (", i64(area.x), ", ", i64(area.y), ", ", i64(area.w), " x ", i64(area.h), "); ", still, " still frames, ", outside, " outside, ", asleep, " not wanting the next frame")
+    i32 f = 0
+    f += expect(restyles == 0 && layouts == 0, "perf: no restyle and no layout while only the spinner/bar/shimmer animate")
+    f += expect(still == 0 && outside == 0, "perf: every frame damages only inside the animating elements' boxes")
+    f += expect(asleep == 0, "perf: a visible animation asks for the next frame at once (live.next_wakeup)")
+    return f == 0
+
+// Nothing animates and no timer, animation frame, caret or scrollbar is
+// due: the page asks for no frame (live.next_wakeup is +∞), and a frame
+// run anyway restyles, lays out and damages nothing.
+private bool check_idle(^shared.App a, ^text.TextSystem ts):
+    ^live.Page p = &a^.page
+    _ = dom.select(p^.dom_id)
+    f64 wake = live.next_wakeup(p)
+    bool never = math.is_infinite(wake) && wake > 0.0
+    if !never:
+        fmt.println("idle: next_wakeup is ", wake - a^.now, " ms ahead")
+    veneer.mark_painted(&p^.doc)
+    p^.needs_paint = false
+    i32 r0 = p^.restyles
+    i32 l0 = p^.layouts
+    a^.now += FRAME_MS
+    bool busy = live.frame(p, ts, a^.now)
+    bool quiet = p^.restyles == r0 && p^.layouts == l0 && !veneer.needs_paint(&p^.doc)
+    i32 f = 0
+    f += expect(never, "idle: nothing animating or scheduled asks for no frame (live.next_wakeup = +inf)")
+    f += expect(quiet && !busy, "idle: a frame restyles, lays out and paints nothing")
+    return f == 0
+
+// ── final checks ────────────────────────────────────────────────────────────
+
+private ref []char8 text_of([]const char8 selector):
+    ref []char8 none
+    try dom.Node n = dom.query(selector) else:
+        return none
+    if i64(n) == 0:
+        return none
+    try ref []char8 t = dom.text(n) else:
+        return none
+    return t
+
+private i32 expect_text([]const char8 selector, []const char8 want):
+    ref []char8 got = text_of(selector)
+    []const char8 g = got
+    bool ok = g == want
+    if ok:
+        fmt.println("check ", selector, " text \"", g, "\": ok")
+    else:
+        fmt.println("check ", selector, " text \"", g, "\": FAIL (want \"", want, "\")")
+    #delete(got)
+    return 0 if ok else 1
+
+private i32 expect(bool ok, []const char8 what):
+    fmt.println("check ", what, ": ", "ok" if ok else "FAIL")
+    return 0 if ok else 1
+
+private bool has_class([]const char8 id, []const char8 cls):
+    try dom.Node n = dom.get_by_id(id) else:
+        return false
+    if i64(n) == 0:
+        return false
+    try bool on = dom.has_class(n, cls) else:
+        return false
+    return on
+
+private bool is_hidden([]const char8 id):
+    try dom.Node n = dom.get_by_id(id) else:
+        return false
+    if i64(n) == 0:
+        return false
+    try bool h = dom.has_attr(n, "hidden") else:
+        return false
+    return h
+
+private bool attr_starts([]const char8 id, []const char8 name, []const char8 prefix):
+    try dom.Node n = dom.get_by_id(id) else:
+        return false
+    if i64(n) == 0:
+        return false
+    try ref []char8 v = dom.get_attr(n, name) else:
+        return false
+    []const char8 vs = v
+    bool ok = strings.starts_with(vs, prefix)
+    #delete(v)
+    return ok
+
+private bool attr_is([]const char8 id, []const char8 name, []const char8 want):
+    try dom.Node n = dom.get_by_id(id) else:
+        return false
+    if i64(n) == 0:
+        return false
+    try ref []char8 v = dom.get_attr(n, name) else:
+        return false
+    []const char8 vs = v
+    bool ok = vs == want
+    #delete(v)
+    return ok
+
+private i64 count([]const char8 selector):
+    ref []dom.Node all
+    try all = dom.query_all(selector) else:
+        return -1
+    i64 n = #len(all)
+    #delete(all)
+    return n
+
+// The state the session should end in (the same steps in Chrome give the
+// same values; README.md).
+private i32 check_final(^shared.App a):
+    _ = dom.select(a^.page.dom_id)
+    fmt.println("── checks ──")
+    i32 f = 0
+    f += expect_text("#task-count", "3 of 7 done")
+    f += expect_text("#tasks .task:first-child .task-text", "Call Ridgeway about pallets")
+    f += expect_text("#nav-unread", "28")
+    f += expect_text("[data-count=drafts]", "5")
+    f += expect_text("#folder-title", "Inbox")
+    f += expect_text("#pager-text", "1–50 of 138")
+    f += expect(has_class("app", "density-compact"), "#app.density-compact (Compact density saved)")
+    f += expect(!is_hidden("view-mail") && is_hidden("view-compose"), "Mail is the visible view")
+    f += expect(is_hidden("confirm"), "the confirm dialog is closed")
+    f += expect(is_hidden("toast"), "the toast timed out")
+    f += expect(count("#msg-list .msg.is-unread") > 0, "unread rows are marked")
+    f += expect(count("#activity .act") == 5, "the activity timeline (innerHTML) has 5 items")
+    f += expect(count("#msg-list .msg:nth-child(6) .star.is-on") == 1, "row 6 starred from its context menu")
+    f += expect(is_hidden("row-menu"), "the row menu closed")
+    f += expect_text("#sketch-count", "1 stroke")
+    f += expect(attr_starts("sketch-img", "src", "data:image/png;base64,"), "the sketch was exported as a PNG data: URL")
+    f += expect_text("#trend-meta", "Total 1,034 · peak 17:00")
+    f += expect(attr_is("toast", "data-left", "transitionend"), "the toast slid out and transitionend hid it")
+    f += expect(count(".sk") == count("[hidden] .sk"), "the skeletons are gone (none outside a hidden list)")
+    f += expect(is_hidden("loadbar") && is_hidden("trend-loading") && is_hidden("msg-skel") && is_hidden("contact-skel") && !has_class("refresh", "is-loading"), "every load finished (progress bar, chart spinner, skeleton lists, Refresh)")
+    fmt.println("script diagnostics in all: ", #len(a^.page.doc.script_diags.items))
+    return f
+
+// ── interactive ─────────────────────────────────────────────────────────────
+
+private i32 run_window(^shared.App a, ^text.TextSystem ts, []const char8 page_path):
+    raylib_backend.Options bo = raylib_backend.default_options()
+    bo.present = false
+    // Device scale: the framebuffer's size over the window's (2 on Retina).
+    bo.scale = 0.0
+    raylib_backend.RaylibBackend b = raylib_backend.create(bo, ts)
+    if a^.hidpi:
+        raylib.SetConfigFlags(raylib.config_flags.WINDOW_HIGHDPI)
+    b.init_window(WIDTH, HEIGHT, "Fernhill Ops")
+    raylib.SetTargetFPS(60)
+    // Escape closes menus, dialogs and the search in the page, not the window.
+    raylib_backend.keep_escape()
+    // Images and gradients for the window's device scale.
+    a^.opts.device_scale = raylib_backend.device_scale(&b)
+    if !open_page(a, ts, page_path):
+        b.shutdown()
+        return 1
+    raylib_backend.InputState input = raylib_backend.input_state()
+    forms_host_init()
+    for !raylib.WindowShouldClose():
+        raylib_backend.poll_input(&input)
+        raylib_live.feed(&a^.page, &input.frame)
+        a^.now = raylib.GetTime() * 1000.0
+        // Form controls: window focus, clipboard, cursor, submissions (forms_host.dado).
+        shared.focus(a, input.frame.focused)
+        _ = live.frame(&a^.page, ts, a^.now, forms_host_clipboard())
+        forms_host_after(&a^.page, &input, a^.verbose)
+        drain(a)
+        // ── partial repaint (backend-perf): only the damage is painted, over
+        // the last frame; a frame with nothing new is neither painted nor
+        // presented.
+        if raylib_live.repaint(&a^.page, &b, base.WHITE, &a^.paint_mem):
+            present(&b)
+        else:
+            raylib_live.idle_page(&a^.page, a^.now)
+    raylib_backend.input_free(&input)
+    shared.print_final_dom(a)
+    b.shutdown()
+    return 0
+
+// Shows the last painted frame in the window (as tools/view does).
+private void present(^raylib_backend.RaylibBackend b):
+    raylib.BeginDrawing()
+    raylib.ClearBackground(raylib.Color(255, 255, 255, 255))
+    if b.has_frame:
+        raylib.BeginBlendMode(raylib.blend_mode.ALPHA_PREMULTIPLY)
+        f32 w = f32(b.width)
+        f32 h = f32(b.height)
+        raylib.Rectangle src = raylib.Rectangle(0.0, 0.0, w, 0.0 - h if b.opt.layer_flip else h)
+        raylib.Rectangle dst = raylib.Rectangle(0.0, 0.0, f32(raylib.GetScreenWidth()), f32(raylib.GetScreenHeight()))
+        raylib.DrawTexturePro(b.frame.texture, src, dst, raylib.Vector2(0.0, 0.0), 0.0, raylib.Color(255, 255, 255, 255))
+        raylib.EndBlendMode()
+    raylib.EndDrawing()

@@ -1,0 +1,480 @@
+// package masks — coverage masks for anti-aliased rounded shapes, rings and
+// blurred shadows, computed on the CPU (no backend, no graphics).
+//
+// A `Mask` describes a coverage function over the plane: shape `a` (a
+// rounded rect, blurred by `sigma_a`) combined with shape `b` (blurred by
+// `sigma_b`) by `op`:
+//   Only       a                (a filled rounded rect, a blurred shadow)
+//   Subtract   max(0, a − b)    (a ring: a border or outline, b inside a)
+//   Multiply   a · (1 − b)      (a shadow with the border box cut out; an
+//                                inset shadow: the padding box minus the
+//                                blurred hole)
+//   Intersect  a · b
+// Coverage of an unblurred shape is its exact area in each pixel (16
+// sub-rows per pixel, each row's span exact); a blurred one is the shape
+// convolved with a Gaussian of `sigma` (CSS's blur radius / 2,
+// Backgrounds 3 §7.1.1), integrated separably: the shape is cut into
+// horizontal slabs, each slab's span blurred across (Φ at both ends) and
+// weighted by the Gaussian's mass over the slab's height.
+//
+// # Drawing a mask: nine-patch cells (`plan`)
+//
+// A backend draws `fill_mask(dst, mask, colour)` by planning it at its
+// device scale into *cells*. Along x, every vertical edge of a shape has an
+// influence zone (the edge ± 4σ + 1 px, widened by its corners' radii);
+// columns outside every zone do not depend on x. The same along y. So the
+// window `dst` splits into a grid where a cell is
+// - uniform (outside every zone in both axes): coverage 0 or 1 (a rect, or
+//   nothing);
+// - a strip (outside every zone in one axis): a 1 × h or w × 1 mask image,
+//   stretched;
+// - an image (inside zones in both axes, tiles of at most TILE px): the
+//   corners.
+// A 1000 × 600 card with radius 8 and a 1 px border is 4 corner images
+// (10 × 10), 4 strips and nothing in the middle.
+//
+// Each image cell has a `Key`: its size and the shapes relative to the cell,
+// quantised to 1/4 device px, with everything too far to matter clamped to
+// canonical values (`normalise`). Equal keys give equal pixels, so every
+// box with the same radii, border widths and blur shares its corner masks
+// whatever its size. `render` makes a key's coverage bytes; `Cache` maps
+// keys to whatever a backend stores for them (an atlas slot).
+//
+// Pixel snapping: `dst`'s top-left is rounded to whole device px and the
+// shapes, given relative to it, move with it (as Blink snaps box rects).
+package masks
+
+import "core:math"
+import "vendor:veneer/base"
+
+// Corners, clockwise from the top-left.
+const i32 TL = 0
+const i32 TR = 1
+const i32 BR = 2
+const i32 BL = 3
+
+// A rounded rect: `r` and its corners' horizontal (`rx`) and vertical
+// (`ry`) radii, TL, TR, BR, BL. A corner with either radius 0 is square.
+// Radii are expected to fit (Backgrounds 3 §5.5); an empty `r` is no shape.
+type RRect:
+    base.Rect r
+    [4]f32 rx
+    [4]f32 ry
+
+// How a mask combines its two shapes.
+enum u8 Op: (
+    Only = 0,
+    Subtract = 1,
+    Multiply = 2,
+    Intersect = 3,
+)
+
+// A coverage mask (see the package comment). Shapes are in CSS px relative
+// to the top-left of the rect the mask is drawn into.
+type Mask:
+    RRect a
+    f32 sigma_a
+    RRect b
+    f32 sigma_b
+    Op op
+
+// A rounded rect with every corner of radius `r`.
+RRect rrect(base.Rect r, f32 radius):
+    RRect q
+    q.r = r
+    for c in 0..<4:
+        q.rx[c] = radius
+        q.ry[c] = radius
+    return q
+
+// `q` moved by (dx, dy).
+RRect moved(RRect q, f32 dx, f32 dy):
+    RRect o = q
+    o.r = base.Rect(q.r.x + dx, q.r.y + dy, q.r.w, q.r.h)
+    return o
+
+// Rounded rect `a`, filled.
+Mask fill(RRect a):
+    Mask m
+    m.a = a
+    m.op = Op.Only
+    return m
+
+// The ring between rounded rect `outer` and `inner` (inside it).
+Mask ring(RRect outer, RRect inner):
+    Mask m
+    m.a = outer
+    m.b = inner
+    m.op = Op.Subtract
+    return m
+
+// Rounded rect `s` blurred with `sigma`, with `cut` (unblurred) cut out of it.
+Mask shadow(RRect s, f32 sigma, RRect cut):
+    Mask m
+    m.a = s
+    m.sigma_a = sigma
+    m.b = cut
+    m.op = Op.Multiply
+    return m
+
+// Rounded rect `area` minus `hole` blurred with `sigma` (an inset shadow).
+Mask inset_shadow(RRect area, RRect hole, f32 sigma):
+    Mask m
+    m.a = area
+    m.b = hole
+    m.sigma_b = sigma
+    m.op = Op.Multiply
+    return m
+
+// ---------------------------------------------------------------------------
+// Keys
+
+// Sub-pixel steps of a key's lengths, per device px.
+const i32 QUANT = 4
+
+// The largest image cell, device px per side.
+const i32 TILE = 256
+
+// Ints in a Key: mask width, height, op, σa, σb, then per shape x0, y0, x1,
+// y1, rx[4], ry[4] (quarter device px).
+const i32 KEY_LEN = 29
+
+// An image cell's description, from which `render` makes its pixels.
+type Key:
+    [29]i32 v
+
+// A shape in device px (edges, not size), relative to some origin.
+type Shape:
+    f32 x0
+    f32 y0
+    f32 x1
+    f32 y1
+    [4]f32 rx
+    [4]f32 ry
+    f32 sigma
+    bool empty
+
+private f32 q(f32 v):
+    return f32(math.down(f64(v) * f64(QUANT) + 0.5)) / f32(QUANT)
+
+private i32 qi(f32 v):
+    return i32(math.down(f64(v) * f64(QUANT) + 0.5))
+
+private f32 maxf(f32 a, f32 b):
+    return a if a > b else b
+
+private f32 minf(f32 a, f32 b):
+    return a if a < b else b
+
+// How far (device px) a shape's coverage reaches past an edge.
+f32 reach(f32 sigma):
+    if sigma > 0.0:
+        return 4.0 * sigma + 1.0
+    return 1.0
+
+// `q` at scale `s`, relative to the snapped origin, quantised.
+Shape device_shape(RRect r, f32 sigma, f32 s):
+    Shape o
+    if r.r.w <= 0.0 || r.r.h <= 0.0:
+        o.empty = true
+        return o
+    o.x0 = q(r.r.x * s)
+    o.y0 = q(r.r.y * s)
+    o.x1 = q((r.r.x + r.r.w) * s)
+    o.y1 = q((r.r.y + r.r.h) * s)
+    if o.x1 <= o.x0 || o.y1 <= o.y0:
+        o.empty = true
+        return o
+    for c in 0..<4:
+        if r.rx[c] > 0.0 && r.ry[c] > 0.0:
+            o.rx[c] = minf(q(r.rx[c] * s), o.x1 - o.x0)
+            o.ry[c] = minf(q(r.ry[c] * s), o.y1 - o.y0)
+            if o.rx[c] <= 0.0 || o.ry[c] <= 0.0:
+                o.rx[c] = 0.0
+                o.ry[c] = 0.0
+    o.sigma = q(sigma * s)
+    return o
+
+// `sh` relative to (`cx`, `cy`), with what cannot reach the window
+// (0, 0, mw, mh) clamped to canonical values: a side whose edge and corners
+// are farther than `reach` from the window sits at reach + 1 outside it and
+// its corners become square; a shape wholly out of reach is empty.
+Shape normalise(Shape sh, f32 cx, f32 cy, f32 mw, f32 mh):
+    Shape o = sh
+    if sh.empty:
+        return o
+    o.x0 = sh.x0 - cx
+    o.x1 = sh.x1 - cx
+    o.y0 = sh.y0 - cy
+    o.y1 = sh.y1 - cy
+    f32 r = reach(sh.sigma)
+    if o.x1 < -r || o.x0 > mw + r || o.y1 < -r || o.y0 > mh + r:
+        Shape e
+        e.empty = true
+        return e
+    f32 far = q(r + 1.0)
+    if o.x0 + maxf(o.rx[TL], o.rx[BL]) < -r:
+        o.x0 = -far
+        square(&o, TL)
+        square(&o, BL)
+    if o.x1 - maxf(o.rx[TR], o.rx[BR]) > mw + r:
+        o.x1 = mw + far
+        square(&o, TR)
+        square(&o, BR)
+    if o.y0 + maxf(o.ry[TL], o.ry[TR]) < -r:
+        o.y0 = -far
+        square(&o, TL)
+        square(&o, TR)
+    if o.y1 - maxf(o.ry[BL], o.ry[BR]) > mh + r:
+        o.y1 = mh + far
+        square(&o, BL)
+        square(&o, BR)
+    return o
+
+private void square(^Shape s, i32 c):
+    s^.rx[c] = 0.0
+    s^.ry[c] = 0.0
+
+private void put_shape(^Key k, i32 at, ^Shape s):
+    if s^.empty:
+        for i in 0..<12:
+            k^.v[at + i] = 0
+        return
+    k^.v[at] = qi(s^.x0)
+    k^.v[at + 1] = qi(s^.y0)
+    k^.v[at + 2] = qi(s^.x1)
+    k^.v[at + 3] = qi(s^.y1)
+    for c in 0..<4:
+        k^.v[at + 4 + c] = qi(s^.rx[c])
+        k^.v[at + 8 + c] = qi(s^.ry[c])
+
+private Shape get_shape(^Key k, i32 at, f32 sigma):
+    Shape s
+    f32 d = f32(QUANT)
+    s.x0 = f32(k^.v[at]) / d
+    s.y0 = f32(k^.v[at + 1]) / d
+    s.x1 = f32(k^.v[at + 2]) / d
+    s.y1 = f32(k^.v[at + 3]) / d
+    for c in 0..<4:
+        s.rx[c] = f32(k^.v[at + 4 + c]) / d
+        s.ry[c] = f32(k^.v[at + 8 + c]) / d
+    s.sigma = sigma
+    s.empty = s.x1 <= s.x0 || s.y1 <= s.y0
+    return s
+
+// The key of the `mw` × `mh` window at (`cx`, `cy`) (device px from the
+// snapped origin) of a mask whose device shapes are `a`, `b`; `zero` when the
+// window's coverage is 0 everywhere (`a` out of reach, or Intersect with no
+// `b`).
+(Key key, bool zero) make_key(Shape a, Shape b, Op op, f32 cx, f32 cy, i32 mw, i32 mh):
+    Key k
+    Shape na = normalise(a, cx, cy, f32(mw), f32(mh))
+    Shape nb = normalise(b, cx, cy, f32(mw), f32(mh))
+    if na.empty:
+        return (k, true)
+    Op o = op
+    if nb.empty:
+        if o == Op.Intersect:
+            return (k, true)
+        o = Op.Only
+    if o == Op.Only:
+        Shape e
+        e.empty = true
+        nb = e
+    k.v[0] = mw
+    k.v[1] = mh
+    k.v[2] = i32(o)
+    k.v[3] = qi(na.sigma)
+    k.v[4] = 0 if nb.empty else qi(nb.sigma)
+    put_shape(&k, 5, &na)
+    put_shape(&k, 17, &nb)
+    return (k, false)
+
+// A hash of `k` (FNV-1a over its ints).
+u64 key_hash(^Key k):
+    u64 h = 14695981039346656037
+    for i in 0..<KEY_LEN:
+        u32 x = u32(k^.v[i])
+        for j in 0..<4:
+            h = h ~ u64((x >> u32(8 * j)) & 255)
+            h = h * 1099511628211
+    return h
+
+bool key_equal(^Key a, ^Key b):
+    for i in 0..<KEY_LEN:
+        if a^.v[i] != b^.v[i]:
+            return false
+    return true
+
+// ---------------------------------------------------------------------------
+// Coverage
+
+// The span [x0, x1) of shape `s` on row `y` (x1 <= x0: none).
+(f32 l, f32 r) row_span(^Shape s, f32 y):
+    if y < s^.y0 || y > s^.y1:
+        return (0.0, 0.0)
+    f32 l = s^.x0
+    f32 r = s^.x1
+    if s^.rx[TL] > 0.0 && y < s^.y0 + s^.ry[TL]:
+        l = maxf(l, s^.x0 + s^.rx[TL] * arc_in((s^.y0 + s^.ry[TL] - y) / s^.ry[TL]))
+    if s^.rx[BL] > 0.0 && y > s^.y1 - s^.ry[BL]:
+        l = maxf(l, s^.x0 + s^.rx[BL] * arc_in((y - (s^.y1 - s^.ry[BL])) / s^.ry[BL]))
+    if s^.rx[TR] > 0.0 && y < s^.y0 + s^.ry[TR]:
+        r = minf(r, s^.x1 - s^.rx[TR] * arc_in((s^.y0 + s^.ry[TR] - y) / s^.ry[TR]))
+    if s^.rx[BR] > 0.0 && y > s^.y1 - s^.ry[BR]:
+        r = minf(r, s^.x1 - s^.rx[BR] * arc_in((y - (s^.y1 - s^.ry[BR])) / s^.ry[BR]))
+    return (l, r)
+
+// How far in from the side (as a fraction of the radius) a corner arc is at
+// height fraction `t` (0 at the arc's flat end, 1 at its tip).
+private f32 arc_in(f32 t):
+    f32 u = t if t < 1.0 else 1.0
+    if u < 0.0:
+        u = 0.0
+    return 1.0 - f32(math.root(f64(1.0 - u * u)))
+
+// Whether point (x, y) is inside shape `s`.
+bool inside(^Shape s, f32 x, f32 y):
+    if s^.empty:
+        return false
+    (f32 l, f32 r) = row_span(s, y)
+    return x >= l && x <= r && r > l
+
+// Steps of the Φ table per unit, and its half range.
+private const i32 PHI_STEPS = 64
+private const i32 PHI_RANGE = 6
+
+// The standard normal CDF Φ(x) (Abramowitz–Stegun 7.1.26, |error| < 2e-7).
+f32 normal_cdf(f32 x):
+    f64 z = f64(x) / math.SQRT2
+    f64 sg = 1.0
+    if z < 0.0:
+        sg = -1.0
+        z = -z
+    f64 t = 1.0 / (1.0 + 0.3275911 * z)
+    f64 y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * math.e_to(-z * z)
+    return f32(0.5 * (1.0 + sg * y))
+
+// Φ sampled for `phi` (linear interpolation between table entries).
+ref []f32 phi_table():
+    i32 n = 2 * PHI_RANGE * PHI_STEPS + 1
+    ref []f32 t = #make([]f32, i64(n))
+    for i in 0..<n:
+        t[i] = normal_cdf(f32(i - PHI_RANGE * PHI_STEPS) / f32(PHI_STEPS))
+    return t
+
+private f32 phi(^ref []f32 t, f32 x):
+    f32 u = (x + f32(PHI_RANGE)) * f32(PHI_STEPS)
+    if u <= 0.0:
+        return 0.0
+    i32 n = 2 * PHI_RANGE * PHI_STEPS
+    if u >= f32(n):
+        return 1.0
+    i32 i = i32(u)
+    f32 f = u - f32(i)
+    return t^[i] + (t^[i + 1] - t^[i]) * f
+
+// Sub-rows per pixel of an unblurred shape's coverage.
+private const i32 SUB = 16
+
+// Adds shape `s`'s coverage of the `mw` × `mh` pixels (row-major) to `out`.
+void shape_coverage(^Shape s, i32 mw, i32 mh, ^ref []f32 tab, []f32 out):
+    if s^.empty:
+        return
+    if s^.sigma <= 0.0:
+        for py in 0..<mh:
+            for k in 0..<SUB:
+                f32 y = f32(py) + (f32(k) + 0.5) / f32(SUB)
+                (f32 l, f32 r) = row_span(s, y)
+                if r <= l:
+                    continue
+                i32 a = i32(math.down(f64(l)))
+                i32 b = i32(math.up(f64(r)))
+                if a < 0:
+                    a = 0
+                if b > mw:
+                    b = mw
+                i64 row = i64(py) * i64(mw)
+                for px in a..<b:
+                    f32 ov = minf(f32(px) + 1.0, r) - maxf(f32(px), l)
+                    if ov > 0.0:
+                        out[row + i64(px)] += ov / f32(SUB)
+        return
+    f32 sg = s^.sigma
+    f32 rch = reach(sg)
+    f32 ya = maxf(s^.y0, -rch)
+    f32 yb = minf(s^.y1, f32(mh) + rch)
+    if yb <= ya:
+        return
+    f32 dy = math.clamp(sg / 6.0, 0.0625, 2.0)
+    i32 n = i32(math.up(f64((yb - ya) / dy)))
+    if n < 1:
+        n = 1
+    dy = (yb - ya) / f32(n)
+    // h[k * mw + px]: slab k's span blurred across, at pixel centre px.
+    ref []f32 h = #make([]f32, i64(n) * i64(mw))
+    defer #delete(h)
+    for k in 0..<n:
+        (f32 l, f32 r) = row_span(s, ya + (f32(k) + 0.5) * dy)
+        if r <= l:
+            continue
+        for px in 0..<mw:
+            f32 c = f32(px) + 0.5
+            h[i64(k) * i64(mw) + i64(px)] = phi(tab, (r - c) / sg) - phi(tab, (l - c) / sg)
+    for py in 0..<mh:
+        f32 c = f32(py) + 0.5
+        i32 k0 = i32(math.down(f64((c - rch - ya) / dy)))
+        i32 k1 = i32(math.up(f64((c + rch - ya) / dy)))
+        if k0 < 0:
+            k0 = 0
+        if k1 > n:
+            k1 = n
+        i64 row = i64(py) * i64(mw)
+        for k in k0..<k1:
+            f32 s0 = ya + f32(k) * dy
+            f32 w = phi(tab, (s0 + dy - c) / sg) - phi(tab, (s0 - c) / sg)
+            if w <= 0.0:
+                continue
+            i64 hk = i64(k) * i64(mw)
+            for px in 0..<mw:
+                out[row + i64(px)] += w * h[hk + i64(px)]
+
+// The coverage bytes (0..255) of key `k`: v[0] × v[1] pixels, row-major.
+ref []u8 render(^Key k):
+    i32 mw = k^.v[0]
+    i32 mh = k^.v[1]
+    i64 n = i64(mw) * i64(mh)
+    ref []u8 px = #make([]u8, n)
+    if n <= 0:
+        return px
+    Op op = Op(u8(k^.v[2]))
+    Shape a = get_shape(k, 5, f32(k^.v[3]) / f32(QUANT))
+    Shape b = get_shape(k, 17, f32(k^.v[4]) / f32(QUANT))
+    ref []f32 tab = phi_table()
+    defer #delete(tab)
+    ref []f32 ca = #make([]f32, n)
+    defer #delete(ca)
+    shape_coverage(&a, mw, mh, &tab, ca)
+    ref []f32 cb = #make([]f32, n if op != Op.Only else 0)
+    defer #delete(cb)
+    if op != Op.Only:
+        shape_coverage(&b, mw, mh, &tab, cb)
+    for i in 0..<n:
+        f32 va = math.clamp(ca[i], 0.0, 1.0)
+        f32 v = va
+        if op == Op.Subtract:
+            v = va - math.clamp(cb[i], 0.0, 1.0)
+        else if op == Op.Multiply:
+            v = va * (1.0 - math.clamp(cb[i], 0.0, 1.0))
+        else if op == Op.Intersect:
+            v = va * math.clamp(cb[i], 0.0, 1.0)
+        px[i] = base.to_byte(v)
+    return px
+
+// Whether every byte of `px` is the same (then `px[0]` is the coverage).
+bool is_uniform([]u8 px):
+    i64 n = #len(px)
+    for i in 1..<n:
+        if px[i] != px[0]:
+            return false
+    return true

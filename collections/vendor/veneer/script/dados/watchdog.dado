@@ -1,0 +1,131 @@
+package dados_runtime
+
+// The per-call budget (SCRIPTING.md, Decisions 3: 50 ms per task, the same
+// for a DadoScript VM). DadoScript has no in-thread interrupt callback a host
+// can install; what it has is `#script_stop(vm, timeout)`, which any thread
+// may call (language guide, "Stopping, pausing and asking after a running
+// script"). So each runtime keeps one watchdog thread:
+//
+// - the runtime **arms** it (with the VM and the budget) right before a call
+//   into the VM, and **disarms** it right after (time the host spends in
+//   forced layouts during the call, `dom.host_time`, does not count);
+// - the watchdog sleeps on a condition variable; armed, it wakes at the
+//   deadline, and if the call is still armed it calls
+//   `#script_stop(vm, grace)`: the script meets a catchable `Error` at its
+//   next loop or call (its `defer`s run), and is forced after `grace` ms.
+//
+// A stop **ends the engine**: every instance in the VM is gone and every
+// later call through it (an event handler it registered included) fails
+// `script.STOPPED` / `script.STALE`, never touching freed memory. The runtime
+// then retires the VM and makes a fresh one for the page's later scripts.
+//
+// The watchdog holds its lock while it stops the VM, and `disarm` takes the
+// lock, so a stop never lands on a VM the runtime has already moved past: a
+// call that finished just after its deadline is counted as over budget, and
+// its VM retired, consistently.
+
+import "core:threads"
+import "core:time"
+import dom "vendor:veneer/dom"
+
+// How long a stopped script has to leave by itself (its `defer`s) before it
+// is forced, in milliseconds.
+const i64 STOP_GRACE_MS = 10
+
+// How long the idle watchdog sleeps between checks of `quit` (it is woken
+// early by `arm` and `close`).
+private const i64 IDLE_WAIT_MS = 100
+
+private type Watch:
+    threads.Mutex lock
+    threads.Cond wake
+    threads.Thread thread
+    bool running
+    VM vm
+    bool armed
+    bool fired
+    bool quit
+    time.Instant armed_at
+    // dom.host_time() when armed: forced layouts during the call are the
+    // host's time, not the script's (left out of the budget).
+    i64 armed_host
+    i64 budget_ns
+    i64 grace_ms
+    // How many stops the watchdog made (tests, statistics).
+    i64 stops
+
+private type WatchPtr: ^Watch
+
+// The watchdog thread's body.
+private rawptr watch_main(rawptr arg):
+    WatchPtr w = WatchPtr(arg)
+    threads.lock(w^.lock)
+    for !w^.quit:
+        if !w^.armed || w^.fired:
+            _ = threads.cond_wait_for(w^.wake, w^.lock, time.milliseconds(IDLE_WAIT_MS))
+            continue
+        i64 spent = time.as_nanoseconds(time.elapsed(w^.armed_at)) - (dom.host_time() - w^.armed_host)
+        if spent < w^.budget_ns:
+            _ = threads.cond_wait_for(w^.wake, w^.lock, time.nanoseconds(w^.budget_ns - spent))
+            continue
+        w^.fired = true
+        w^.stops += 1
+        VM vm = w^.vm
+        #script_stop(vm, w^.grace_ms)
+    threads.unlock(w^.lock)
+    return nil
+
+// Starts the watchdog of `w`; answers whether its thread runs (when not, no
+// budget is enforced).
+private bool watch_open(^Watch w):
+    w^.lock = threads.mutex_new()
+    w^.wake = threads.cond_new()
+    w^.grace_ms = STOP_GRACE_MS
+    if w^.lock == nil || w^.wake == nil:
+        return false
+    w^.thread = threads.try_spawn(watch_main, rawptr(w))
+    w^.running = w^.thread != nil
+    return w^.running
+
+// Stops and joins the watchdog thread and frees its lock.
+private void watch_close(^Watch w):
+    if w^.running:
+        threads.lock(w^.lock)
+        w^.quit = true
+        w^.armed = false
+        threads.cond_signal(w^.wake)
+        threads.unlock(w^.lock)
+        _ = threads.join(w^.thread)
+        w^.running = false
+    if w^.wake != nil:
+        threads.cond_free(w^.wake)
+        w^.wake = nil
+    if w^.lock != nil:
+        threads.mutex_free(w^.lock)
+        w^.lock = nil
+
+// Arms the watchdog for a call into `vm` of at most `budget_ns`.
+private void watch_arm(^Watch w, VM vm, i64 budget_ns):
+    if !w^.running || budget_ns <= 0:
+        return
+    threads.lock(w^.lock)
+    w^.vm = vm
+    w^.budget_ns = budget_ns
+    w^.fired = false
+    w^.armed_at = time.instant()
+    w^.armed_host = dom.host_time()
+    w^.armed = true
+    threads.cond_signal(w^.wake)
+    threads.unlock(w^.lock)
+
+// Disarms the watchdog after the call; answers whether it stopped the VM
+// (the call ran over budget and the VM's engine has ended).
+private bool watch_disarm(^Watch w):
+    if !w^.running:
+        return false
+    threads.lock(w^.lock)
+    bool fired = w^.armed && w^.fired
+    w^.armed = false
+    w^.fired = false
+    threads.unlock(w^.lock)
+    return fired

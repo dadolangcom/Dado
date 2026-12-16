@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:threads
 
 core:threads: threads, locks, condition variables and atomics, on every
@@ -44,6 +44,12 @@ reach) and passes by address; they are written here, in Dado, over the
 mutex and condition variable, so they behave alike on every target, and
 their constructors fail rather than answer one that cannot work.
 
+**A destroyed `Semaphore`, `WaitGroup` or `Barrier` stops the program.**
+A method that would lock it, called after `destroy` or on a zero value no
+constructor made, panics naming the type and the method, on every build
+(`--no-assert` included): its mutex and condition variable are gone, so a
+wait on it could only spin. `destroy` called again does nothing.
+
 **Failure: `Error`, 2500 to 2599**, a range no other package's codes use.
 `join_result` fails `NO_THREAD` for a nil handle, `CANNOT_WAIT` on a
 browser's main thread and `JOIN_FAILED` when the system refuses; the
@@ -71,14 +77,14 @@ that spawns with `./dado test --sanitize=thread` as well as the default.
 
 ## Declarations
 
-254 declarations, 73 public.
+255 declarations, 73 public.
 
 * `distinct type Thread: rawptr` — A running thread, from `spawn` or `try_spawn`, until `join` or…
 * `distinct type Mutex: rawptr` — A mutex, from `mutex_new`, until `mutex_free`. Nil is the one that could not…
 * `distinct type Cond: rawptr` — A condition variable, from `cond_new`, until `cond_free`. Nil is the one…
 * `distinct type RwLock: rawptr` — A reader/writer lock, from `rwlock_new`, until `rwlock_free`. Nil is the one…
 * `distinct enum i32 Error` — Why a join or a constructor failed. The numbers are this package's, 2500 to…
-* `string8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.
+* `[]const char8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.
 * `type ThreadFn: rawptr(rawptr)` — A thread's entry point: it takes the argument it was spawned with and…
 * `type OnceFn: void(rawptr)` — What `Once.call` runs: the data pointer it was given.
 * `Thread spawn(ThreadFn fn, rawptr arg)` — Starts a thread running `fn(arg)` and answers its handle, or nil when the…

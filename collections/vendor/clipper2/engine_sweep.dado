@@ -1,0 +1,2017 @@
+// Z-lane twins: each function that makes or carries a z is here twice, <name>_plain and
+// <name>_zon, written from one template with its lane tests folded, and <name> is a
+// dispatcher only where other code calls it. A change to one twin is made to both.
+// The sweep: winding counts, the active edge list, intersections, horizontals and
+// maxima, and the ExecuteInternal loop. Transcribed from clipper.engine.cpp one
+// function per upstream function, in upstream's order of operations; each keeps its
+// upstream name in the comment above it.
+//
+// "Up" and "down" here are upstream's: y grows downward, and the sweep runs from the
+// largest y (the "bottom") to the smallest (the "top").
+package clipper2
+
+import "core:math"
+
+private const f64 DBL_MAX = 1.7976931348623157e308
+
+// ── small predicates ────────────────────────────────────────────────────────
+
+private bool is_odd(i32 v):
+    return v & 1 != 0
+
+private i32 abs32(i32 v):
+    return 0 - v if v < 0 else v
+
+// `IsHotEdge`
+private bool is_hot(^Engine E, AeId e):
+    return ae(E, e).outrec != NO_OR
+
+// `IsOpen(Active)`
+private bool is_open_ae(^Engine E, AeId e):
+    return lmin(E, ae(E, e).local_min).is_open
+
+// `IsOpenEnd(Vertex)`
+private bool is_open_end_vx(^Engine E, VxId v):
+    return vx(E, v).flags & (VF_OPEN_START | VF_OPEN_END) != 0
+
+// `IsOpenEnd(Active)`
+private bool is_open_end(^Engine E, AeId e):
+    return is_open_end_vx(E, ae(E, e).vertex_top)
+
+// `GetPrevHotEdge`
+private AeId get_prev_hot_edge(^Engine E, AeId e):
+    AeId prev = ae(E, e).prev_in_ael
+    for prev != NO_AE && (is_open_ae(E, prev) || !is_hot(E, prev)):
+        prev = ae(E, prev).prev_in_ael
+    return prev
+
+// `IsFront`
+private bool is_front(^Engine E, AeId e):
+    return e == orc(E, ae(E, e).outrec).front_edge
+
+// `GetDx`: the edge's inverse slope; ∓DBL_MAX for a horizontal heading right / left.
+private f64 get_dx(Point64 pt1, Point64 pt2):
+    f64 dy = f64(pt2.y - pt1.y)
+    if dy != 0.0:
+        return f64(pt2.x - pt1.x) / dy
+    if pt2.x > pt1.x:
+        return 0.0 - DBL_MAX
+    return DBL_MAX
+
+// `TopX`: the edge's x at scanline y, rounded half to even (`nearbyint`). The sweep
+// calls it for every active edge at every scanbeam, so `nearbyint_to_i64` is written
+// out here, its shifter first (proved exact there, round.dado): calling it instead, gcc
+// inlines this into `execute_internal` and the merge loop there then spills its
+// registers (soak's offsets file took 1.18x this form's time on gcc, and 0.98x on
+// clang).
+private i64 top_x(^Active e, i64 current_y):
+    if current_y == e.top.y || e.top.x == e.bot.x:
+        return e.top.x
+    if current_y == e.bot.y:
+        return e.bot.x
+    f64 q = e.dx * f64(current_y - e.bot.y)
+    if math.abs(q) < TWO_POW_51:
+        return e.bot.x + (f64_bits(q + ROUND_SHIFTER) - ROUND_SHIFTER_BITS)
+    return e.bot.x + to_i64(round_half_even(q))
+
+// `IsHorizontal`
+private bool is_horizontal(^Engine E, AeId e):
+    return ae(E, e).top.y == ae(E, e).bot.y
+
+// `IsHeadingRightHorz`
+private bool is_heading_right_horz(^Engine E, AeId e):
+    return ae(E, e).dx == 0.0 - DBL_MAX
+
+// `IsHeadingLeftHorz`
+private bool is_heading_left_horz(^Engine E, AeId e):
+    return ae(E, e).dx == DBL_MAX
+
+// `GetPolyType`
+private u8 poly_type(^Engine E, AeId e):
+    return lmin(E, ae(E, e).local_min).polytype
+
+// `IsSamePolyType`
+private bool is_same_poly_type(^Engine E, AeId e1, AeId e2):
+    return poly_type(E, e1) == poly_type(E, e2)
+
+// `SetDx`
+private void set_dx(^Engine E, AeId e):
+    ae(E, e)^.dx = get_dx(ae(E, e).bot, ae(E, e).top)
+
+// `NextVertex`
+private VxId next_vertex(^Engine E, AeId e):
+    if ae(E, e).wind_dx > 0:
+        return vx(E, ae(E, e).vertex_top).next
+    return vx(E, ae(E, e).vertex_top).prev
+
+// `PrevPrevVertex`: the top of the alternate bound (in y-down terms) at insertion.
+private VxId prev_prev_vertex(^Engine E, AeId e):
+    VxId vt = ae(E, e).vertex_top
+    if ae(E, e).wind_dx > 0:
+        return vx(E, vx(E, vt).prev).prev
+    return vx(E, vx(E, vt).next).next
+
+// `ExtractFromSEL`
+private AeId extract_from_sel(^Engine E, AeId a):
+    AeId res = ae(E, a).next_in_sel
+    if res != NO_AE:
+        ae(E, res)^.prev_in_sel = ae(E, a).prev_in_sel
+    ae(E, ae(E, a).prev_in_sel)^.next_in_sel = res
+    return res
+
+// `Insert1Before2InSEL`
+private void insert1_before2_in_sel(^Engine E, AeId a1, AeId a2):
+    ae(E, a1)^.prev_in_sel = ae(E, a2).prev_in_sel
+    if ae(E, a1).prev_in_sel != NO_AE:
+        ae(E, ae(E, a1).prev_in_sel)^.next_in_sel = a1
+    ae(E, a1)^.next_in_sel = a2
+    ae(E, a2)^.prev_in_sel = a1
+
+// `IsMaxima(Vertex)`
+private bool is_maxima_vx(^Engine E, VxId v):
+    return vx(E, v).flags & VF_LOCAL_MAX != 0
+
+// `IsMaxima(Active)`
+private bool is_maxima(^Engine E, AeId e):
+    return is_maxima_vx(E, ae(E, e).vertex_top)
+
+// `GetCurrYMaximaVertex_Open`
+private VxId get_curr_y_maxima_vertex_open(^Engine E, AeId e):
+    VxId result = ae(E, e).vertex_top
+    if ae(E, e).wind_dx > 0:
+        for vx(E, vx(E, result).next).pt.y == vx(E, result).pt.y && vx(E, result).flags & (VF_OPEN_END | VF_LOCAL_MAX) == 0:
+            result = vx(E, result).next
+    else:
+        for vx(E, vx(E, result).prev).pt.y == vx(E, result).pt.y && vx(E, result).flags & (VF_OPEN_END | VF_LOCAL_MAX) == 0:
+            result = vx(E, result).prev
+    if !is_maxima_vx(E, result):
+        result = NO_VX // not a maxima
+    return result
+
+// `GetCurrYMaximaVertex`
+private VxId get_curr_y_maxima_vertex(^Engine E, AeId e):
+    VxId result = ae(E, e).vertex_top
+    if ae(E, e).wind_dx > 0:
+        for vx(E, vx(E, result).next).pt.y == vx(E, result).pt.y:
+            result = vx(E, result).next
+    else:
+        for vx(E, vx(E, result).prev).pt.y == vx(E, result).pt.y:
+            result = vx(E, result).prev
+    if !is_maxima_vx(E, result):
+        result = NO_VX // not a maxima
+    return result
+
+// `GetMaximaPair`
+private AeId get_maxima_pair(^Engine E, AeId e):
+    AeId e2 = ae(E, e).next_in_ael
+    for e2 != NO_AE:
+        if ae(E, e2).vertex_top == ae(E, e).vertex_top:
+            return e2 // Found!
+        e2 = ae(E, e2).next_in_ael
+    return NO_AE
+
+// `IsJoined`
+private bool is_joined(^Engine E, AeId e):
+    return ae(E, e).join_with != JW_NONE
+
+// ── winding counts ──────────────────────────────────────────────────────────
+
+// `IsContributingClosed`
+private bool is_contributing_closed(^Engine E, AeId e):
+    ^Active a = ae(E, e)
+    FillRule fr = E.fillrule
+    if fr == FillRule.NonZero:
+        if abs32(a.wind_cnt) != 1:
+            return false
+    else if fr == FillRule.Positive:
+        if a.wind_cnt != 1:
+            return false
+    else if fr == FillRule.Negative:
+        if a.wind_cnt != 0 - 1:
+            return false
+
+    ClipType ct = E.cliptype
+    if ct == ClipType.Intersection:
+        if fr == FillRule.Positive:
+            return a.wind_cnt2 > 0
+        if fr == FillRule.Negative:
+            return a.wind_cnt2 < 0
+        return a.wind_cnt2 != 0
+    if ct == ClipType.Union:
+        if fr == FillRule.Positive:
+            return a.wind_cnt2 <= 0
+        if fr == FillRule.Negative:
+            return a.wind_cnt2 >= 0
+        return a.wind_cnt2 == 0
+    if ct == ClipType.Difference:
+        bool result = a.wind_cnt2 == 0
+        if fr == FillRule.Positive:
+            result = a.wind_cnt2 <= 0
+        else if fr == FillRule.Negative:
+            result = a.wind_cnt2 >= 0
+        if poly_type(E, e) == PT_SUBJECT:
+            return result
+        return !result
+    if ct == ClipType.Xor:
+        return true
+    return false // NoClip, and "we should never get here"
+
+// `IsContributingOpen`
+private bool is_contributing_open(^Engine E, AeId e):
+    ^Active a = ae(E, e)
+    bool is_in_clip = a.wind_cnt2 != 0
+    bool is_in_subj = a.wind_cnt != 0
+    if E.fillrule == FillRule.Positive:
+        is_in_clip = a.wind_cnt2 > 0
+        is_in_subj = a.wind_cnt > 0
+    else if E.fillrule == FillRule.Negative:
+        is_in_clip = a.wind_cnt2 < 0
+        is_in_subj = a.wind_cnt < 0
+    if E.cliptype == ClipType.Intersection:
+        return is_in_clip
+    if E.cliptype == ClipType.Union:
+        return !is_in_subj && !is_in_clip
+    return !is_in_clip
+
+// `SetWindCountForClosedPathEdge`: an edge's wind_cnt is the higher of the counts of the
+// two regions it separates; wind_cnt2 is the count of the other polytype.
+private void set_wind_count_for_closed_path_edge(^Engine E, AeId e):
+    ^Active a = ae(E, e)
+    AeId e2 = a.prev_in_ael
+    // find the nearest closed path edge of the same PolyType in AEL (heading left)
+    u8 pt = poly_type(E, e)
+    for e2 != NO_AE && (poly_type(E, e2) != pt || is_open_ae(E, e2)):
+        e2 = ae(E, e2).prev_in_ael
+
+    if e2 == NO_AE:
+        a.wind_cnt = a.wind_dx
+        e2 = E.actives
+    else if E.fillrule == FillRule.EvenOdd:
+        a.wind_cnt = a.wind_dx
+        a.wind_cnt2 = ae(E, e2).wind_cnt2
+        e2 = ae(E, e2).next_in_ael
+    else:
+        // NonZero, positive, or negative filling here ...
+        // if e's WindCnt is in the SAME direction as its WindDx, then polygon
+        // filling will be on the right of 'e'.
+        ^Active b = ae(E, e2)
+        if b.wind_cnt * b.wind_dx < 0:
+            // opposite directions so 'e' is outside 'e2' ...
+            if abs32(b.wind_cnt) > 1:
+                // outside prev poly but still inside another.
+                if b.wind_dx * a.wind_dx < 0:
+                    // reversing direction so use the same WC
+                    a.wind_cnt = b.wind_cnt
+                else:
+                    // otherwise keep 'reducing' the WC by 1 (ie towards 0) ...
+                    a.wind_cnt = b.wind_cnt + a.wind_dx
+            else:
+                // now outside all polys of same polytype so set own WC ...
+                a.wind_cnt = 1 if is_open_ae(E, e) else a.wind_dx
+        else:
+            // 'e' must be inside 'e2'
+            if b.wind_dx * a.wind_dx < 0:
+                // reversing direction so use the same WC
+                a.wind_cnt = b.wind_cnt
+            else:
+                // otherwise keep 'increasing' the WC by 1 (ie away from 0) ...
+                a.wind_cnt = b.wind_cnt + a.wind_dx
+        a.wind_cnt2 = b.wind_cnt2
+        e2 = b.next_in_ael // ie get ready to calc WindCnt2
+
+    // update wind_cnt2 ...
+    if E.fillrule == FillRule.EvenOdd:
+        for e2 != e:
+            if poly_type(E, e2) != pt && !is_open_ae(E, e2):
+                a.wind_cnt2 = 1 if a.wind_cnt2 == 0 else 0
+            e2 = ae(E, e2).next_in_ael
+    else:
+        for e2 != e:
+            if poly_type(E, e2) != pt && !is_open_ae(E, e2):
+                a.wind_cnt2 += ae(E, e2).wind_dx
+            e2 = ae(E, e2).next_in_ael
+
+// `SetWindCountForOpenPathEdge`
+private void set_wind_count_for_open_path_edge(^Engine E, AeId e):
+    ^Active a = ae(E, e)
+    AeId e2 = E.actives
+    if E.fillrule == FillRule.EvenOdd:
+        i32 cnt1 = 0
+        i32 cnt2 = 0
+        for e2 != e:
+            if poly_type(E, e2) == PT_CLIP:
+                cnt2 += 1
+            else if !is_open_ae(E, e2):
+                cnt1 += 1
+            e2 = ae(E, e2).next_in_ael
+        a.wind_cnt = 1 if is_odd(cnt1) else 0
+        a.wind_cnt2 = 1 if is_odd(cnt2) else 0
+    else:
+        for e2 != e:
+            if poly_type(E, e2) == PT_CLIP:
+                a.wind_cnt2 += ae(E, e2).wind_dx
+            else if !is_open_ae(E, e2):
+                a.wind_cnt += ae(E, e2).wind_dx
+            e2 = ae(E, e2).next_in_ael
+
+// ── the AEL ─────────────────────────────────────────────────────────────────
+
+// `IsValidAelOrder`: whether `newcomer` belongs to the right of `resident`.
+private bool is_valid_ael_order(^Engine E, AeId resident, AeId newcomer):
+    ^Active r = ae(E, resident)
+    ^Active n = ae(E, newcomer)
+    if n.curr_x != r.curr_x:
+        return n.curr_x > r.curr_x
+
+    // get the turning direction  a1.top, a2.bot, a2.top
+    i32 i = cross_product_sign(r.top, n.bot, n.top)
+    if i != 0:
+        return i < 0
+
+    // edges must be collinear to get here
+    // for starting open paths, place them according to
+    // the direction they're about to turn
+    if !is_maxima(E, resident) && r.top.y > n.top.y:
+        return cross_product_sign(n.bot, r.top, vx(E, next_vertex(E, resident)).pt) <= 0
+    else if !is_maxima(E, newcomer) && n.top.y > r.top.y:
+        return cross_product_sign(n.bot, n.top, vx(E, next_vertex(E, newcomer)).pt) >= 0
+
+    i64 y = n.bot.y
+    bool newcomer_is_left = n.is_left_bound
+
+    if r.bot.y != y || vx(E, lmin(E, r.local_min).vertex).pt.y != y:
+        return n.is_left_bound
+    // resident must also have just been inserted
+    else if r.is_left_bound != newcomer_is_left:
+        return newcomer_is_left
+    else if is_collinear(vx(E, prev_prev_vertex(E, resident)).pt, r.bot, r.top):
+        return true
+    // compare turning direction of the alternate bound
+    return (cross_product_sign(vx(E, prev_prev_vertex(E, resident)).pt, n.bot, vx(E, prev_prev_vertex(E, newcomer)).pt) > 0) == newcomer_is_left
+
+// `InsertLeftEdge`
+private void insert_left_edge(^Engine E, AeId e):
+    if E.actives == NO_AE:
+        ae(E, e)^.prev_in_ael = NO_AE
+        ae(E, e)^.next_in_ael = NO_AE
+        E.actives = e
+    else if !is_valid_ael_order(E, E.actives, e):
+        ae(E, e)^.prev_in_ael = NO_AE
+        ae(E, e)^.next_in_ael = E.actives
+        ae(E, E.actives)^.prev_in_ael = e
+        E.actives = e
+    else:
+        AeId e2 = E.actives
+        // `while (e2->next_in_ael && IsValidAelOrder(*e2->next_in_ael, e))`, with
+        // IsValidAelOrder's first test (different curr_x, by far the commonest) made
+        // here, so the call is only paid on a tie.
+        i64 cx = ae(E, e).curr_x
+        for:
+            AeId nx = ae(E, e2).next_in_ael
+            if nx == NO_AE:
+                break
+            i64 rx = ae(E, nx).curr_x
+            if rx != cx:
+                if !(cx > rx):
+                    break
+            else if !is_valid_ael_order(E, nx, e):
+                break
+            e2 = nx
+        if ae(E, e2).join_with == JW_RIGHT:
+            e2 = ae(E, e2).next_in_ael
+        if e2 == NO_AE:
+            return // should never happen
+        ae(E, e)^.next_in_ael = ae(E, e2).next_in_ael
+        if ae(E, e2).next_in_ael != NO_AE:
+            ae(E, ae(E, e2).next_in_ael)^.prev_in_ael = e
+        ae(E, e)^.prev_in_ael = e2
+        ae(E, e2)^.next_in_ael = e
+
+// `InsertRightEdge`
+private void insert_right_edge(^Engine E, AeId e, AeId e2):
+    ae(E, e2)^.next_in_ael = ae(E, e).next_in_ael
+    if ae(E, e).next_in_ael != NO_AE:
+        ae(E, ae(E, e).next_in_ael)^.prev_in_ael = e2
+    ae(E, e2)^.prev_in_ael = e
+    ae(E, e)^.next_in_ael = e2
+
+// A new Active in the (reserved) pool, zeroed: every link null.
+private AeId new_active(^Engine E):
+    Active a
+    // the pool was reserved for every bound; growing it would move held pointers
+    if E.n_ae == #cap(E.ae_pool) || !id_room(E.n_ae) || !put(&E.ae_pool, &E.n_ae, a):
+        set_oom(E)
+        return NO_AE
+    return AeId(i32(E.n_ae - 1))
+
+// `InsertLocalMinimaIntoAEL`: starts the bounds of every local minimum at `bot_y`.
+// insert_local_minima_into_ael at Plain (generated from the template `insert_local_minima_into_ael`)
+private void insert_local_minima_into_ael_plain(^Engine E, Plain lane, i64 bot_y):
+    // Add any local minima (if any) at BotY ...
+    // nb: horizontal local minima edges should contain locMin.vertex.prev
+    for:
+        (bool got, i32 lm) = pop_local_minima(E, bot_y)
+        if !got:
+            break
+        VxId lmv = lmin(E, lm).vertex
+        AeId left_bound = NO_AE
+        AeId right_bound = NO_AE
+        if vx(E, lmv).flags & VF_OPEN_START == 0:
+            left_bound = new_active(E)
+            if left_bound == NO_AE:
+                return
+            ^Active lb = ae(E, left_bound)
+            lb.bot = vx(E, lmv).pt
+            set_abv_plain(E, lane, left_bound, lmv)
+            lb.curr_x = lb.bot.x
+            lb.wind_dx = 0 - 1
+            lb.vertex_top = vx(E, lmv).prev // ie descending
+            lb.top = vx(E, lb.vertex_top).pt
+            lb.local_min = lm
+            set_dx(E, left_bound)
+
+        if vx(E, lmv).flags & VF_OPEN_END == 0:
+            right_bound = new_active(E)
+            if right_bound == NO_AE:
+                return
+            ^Active rb = ae(E, right_bound)
+            rb.bot = vx(E, lmv).pt
+            set_abv_plain(E, lane, right_bound, lmv)
+            rb.curr_x = rb.bot.x
+            rb.wind_dx = 1
+            rb.vertex_top = vx(E, lmv).next // ie ascending
+            rb.top = vx(E, rb.vertex_top).pt
+            rb.local_min = lm
+            set_dx(E, right_bound)
+
+        // Currently LeftB is just the descending bound and RightB is the ascending.
+        // Now if the LeftB isn't on the left of RightB then we need swap them.
+        if left_bound != NO_AE && right_bound != NO_AE:
+            if is_horizontal(E, left_bound):
+                if is_heading_right_horz(E, left_bound):
+                    AeId t = left_bound
+                    left_bound = right_bound
+                    right_bound = t
+            else if is_horizontal(E, right_bound):
+                if is_heading_left_horz(E, right_bound):
+                    AeId t = left_bound
+                    left_bound = right_bound
+                    right_bound = t
+            else if ae(E, left_bound).dx < ae(E, right_bound).dx:
+                AeId t = left_bound
+                left_bound = right_bound
+                right_bound = t
+        else if left_bound == NO_AE:
+            left_bound = right_bound
+            right_bound = NO_AE
+
+        bool contributing = false
+        ae(E, left_bound)^.is_left_bound = true
+        insert_left_edge(E, left_bound)
+
+        if is_open_ae(E, left_bound):
+            set_wind_count_for_open_path_edge(E, left_bound)
+            contributing = is_contributing_open(E, left_bound)
+        else:
+            set_wind_count_for_closed_path_edge(E, left_bound)
+            contributing = is_contributing_closed(E, left_bound)
+
+        if right_bound != NO_AE:
+            ae(E, right_bound)^.is_left_bound = false
+            ae(E, right_bound)^.wind_cnt = ae(E, left_bound).wind_cnt
+            ae(E, right_bound)^.wind_cnt2 = ae(E, left_bound).wind_cnt2
+            insert_right_edge(E, left_bound, right_bound)
+            if contributing:
+                _ = add_local_min_poly_plain(E, lane, left_bound, right_bound, ae(E, left_bound).bot, abv_plain(E, lane, left_bound), true)
+                if !is_horizontal(E, left_bound):
+                    check_join_left_plain(E, lane, left_bound, ae(E, left_bound).bot, abv_plain(E, lane, left_bound), false)
+
+            for ae(E, right_bound).next_in_ael != NO_AE && is_valid_ael_order(E, ae(E, right_bound).next_in_ael, right_bound):
+                intersect_edges_plain(E, lane, right_bound, ae(E, right_bound).next_in_ael, ae(E, right_bound).bot, abv_plain(E, lane, right_bound))
+                swap_positions_in_ael(E, right_bound, ae(E, right_bound).next_in_ael)
+
+            if is_horizontal(E, right_bound):
+                push_horz(E, right_bound)
+            else:
+                check_join_right_plain(E, lane, right_bound, ae(E, right_bound).bot, abv_plain(E, lane, right_bound), false)
+                insert_scanline(E, ae(E, right_bound).top.y)
+        else if contributing:
+            _ = start_open_path_plain(E, lane, left_bound, ae(E, left_bound).bot, abv_plain(E, lane, left_bound))
+
+        if is_horizontal(E, left_bound):
+            push_horz(E, left_bound)
+        else:
+            insert_scanline(E, ae(E, left_bound).top.y)
+
+// insert_local_minima_into_ael at ZOn (generated from the template `insert_local_minima_into_ael`)
+private void insert_local_minima_into_ael_zon(^Engine E, ZOn lane, i64 bot_y):
+    // Add any local minima (if any) at BotY ...
+    // nb: horizontal local minima edges should contain locMin.vertex.prev
+    for:
+        (bool got, i32 lm) = pop_local_minima(E, bot_y)
+        if !got:
+            break
+        VxId lmv = lmin(E, lm).vertex
+        AeId left_bound = NO_AE
+        AeId right_bound = NO_AE
+        if vx(E, lmv).flags & VF_OPEN_START == 0:
+            left_bound = new_active(E)
+            if left_bound == NO_AE:
+                return
+            ^Active lb = ae(E, left_bound)
+            lb.bot = vx(E, lmv).pt
+            set_abv_zon(E, lane, left_bound, lmv)
+            lb.curr_x = lb.bot.x
+            lb.wind_dx = 0 - 1
+            lb.vertex_top = vx(E, lmv).prev // ie descending
+            lb.top = vx(E, lb.vertex_top).pt
+            lb.local_min = lm
+            set_dx(E, left_bound)
+
+        if vx(E, lmv).flags & VF_OPEN_END == 0:
+            right_bound = new_active(E)
+            if right_bound == NO_AE:
+                return
+            ^Active rb = ae(E, right_bound)
+            rb.bot = vx(E, lmv).pt
+            set_abv_zon(E, lane, right_bound, lmv)
+            rb.curr_x = rb.bot.x
+            rb.wind_dx = 1
+            rb.vertex_top = vx(E, lmv).next // ie ascending
+            rb.top = vx(E, rb.vertex_top).pt
+            rb.local_min = lm
+            set_dx(E, right_bound)
+
+        // Currently LeftB is just the descending bound and RightB is the ascending.
+        // Now if the LeftB isn't on the left of RightB then we need swap them.
+        if left_bound != NO_AE && right_bound != NO_AE:
+            if is_horizontal(E, left_bound):
+                if is_heading_right_horz(E, left_bound):
+                    AeId t = left_bound
+                    left_bound = right_bound
+                    right_bound = t
+            else if is_horizontal(E, right_bound):
+                if is_heading_left_horz(E, right_bound):
+                    AeId t = left_bound
+                    left_bound = right_bound
+                    right_bound = t
+            else if ae(E, left_bound).dx < ae(E, right_bound).dx:
+                AeId t = left_bound
+                left_bound = right_bound
+                right_bound = t
+        else if left_bound == NO_AE:
+            left_bound = right_bound
+            right_bound = NO_AE
+
+        bool contributing = false
+        ae(E, left_bound)^.is_left_bound = true
+        insert_left_edge(E, left_bound)
+
+        if is_open_ae(E, left_bound):
+            set_wind_count_for_open_path_edge(E, left_bound)
+            contributing = is_contributing_open(E, left_bound)
+        else:
+            set_wind_count_for_closed_path_edge(E, left_bound)
+            contributing = is_contributing_closed(E, left_bound)
+
+        if right_bound != NO_AE:
+            ae(E, right_bound)^.is_left_bound = false
+            ae(E, right_bound)^.wind_cnt = ae(E, left_bound).wind_cnt
+            ae(E, right_bound)^.wind_cnt2 = ae(E, left_bound).wind_cnt2
+            insert_right_edge(E, left_bound, right_bound)
+            if contributing:
+                _ = add_local_min_poly_zon(E, lane, left_bound, right_bound, ae(E, left_bound).bot, abv_zon(E, lane, left_bound), true)
+                if !is_horizontal(E, left_bound):
+                    check_join_left_zon(E, lane, left_bound, ae(E, left_bound).bot, abv_zon(E, lane, left_bound), false)
+
+            for ae(E, right_bound).next_in_ael != NO_AE && is_valid_ael_order(E, ae(E, right_bound).next_in_ael, right_bound):
+                intersect_edges_zon(E, lane, right_bound, ae(E, right_bound).next_in_ael, ae(E, right_bound).bot, abv_zon(E, lane, right_bound))
+                swap_positions_in_ael(E, right_bound, ae(E, right_bound).next_in_ael)
+
+            if is_horizontal(E, right_bound):
+                push_horz(E, right_bound)
+            else:
+                check_join_right_zon(E, lane, right_bound, ae(E, right_bound).bot, abv_zon(E, lane, right_bound), false)
+                insert_scanline(E, ae(E, right_bound).top.y)
+        else if contributing:
+            _ = start_open_path_zon(E, lane, left_bound, ae(E, left_bound).bot, abv_zon(E, lane, left_bound))
+
+        if is_horizontal(E, left_bound):
+            push_horz(E, left_bound)
+        else:
+            insert_scanline(E, ae(E, left_bound).top.y)
+
+// `PushHorz`
+private void push_horz(^Engine E, AeId e):
+    ae(E, e)^.next_in_sel = E.sel
+    E.sel = e
+
+// `PopHorz`
+private AeId pop_horz(^Engine E):
+    AeId e = E.sel
+    if e != NO_AE:
+        E.sel = ae(E, e).next_in_sel
+    return e
+
+// `TrimHorz`: advances a horizontal over collinear horizontal vertices (always over
+// 180° spikes).
+private void trim_horz(^Engine E, AeId horz_edge, bool preserve_collinear):
+    ^Active h = ae(E, horz_edge)
+    bool was_trimmed = false
+    Point64 pt = vx(E, next_vertex(E, horz_edge)).pt
+    for pt.y == h.top.y:
+        // always trim 180 deg. spikes (in closed paths)
+        // but otherwise break if preserveCollinear = true
+        if preserve_collinear && ((pt.x < h.top.x) != (h.bot.x < h.top.x)):
+            break
+
+        h.vertex_top = next_vertex(E, horz_edge)
+        h.top = pt
+        was_trimmed = true
+        if is_maxima(E, horz_edge):
+            break
+        pt = vx(E, next_vertex(E, horz_edge)).pt
+
+    if was_trimmed:
+        set_dx(E, horz_edge) // +/-infinity
+
+// `UpdateEdgeIntoAEL`: moves an edge on to the next edge of its bound.
+// update_edge_into_ael at Plain (generated from the template `update_edge_into_ael`)
+private void update_edge_into_ael_plain(^Engine E, Plain lane, AeId e):
+    ^Active a = ae(E, e)
+    a.bot = a.top
+    set_abv_plain(E, lane, e, a.vertex_top)
+    a.vertex_top = next_vertex(E, e)
+    a.top = vx(E, a.vertex_top).pt
+    a.curr_x = a.bot.x
+    set_dx(E, e)
+
+    if is_joined(E, e):
+        split_plain(E, lane, e, a.bot, abv_plain(E, lane, e))
+
+    if is_horizontal(E, e):
+        if !is_open_ae(E, e):
+            trim_horz(E, e, E.preserve_collinear)
+        return
+
+    insert_scanline(E, a.top.y)
+    check_join_left_plain(E, lane, e, a.bot, abv_plain(E, lane, e), false)
+    check_join_right_plain(E, lane, e, a.bot, abv_plain(E, lane, e), true) // (#500)
+
+// update_edge_into_ael at ZOn (generated from the template `update_edge_into_ael`)
+private void update_edge_into_ael_zon(^Engine E, ZOn lane, AeId e):
+    ^Active a = ae(E, e)
+    a.bot = a.top
+    set_abv_zon(E, lane, e, a.vertex_top)
+    a.vertex_top = next_vertex(E, e)
+    a.top = vx(E, a.vertex_top).pt
+    a.curr_x = a.bot.x
+    set_dx(E, e)
+
+    if is_joined(E, e):
+        split_zon(E, lane, e, a.bot, abv_zon(E, lane, e))
+
+    if is_horizontal(E, e):
+        if !is_open_ae(E, e):
+            trim_horz(E, e, E.preserve_collinear)
+        return
+
+    insert_scanline(E, a.top.y)
+    check_join_left_zon(E, lane, e, a.bot, abv_zon(E, lane, e), false)
+    check_join_right_zon(E, lane, e, a.bot, abv_zon(E, lane, e), true) // (#500)
+
+// `FindEdgeWithMatchingLocMin`
+private AeId find_edge_with_matching_loc_min(^Engine E, AeId e):
+    AeId result = ae(E, e).next_in_ael
+    for result != NO_AE:
+        if ae(E, result).local_min == ae(E, e).local_min:
+            return result
+        else if !is_horizontal(E, result) && ae(E, e).bot != ae(E, result).bot:
+            result = NO_AE
+        else:
+            result = ae(E, result).next_in_ael
+    result = ae(E, e).prev_in_ael
+    for result != NO_AE:
+        if ae(E, result).local_min == ae(E, e).local_min:
+            return result
+        else if !is_horizontal(E, result) && ae(E, e).bot != ae(E, result).bot:
+            return NO_AE
+        else:
+            result = ae(E, result).prev_in_ael
+    return result
+
+// ── intersections ───────────────────────────────────────────────────────────
+
+// `IntersectEdges`: e1 and e2 cross at pt: update their winding counts, and start,
+// extend, join or close output as the fill rule and clip type say.
+// `z` is pt's z source (the Z lane: the vertex whose z pt carries, NO_VX for 0); the
+// output points it makes get that z, and then SetZ where upstream calls it (`set_z`:
+// only with a callback installed).
+// intersect_edges at Plain (generated from the template `intersect_edges`)
+private void intersect_edges_plain(^Engine E, Plain lane, AeId e1, AeId e2, Point64 pt, VxId z):
+    ^Active a1 = ae(E, e1)
+    ^Active a2 = ae(E, e2)
+    // MANAGE OPEN PATH INTERSECTIONS SEPARATELY ...
+    if E.has_open_paths && (is_open_ae(E, e1) || is_open_ae(E, e2)):
+        if is_open_ae(E, e1) && is_open_ae(E, e2):
+            return
+        AeId edge_o = e2
+        AeId edge_c = e1
+        if is_open_ae(E, e1):
+            edge_o = e1
+            edge_c = e2
+        ^Active eo = ae(E, edge_o)
+        ^Active ec = ae(E, edge_c)
+        if is_joined(E, edge_c):
+            split_plain(E, lane, edge_c, pt, z) // needed for safety
+
+        if abs32(ec.wind_cnt) != 1:
+            return
+        if E.cliptype == ClipType.Union:
+            if !is_hot(E, edge_c):
+                return
+        else if lmin(E, ec.local_min).polytype == PT_SUBJECT:
+            return
+
+        if E.fillrule == FillRule.Positive:
+            if ec.wind_cnt != 1:
+                return
+        else if E.fillrule == FillRule.Negative:
+            if ec.wind_cnt != 0 - 1:
+                return
+        else if abs32(ec.wind_cnt) != 1:
+            return
+
+        // toggle contribution ...
+        OpId result_op = NO_OP
+        if is_hot(E, edge_o):
+            result_op = add_out_pt_plain(E, lane, edge_o, pt, z)
+            if is_front(E, edge_o):
+                orc(E, eo.outrec)^.front_edge = NO_AE
+            else:
+                orc(E, eo.outrec)^.back_edge = NO_AE
+            eo.outrec = NO_OR
+        // horizontal edges can pass under open paths at a LocMins
+        else if pt == vx(E, lmin(E, eo.local_min).vertex).pt && !is_open_end_vx(E, lmin(E, eo.local_min).vertex):
+            // find the other side of the LocMin and
+            // if it's 'hot' join up with it ...
+            AeId e3 = find_edge_with_matching_loc_min(E, edge_o)
+            if e3 != NO_AE && is_hot(E, e3):
+                eo.outrec = ae(E, e3).outrec
+                if eo.wind_dx > 0:
+                    set_sides(E, ae(E, e3).outrec, edge_o, e3)
+                else:
+                    set_sides(E, ae(E, e3).outrec, e3, edge_o)
+                return
+            else:
+                result_op = start_open_path_plain(E, lane, edge_o, pt, z)
+        else:
+            result_op = start_open_path_plain(E, lane, edge_o, pt, z)
+        set_z_plain(E, lane, edge_o, edge_c, result_op)
+        return
+    // end of an open path intersection
+
+    // MANAGING CLOSED PATHS FROM HERE ON
+
+    if is_joined(E, e1):
+        split_plain(E, lane, e1, pt, z)
+    if is_joined(E, e2):
+        split_plain(E, lane, e2, pt, z)
+
+    // UPDATE WINDING COUNTS...
+
+    i32 old_e1_windcnt = 0
+    i32 old_e2_windcnt = 0
+    if lmin(E, a1.local_min).polytype == lmin(E, a2.local_min).polytype:
+        if E.fillrule == FillRule.EvenOdd:
+            old_e1_windcnt = a1.wind_cnt
+            a1.wind_cnt = a2.wind_cnt
+            a2.wind_cnt = old_e1_windcnt
+        else:
+            if a1.wind_cnt + a2.wind_dx == 0:
+                a1.wind_cnt = 0 - a1.wind_cnt
+            else:
+                a1.wind_cnt += a2.wind_dx
+            if a2.wind_cnt - a1.wind_dx == 0:
+                a2.wind_cnt = 0 - a2.wind_cnt
+            else:
+                a2.wind_cnt -= a1.wind_dx
+    else:
+        if E.fillrule != FillRule.EvenOdd:
+            a1.wind_cnt2 += a2.wind_dx
+            a2.wind_cnt2 -= a1.wind_dx
+        else:
+            a1.wind_cnt2 = 1 if a1.wind_cnt2 == 0 else 0
+            a2.wind_cnt2 = 1 if a2.wind_cnt2 == 0 else 0
+
+    if E.fillrule == FillRule.EvenOdd || E.fillrule == FillRule.NonZero:
+        old_e1_windcnt = abs32(a1.wind_cnt)
+        old_e2_windcnt = abs32(a2.wind_cnt)
+    else if E.fillrule == FillRule.Positive:
+        old_e1_windcnt = a1.wind_cnt
+        old_e2_windcnt = a2.wind_cnt
+    else:
+        old_e1_windcnt = 0 - a1.wind_cnt
+        old_e2_windcnt = 0 - a2.wind_cnt
+
+    bool e1_windcnt_in_01 = old_e1_windcnt == 0 || old_e1_windcnt == 1
+    bool e2_windcnt_in_01 = old_e2_windcnt == 0 || old_e2_windcnt == 1
+
+    if (!is_hot(E, e1) && !e1_windcnt_in_01) || (!is_hot(E, e2) && !e2_windcnt_in_01):
+        return
+
+    // NOW PROCESS THE INTERSECTION ...
+    // if both edges are 'hot' ...
+    if is_hot(E, e1) && is_hot(E, e2):
+        if (old_e1_windcnt != 0 && old_e1_windcnt != 1) || (old_e2_windcnt != 0 && old_e2_windcnt != 1) || (lmin(E, a1.local_min).polytype != lmin(E, a2.local_min).polytype && E.cliptype != ClipType.Xor):
+            OpId result_op = add_local_max_poly_plain(E, lane, e1, e2, pt, z)
+            set_z_plain(E, lane, e1, e2, result_op)
+        else if is_front(E, e1) || a1.outrec == a2.outrec:
+            // this 'else if' condition isn't strictly needed but
+            // it's sensible to split polygons that only touch at
+            // a common vertex (not at common edges).
+            OpId result_op = add_local_max_poly_plain(E, lane, e1, e2, pt, z)
+            OpId op2 = add_local_min_poly_plain(E, lane, e1, e2, pt, z, false)
+            set_z_plain(E, lane, e1, e2, result_op)
+            set_z_plain(E, lane, e1, e2, op2)
+        else:
+            OpId result_op = add_out_pt_plain(E, lane, e1, pt, z)
+            OpId op2 = add_out_pt_plain(E, lane, e2, pt, z)
+            set_z_plain(E, lane, e1, e2, result_op)
+            set_z_plain(E, lane, e1, e2, op2)
+            swap_outrecs(E, e1, e2)
+    else if is_hot(E, e1):
+        OpId result_op = add_out_pt_plain(E, lane, e1, pt, z)
+        set_z_plain(E, lane, e1, e2, result_op)
+        swap_outrecs(E, e1, e2)
+    else if is_hot(E, e2):
+        OpId result_op = add_out_pt_plain(E, lane, e2, pt, z)
+        set_z_plain(E, lane, e1, e2, result_op)
+        swap_outrecs(E, e1, e2)
+    else:
+        i64 e1_wc2 = 0
+        i64 e2_wc2 = 0
+        if E.fillrule == FillRule.EvenOdd || E.fillrule == FillRule.NonZero:
+            e1_wc2 = i64(abs32(a1.wind_cnt2))
+            e2_wc2 = i64(abs32(a2.wind_cnt2))
+        else if E.fillrule == FillRule.Positive:
+            e1_wc2 = i64(a1.wind_cnt2)
+            e2_wc2 = i64(a2.wind_cnt2)
+        else:
+            e1_wc2 = 0 - i64(a1.wind_cnt2)
+            e2_wc2 = 0 - i64(a2.wind_cnt2)
+
+        if !is_same_poly_type(E, e1, e2):
+            OpId result_op = add_local_min_poly_plain(E, lane, e1, e2, pt, z, false)
+            set_z_plain(E, lane, e1, e2, result_op)
+        else if old_e1_windcnt == 1 && old_e2_windcnt == 1:
+            OpId result_op = NO_OP
+            if E.cliptype == ClipType.Union:
+                if e1_wc2 <= 0 && e2_wc2 <= 0:
+                    result_op = add_local_min_poly_plain(E, lane, e1, e2, pt, z, false)
+            else if E.cliptype == ClipType.Difference:
+                if (poly_type(E, e1) == PT_CLIP && e1_wc2 > 0 && e2_wc2 > 0) || (poly_type(E, e1) == PT_SUBJECT && e1_wc2 <= 0 && e2_wc2 <= 0):
+                    result_op = add_local_min_poly_plain(E, lane, e1, e2, pt, z, false)
+            else if E.cliptype == ClipType.Xor:
+                result_op = add_local_min_poly_plain(E, lane, e1, e2, pt, z, false)
+            else:
+                if e1_wc2 > 0 && e2_wc2 > 0:
+                    result_op = add_local_min_poly_plain(E, lane, e1, e2, pt, z, false)
+            set_z_plain(E, lane, e1, e2, result_op)
+
+// intersect_edges at ZOn (generated from the template `intersect_edges`)
+private void intersect_edges_zon(^Engine E, ZOn lane, AeId e1, AeId e2, Point64 pt, VxId z):
+    ^Active a1 = ae(E, e1)
+    ^Active a2 = ae(E, e2)
+    // MANAGE OPEN PATH INTERSECTIONS SEPARATELY ...
+    if E.has_open_paths && (is_open_ae(E, e1) || is_open_ae(E, e2)):
+        if is_open_ae(E, e1) && is_open_ae(E, e2):
+            return
+        AeId edge_o = e2
+        AeId edge_c = e1
+        if is_open_ae(E, e1):
+            edge_o = e1
+            edge_c = e2
+        ^Active eo = ae(E, edge_o)
+        ^Active ec = ae(E, edge_c)
+        if is_joined(E, edge_c):
+            split_zon(E, lane, edge_c, pt, z) // needed for safety
+
+        if abs32(ec.wind_cnt) != 1:
+            return
+        if E.cliptype == ClipType.Union:
+            if !is_hot(E, edge_c):
+                return
+        else if lmin(E, ec.local_min).polytype == PT_SUBJECT:
+            return
+
+        if E.fillrule == FillRule.Positive:
+            if ec.wind_cnt != 1:
+                return
+        else if E.fillrule == FillRule.Negative:
+            if ec.wind_cnt != 0 - 1:
+                return
+        else if abs32(ec.wind_cnt) != 1:
+            return
+
+        // toggle contribution ...
+        OpId result_op = NO_OP
+        if is_hot(E, edge_o):
+            result_op = add_out_pt_zon(E, lane, edge_o, pt, z)
+            if is_front(E, edge_o):
+                orc(E, eo.outrec)^.front_edge = NO_AE
+            else:
+                orc(E, eo.outrec)^.back_edge = NO_AE
+            eo.outrec = NO_OR
+        // horizontal edges can pass under open paths at a LocMins
+        else if pt == vx(E, lmin(E, eo.local_min).vertex).pt && !is_open_end_vx(E, lmin(E, eo.local_min).vertex):
+            // find the other side of the LocMin and
+            // if it's 'hot' join up with it ...
+            AeId e3 = find_edge_with_matching_loc_min(E, edge_o)
+            if e3 != NO_AE && is_hot(E, e3):
+                eo.outrec = ae(E, e3).outrec
+                if eo.wind_dx > 0:
+                    set_sides(E, ae(E, e3).outrec, edge_o, e3)
+                else:
+                    set_sides(E, ae(E, e3).outrec, e3, edge_o)
+                return
+            else:
+                result_op = start_open_path_zon(E, lane, edge_o, pt, z)
+        else:
+            result_op = start_open_path_zon(E, lane, edge_o, pt, z)
+        set_z_zon(E, lane, edge_o, edge_c, result_op)
+        return
+    // end of an open path intersection
+
+    // MANAGING CLOSED PATHS FROM HERE ON
+
+    if is_joined(E, e1):
+        split_zon(E, lane, e1, pt, z)
+    if is_joined(E, e2):
+        split_zon(E, lane, e2, pt, z)
+
+    // UPDATE WINDING COUNTS...
+
+    i32 old_e1_windcnt = 0
+    i32 old_e2_windcnt = 0
+    if lmin(E, a1.local_min).polytype == lmin(E, a2.local_min).polytype:
+        if E.fillrule == FillRule.EvenOdd:
+            old_e1_windcnt = a1.wind_cnt
+            a1.wind_cnt = a2.wind_cnt
+            a2.wind_cnt = old_e1_windcnt
+        else:
+            if a1.wind_cnt + a2.wind_dx == 0:
+                a1.wind_cnt = 0 - a1.wind_cnt
+            else:
+                a1.wind_cnt += a2.wind_dx
+            if a2.wind_cnt - a1.wind_dx == 0:
+                a2.wind_cnt = 0 - a2.wind_cnt
+            else:
+                a2.wind_cnt -= a1.wind_dx
+    else:
+        if E.fillrule != FillRule.EvenOdd:
+            a1.wind_cnt2 += a2.wind_dx
+            a2.wind_cnt2 -= a1.wind_dx
+        else:
+            a1.wind_cnt2 = 1 if a1.wind_cnt2 == 0 else 0
+            a2.wind_cnt2 = 1 if a2.wind_cnt2 == 0 else 0
+
+    if E.fillrule == FillRule.EvenOdd || E.fillrule == FillRule.NonZero:
+        old_e1_windcnt = abs32(a1.wind_cnt)
+        old_e2_windcnt = abs32(a2.wind_cnt)
+    else if E.fillrule == FillRule.Positive:
+        old_e1_windcnt = a1.wind_cnt
+        old_e2_windcnt = a2.wind_cnt
+    else:
+        old_e1_windcnt = 0 - a1.wind_cnt
+        old_e2_windcnt = 0 - a2.wind_cnt
+
+    bool e1_windcnt_in_01 = old_e1_windcnt == 0 || old_e1_windcnt == 1
+    bool e2_windcnt_in_01 = old_e2_windcnt == 0 || old_e2_windcnt == 1
+
+    if (!is_hot(E, e1) && !e1_windcnt_in_01) || (!is_hot(E, e2) && !e2_windcnt_in_01):
+        return
+
+    // NOW PROCESS THE INTERSECTION ...
+    // if both edges are 'hot' ...
+    if is_hot(E, e1) && is_hot(E, e2):
+        if (old_e1_windcnt != 0 && old_e1_windcnt != 1) || (old_e2_windcnt != 0 && old_e2_windcnt != 1) || (lmin(E, a1.local_min).polytype != lmin(E, a2.local_min).polytype && E.cliptype != ClipType.Xor):
+            OpId result_op = add_local_max_poly_zon(E, lane, e1, e2, pt, z)
+            set_z_zon(E, lane, e1, e2, result_op)
+        else if is_front(E, e1) || a1.outrec == a2.outrec:
+            // this 'else if' condition isn't strictly needed but
+            // it's sensible to split polygons that only touch at
+            // a common vertex (not at common edges).
+            OpId result_op = add_local_max_poly_zon(E, lane, e1, e2, pt, z)
+            OpId op2 = add_local_min_poly_zon(E, lane, e1, e2, pt, z, false)
+            set_z_zon(E, lane, e1, e2, result_op)
+            set_z_zon(E, lane, e1, e2, op2)
+        else:
+            OpId result_op = add_out_pt_zon(E, lane, e1, pt, z)
+            OpId op2 = add_out_pt_zon(E, lane, e2, pt, z)
+            set_z_zon(E, lane, e1, e2, result_op)
+            set_z_zon(E, lane, e1, e2, op2)
+            swap_outrecs(E, e1, e2)
+    else if is_hot(E, e1):
+        OpId result_op = add_out_pt_zon(E, lane, e1, pt, z)
+        set_z_zon(E, lane, e1, e2, result_op)
+        swap_outrecs(E, e1, e2)
+    else if is_hot(E, e2):
+        OpId result_op = add_out_pt_zon(E, lane, e2, pt, z)
+        set_z_zon(E, lane, e1, e2, result_op)
+        swap_outrecs(E, e1, e2)
+    else:
+        i64 e1_wc2 = 0
+        i64 e2_wc2 = 0
+        if E.fillrule == FillRule.EvenOdd || E.fillrule == FillRule.NonZero:
+            e1_wc2 = i64(abs32(a1.wind_cnt2))
+            e2_wc2 = i64(abs32(a2.wind_cnt2))
+        else if E.fillrule == FillRule.Positive:
+            e1_wc2 = i64(a1.wind_cnt2)
+            e2_wc2 = i64(a2.wind_cnt2)
+        else:
+            e1_wc2 = 0 - i64(a1.wind_cnt2)
+            e2_wc2 = 0 - i64(a2.wind_cnt2)
+
+        if !is_same_poly_type(E, e1, e2):
+            OpId result_op = add_local_min_poly_zon(E, lane, e1, e2, pt, z, false)
+            set_z_zon(E, lane, e1, e2, result_op)
+        else if old_e1_windcnt == 1 && old_e2_windcnt == 1:
+            OpId result_op = NO_OP
+            if E.cliptype == ClipType.Union:
+                if e1_wc2 <= 0 && e2_wc2 <= 0:
+                    result_op = add_local_min_poly_zon(E, lane, e1, e2, pt, z, false)
+            else if E.cliptype == ClipType.Difference:
+                if (poly_type(E, e1) == PT_CLIP && e1_wc2 > 0 && e2_wc2 > 0) || (poly_type(E, e1) == PT_SUBJECT && e1_wc2 <= 0 && e2_wc2 <= 0):
+                    result_op = add_local_min_poly_zon(E, lane, e1, e2, pt, z, false)
+            else if E.cliptype == ClipType.Xor:
+                result_op = add_local_min_poly_zon(E, lane, e1, e2, pt, z, false)
+            else:
+                if e1_wc2 > 0 && e2_wc2 > 0:
+                    result_op = add_local_min_poly_zon(E, lane, e1, e2, pt, z, false)
+            set_z_zon(E, lane, e1, e2, result_op)
+
+// `DeleteFromAEL` (the record stays in the pool, unlinked).
+private void delete_from_ael(^Engine E, AeId e):
+    AeId prev = ae(E, e).prev_in_ael
+    AeId next = ae(E, e).next_in_ael
+    if prev == NO_AE && next == NO_AE && e != E.actives:
+        return // already deleted
+    if prev != NO_AE:
+        ae(E, prev)^.next_in_ael = next
+    else:
+        E.actives = next
+    if next != NO_AE:
+        ae(E, next)^.prev_in_ael = prev
+    // upstream deletes the record here; unlink it so the test above still holds
+    ae(E, e)^.prev_in_ael = NO_AE
+    ae(E, e)^.next_in_ael = NO_AE
+
+// `AdjustCurrXAndCopyToSEL`
+private void adjust_curr_x_and_copy_to_sel(^Engine E, i64 top_y):
+    AeId e = E.actives
+    E.sel = e
+    for e != NO_AE:
+        ^Active a = ae(E, e)
+        a.prev_in_sel = a.prev_in_ael
+        a.next_in_sel = a.next_in_ael
+        a.jump = a.next_in_sel
+        // it is safe to ignore 'joined' edges here because
+        // if necessary they will be split in IntersectEdges()
+        a.curr_x = top_x(a, top_y)
+        e = a.next_in_ael
+
+// `ExecuteInternal`: the sweep, scanbeam by scanbeam. Answers `succeeded`.
+private @symbol(noinline) bool execute_internal(^Engine E, $ZL lane, ClipType ct, FillRule fillrule, bool use_polytrees):
+    if ZL == ZOn:
+        return execute_internal_zon(E, ZOn(0), ct, fillrule, use_polytrees)
+    return execute_internal_plain(E, Plain(0), ct, fillrule, use_polytrees)
+
+// execute_internal at Plain (generated from the template `execute_internal`)
+private @symbol(noinline) bool execute_internal_plain(^Engine E, Plain lane, ClipType ct, FillRule fillrule, bool use_polytrees):
+    E.cliptype = ct
+    E.fillrule = fillrule
+    E.using_polytree = use_polytrees
+    reset_plain(E, lane)
+    if ct == ClipType.NoClip:
+        return E.succeeded
+    (bool got, i64 y) = pop_scanline(E)
+    if !got:
+        return E.succeeded
+
+    for E.succeeded:
+        insert_local_minima_into_ael_plain(E, lane, y)
+        for:
+            AeId e = pop_horz(E)
+            if e == NO_AE:
+                break
+            do_horizontal_plain(E, lane, e)
+        if E.n_hsegs > 0:
+            convert_horz_segs_to_joins_plain(E, lane)
+            E.n_hsegs = 0
+        E.bot_y = y // bot_y_ == bottom of scanbeam
+        (bool more, i64 top) = pop_scanline(E)
+        if !more:
+            break // y new top of scanbeam
+        y = top
+        do_intersections_plain(E, lane, y)
+        if E.oom:
+            break // nothing more can be trusted after a dropped record
+        do_top_of_scanbeam_plain(E, lane, y)
+        for:
+            AeId e = pop_horz(E)
+            if e == NO_AE:
+                break
+            do_horizontal_plain(E, lane, e)
+    if E.succeeded:
+        process_horz_joins(E)
+    return E.succeeded
+
+// execute_internal at ZOn (generated from the template `execute_internal`)
+private @symbol(noinline) bool execute_internal_zon(^Engine E, ZOn lane, ClipType ct, FillRule fillrule, bool use_polytrees):
+    E.cliptype = ct
+    E.fillrule = fillrule
+    E.using_polytree = use_polytrees
+    reset_zon(E, lane)
+    if ct == ClipType.NoClip:
+        return E.succeeded
+    (bool got, i64 y) = pop_scanline(E)
+    if !got:
+        return E.succeeded
+
+    for E.succeeded:
+        insert_local_minima_into_ael_zon(E, lane, y)
+        for:
+            AeId e = pop_horz(E)
+            if e == NO_AE:
+                break
+            do_horizontal_zon(E, lane, e)
+        if E.n_hsegs > 0:
+            convert_horz_segs_to_joins_zon(E, lane)
+            E.n_hsegs = 0
+        E.bot_y = y // bot_y_ == bottom of scanbeam
+        (bool more, i64 top) = pop_scanline(E)
+        if !more:
+            break // y new top of scanbeam
+        y = top
+        do_intersections_zon(E, lane, y)
+        if E.oom:
+            break // nothing more can be trusted after a dropped record
+        do_top_of_scanbeam_zon(E, lane, y)
+        for:
+            AeId e = pop_horz(E)
+            if e == NO_AE:
+                break
+            do_horizontal_zon(E, lane, e)
+    if E.succeeded:
+        process_horz_joins(E)
+    return E.succeeded
+
+// `DoIntersections`
+// After an allocation failure the list may lack a node (`add_new_intersect_node` drops
+// what it cannot store), and a missing node would send `process_intersect_list`'s search
+// for an adjacent pair off the end of the list, so it is not
+// processed: the sweep stops at the end of this scanbeam anyway.
+// do_intersections at Plain (generated from the template `do_intersections`)
+private void do_intersections_plain(^Engine E, Plain lane, i64 top_y):
+    if build_intersect_list_plain(E, lane, top_y):
+        if !E.oom:
+            process_intersect_list_plain(E, lane)
+        E.n_inodes = 0
+
+// do_intersections at ZOn (generated from the template `do_intersections`)
+private void do_intersections_zon(^Engine E, ZOn lane, i64 top_y):
+    if build_intersect_list_zon(E, lane, top_y):
+        if !E.oom:
+            process_intersect_list_zon(E, lane)
+        E.n_inodes = 0
+
+// `AddNewIntersectNode`: where e1 and e2 cross in this scanbeam, pulled back into the
+// scanbeam when rounding put it outside.
+// add_new_intersect_node at Plain (generated from the template `add_new_intersect_node`)
+private void add_new_intersect_node_plain(^Engine E, Plain lane, AeId e1, AeId e2, i64 top_y):
+    ^Active a1 = ae(E, e1)
+    ^Active a2 = ae(E, e2)
+    (i32 how, Point64 ip) = line_intersect_how(a1.bot, a1.top, a2.bot, a2.top)
+    // the Z lane: an end of e1 whole (its z: the source is that vertex), else a
+    // computed point (z 0: no source)
+    _ = abv_plain(E, lane, e1) if how == LI_A else (a1.vertex_top if how == LI_B else NO_VX)
+    if how == LI_PARALLEL:
+        ip = (a1.curr_x, top_y) // parallel edges
+
+    // rounding errors can occasionally place the calculated intersection
+    // point either below or above the scanbeam, so check and correct ...
+    if ip.y > E.bot_y || ip.y < top_y:
+        f64 abs_dx1 = abs_f64(a1.dx)
+        f64 abs_dx2 = abs_f64(a2.dx)
+        // GetClosestPointOnSegment answers seg1 whole (its z) for a zero-length
+        // segment, else a new point (z 0)
+        if abs_dx1 > 100.0 && abs_dx2 > 100.0:
+            if abs_dx1 > abs_dx2:
+                ip = get_closest_point_on_segment(ip, a1.bot, a1.top)
+                _ = abv_plain(E, lane, e1) if a1.bot == a1.top else NO_VX
+            else:
+                ip = get_closest_point_on_segment(ip, a2.bot, a2.top)
+                _ = abv_plain(E, lane, e2) if a2.bot == a2.top else NO_VX
+        else if abs_dx1 > 100.0:
+            ip = get_closest_point_on_segment(ip, a1.bot, a1.top)
+            _ = abv_plain(E, lane, e1) if a1.bot == a1.top else NO_VX
+        else if abs_dx2 > 100.0:
+            ip = get_closest_point_on_segment(ip, a2.bot, a2.top)
+            _ = abv_plain(E, lane, e2) if a2.bot == a2.top else NO_VX
+        else:
+            if ip.y < top_y:
+                ip.y = top_y
+            else:
+                ip.y = E.bot_y
+            if abs_dx1 < abs_dx2:
+                ip.x = top_x(a1, ip.y)
+            else:
+                ip.x = top_x(a2, ip.y)
+    IntersectNode node = (ip, e1, e2)
+    if E.n_inodes < #len(E.inodes):
+        E.inodes[E.n_inodes] = node
+    else:
+        E.inodes = #append(E.inodes, node)
+    E.n_inodes += 1
+
+// add_new_intersect_node at ZOn (generated from the template `add_new_intersect_node`)
+private void add_new_intersect_node_zon(^Engine E, ZOn lane, AeId e1, AeId e2, i64 top_y):
+    ^Active a1 = ae(E, e1)
+    ^Active a2 = ae(E, e2)
+    (i32 how, Point64 ip) = line_intersect_how(a1.bot, a1.top, a2.bot, a2.top)
+    // the Z lane: an end of e1 whole (its z: the source is that vertex), else a
+    // computed point (z 0: no source)
+    VxId ipz = abv_zon(E, lane, e1) if how == LI_A else (a1.vertex_top if how == LI_B else NO_VX)
+    if how == LI_PARALLEL:
+        ip = (a1.curr_x, top_y) // parallel edges
+
+    // rounding errors can occasionally place the calculated intersection
+    // point either below or above the scanbeam, so check and correct ...
+    if ip.y > E.bot_y || ip.y < top_y:
+        f64 abs_dx1 = abs_f64(a1.dx)
+        f64 abs_dx2 = abs_f64(a2.dx)
+        // GetClosestPointOnSegment answers seg1 whole (its z) for a zero-length
+        // segment, else a new point (z 0)
+        if abs_dx1 > 100.0 && abs_dx2 > 100.0:
+            if abs_dx1 > abs_dx2:
+                ip = get_closest_point_on_segment(ip, a1.bot, a1.top)
+                ipz = abv_zon(E, lane, e1) if a1.bot == a1.top else NO_VX
+            else:
+                ip = get_closest_point_on_segment(ip, a2.bot, a2.top)
+                ipz = abv_zon(E, lane, e2) if a2.bot == a2.top else NO_VX
+        else if abs_dx1 > 100.0:
+            ip = get_closest_point_on_segment(ip, a1.bot, a1.top)
+            ipz = abv_zon(E, lane, e1) if a1.bot == a1.top else NO_VX
+        else if abs_dx2 > 100.0:
+            ip = get_closest_point_on_segment(ip, a2.bot, a2.top)
+            ipz = abv_zon(E, lane, e2) if a2.bot == a2.top else NO_VX
+        else:
+            if ip.y < top_y:
+                ip.y = top_y
+            else:
+                ip.y = E.bot_y
+            if abs_dx1 < abs_dx2:
+                ip.x = top_x(a1, ip.y)
+            else:
+                ip.x = top_x(a2, ip.y)
+    IntersectNode node = (ip, e1, e2)
+    if !put_at_i64(&E.inode_z, E.n_inodes, i64(i32(ipz))):
+        set_oom(E)
+        return
+    if E.n_inodes < #len(E.inodes):
+        E.inodes[E.n_inodes] = node
+    else:
+        E.inodes = #append(E.inodes, node)
+    E.n_inodes += 1
+
+// `std::fabs`
+private f64 abs_f64(f64 x):
+    return 0.0 - x if x < 0.0 else x
+
+// `BuildIntersectList`: a stable merge sort of the edges by their x at the top of the
+// scanbeam, which records every pair of edges it has to swap (each is an intersection
+// in the scanbeam) and only ever swaps adjacent ones.
+// build_intersect_list at Plain (generated from the template `build_intersect_list`)
+private bool build_intersect_list_plain(^Engine E, Plain lane, i64 top_y):
+    if E.actives == NO_AE || ae(E, E.actives).next_in_ael == NO_AE:
+        return false
+
+    // Calculate edge positions at the top of the current scanbeam, and from this
+    // we will determine the intersections required to reach these new positions.
+    adjust_curr_x_and_copy_to_sel(E, top_y)
+    // Find all edge intersections in the current scanbeam using a stable merge
+    // sort that ensures only adjacent edges are intersecting. Intersect info is
+    // stored in FIntersectList ready to be processed in ProcessIntersectList.
+    // Re merge sorts see https://stackoverflow.com/a/46319131/359538
+
+    AeId left = E.sel
+    for left != NO_AE && ae(E, left).jump != NO_AE:
+        AeId prev_base = NO_AE
+        for left != NO_AE && ae(E, left).jump != NO_AE:
+            AeId curr_base = left
+            AeId right = ae(E, left).jump
+            AeId l_end = right
+            AeId r_end = ae(E, right).jump
+            ae(E, left)^.jump = r_end
+            // `pl` is left's record and `rx` right's x, held across the merge, with the
+            // pool: only the links change inside it, and no record is added
+            []Active pool = E.ae_pool
+            ^Active pl = &pool[#no_bounds i32(left)]
+            i64 rx = ae(E, right).curr_x
+            for left != l_end && right != r_end:
+                if rx < pl.curr_x:
+                    AeId tmp = ae(E, right).prev_in_sel
+                    for:
+                        add_new_intersect_node_plain(E, lane, tmp, right, top_y)
+                        if tmp == left:
+                            break
+                        tmp = ae(E, tmp).prev_in_sel
+
+                    tmp = right
+                    right = extract_from_sel(E, tmp)
+                    l_end = right
+                    insert1_before2_in_sel(E, tmp, left)
+                    if left == curr_base:
+                        curr_base = tmp
+                        ae(E, curr_base)^.jump = r_end
+                        if prev_base == NO_AE:
+                            E.sel = curr_base
+                        else:
+                            ae(E, prev_base)^.jump = curr_base
+                    rx = ae(E, right).curr_x
+                else:
+                    left = pl.next_in_sel
+                    pl = &pool[#no_bounds i32(left)]
+            prev_base = curr_base
+            left = r_end
+        left = E.sel
+    return E.n_inodes > 0
+
+// build_intersect_list at ZOn (generated from the template `build_intersect_list`)
+private bool build_intersect_list_zon(^Engine E, ZOn lane, i64 top_y):
+    if E.actives == NO_AE || ae(E, E.actives).next_in_ael == NO_AE:
+        return false
+
+    // Calculate edge positions at the top of the current scanbeam, and from this
+    // we will determine the intersections required to reach these new positions.
+    adjust_curr_x_and_copy_to_sel(E, top_y)
+    // Find all edge intersections in the current scanbeam using a stable merge
+    // sort that ensures only adjacent edges are intersecting. Intersect info is
+    // stored in FIntersectList ready to be processed in ProcessIntersectList.
+    // Re merge sorts see https://stackoverflow.com/a/46319131/359538
+
+    AeId left = E.sel
+    for left != NO_AE && ae(E, left).jump != NO_AE:
+        AeId prev_base = NO_AE
+        for left != NO_AE && ae(E, left).jump != NO_AE:
+            AeId curr_base = left
+            AeId right = ae(E, left).jump
+            AeId l_end = right
+            AeId r_end = ae(E, right).jump
+            ae(E, left)^.jump = r_end
+            // `pl` is left's record and `rx` right's x, held across the merge, with the
+            // pool: only the links change inside it, and no record is added
+            []Active pool = E.ae_pool
+            ^Active pl = &pool[#no_bounds i32(left)]
+            i64 rx = ae(E, right).curr_x
+            for left != l_end && right != r_end:
+                if rx < pl.curr_x:
+                    AeId tmp = ae(E, right).prev_in_sel
+                    for:
+                        add_new_intersect_node_zon(E, lane, tmp, right, top_y)
+                        if tmp == left:
+                            break
+                        tmp = ae(E, tmp).prev_in_sel
+
+                    tmp = right
+                    right = extract_from_sel(E, tmp)
+                    l_end = right
+                    insert1_before2_in_sel(E, tmp, left)
+                    if left == curr_base:
+                        curr_base = tmp
+                        ae(E, curr_base)^.jump = r_end
+                        if prev_base == NO_AE:
+                            E.sel = curr_base
+                        else:
+                            ae(E, prev_base)^.jump = curr_base
+                    rx = ae(E, right).curr_x
+                else:
+                    left = pl.next_in_sel
+                    pl = &pool[#no_bounds i32(left)]
+            prev_base = curr_base
+            left = r_end
+        left = E.sel
+    return E.n_inodes > 0
+
+// `EdgesAdjacentInAEL`
+private bool edges_adjacent_in_ael(^Engine E, IntersectNode inode):
+    return ae(E, inode.edge1).next_in_ael == inode.edge2 || ae(E, inode.edge1).prev_in_ael == inode.edge2
+
+// `ProcessIntersectList`: the intersections bottom up, each between adjacent edges.
+// process_intersect_list at Plain (generated from the template `process_intersect_list`)
+private void process_intersect_list_plain(^Engine E, Plain lane):
+    // First we do a quicksort so intersections proceed in a bottom up order ... (the
+    // sorted list is `order`: its ids name the nodes, which stay where they are)
+    []SortKey order = sort_inodes(E)
+    i64 n = E.n_inodes
+    if #len(order) != n:
+        return // out of memory: `oom` is set, and the sweep stops
+    // Now as we process these intersections, we must sometimes adjust the order
+    // to ensure that intersecting edges are always adjacent ...
+    for i in 0..<n:
+        if !edges_adjacent_in_ael(E, E.inodes[order[i].id]):
+            i64 j = i + 1
+            for j < n && !edges_adjacent_in_ael(E, E.inodes[order[j].id]):
+                j += 1
+            if j == n:
+                // upstream reads past its list here (undefined); every node is stored
+                // (the list is only processed when nothing was dropped), so this is a
+                // contradiction in the sweep: answer as upstream's failed Execute
+                E.succeeded = false
+                return
+            SortKey t = order[i]
+            order[i] = order[j]
+            order[j] = t
+
+        IntersectNode node = E.inodes[order[i].id]
+        VxId nz = inz_plain(E, lane, order[i].id)
+        intersect_edges_plain(E, lane, node.edge1, node.edge2, node.pt, nz)
+        swap_positions_in_ael(E, node.edge1, node.edge2)
+
+        ae(E, node.edge1)^.curr_x = node.pt.x
+        ae(E, node.edge2)^.curr_x = node.pt.x
+        check_join_left_plain(E, lane, node.edge2, node.pt, nz, true)
+        check_join_right_plain(E, lane, node.edge1, node.pt, nz, true)
+
+// process_intersect_list at ZOn (generated from the template `process_intersect_list`)
+private void process_intersect_list_zon(^Engine E, ZOn lane):
+    // First we do a quicksort so intersections proceed in a bottom up order ... (the
+    // sorted list is `order`: its ids name the nodes, which stay where they are)
+    []SortKey order = sort_inodes(E)
+    i64 n = E.n_inodes
+    if #len(order) != n:
+        return // out of memory: `oom` is set, and the sweep stops
+    // Now as we process these intersections, we must sometimes adjust the order
+    // to ensure that intersecting edges are always adjacent ...
+    for i in 0..<n:
+        if !edges_adjacent_in_ael(E, E.inodes[order[i].id]):
+            i64 j = i + 1
+            for j < n && !edges_adjacent_in_ael(E, E.inodes[order[j].id]):
+                j += 1
+            if j == n:
+                // upstream reads past its list here (undefined); every node is stored
+                // (the list is only processed when nothing was dropped), so this is a
+                // contradiction in the sweep: answer as upstream's failed Execute
+                E.succeeded = false
+                return
+            SortKey t = order[i]
+            order[i] = order[j]
+            order[j] = t
+
+        IntersectNode node = E.inodes[order[i].id]
+        VxId nz = inz_zon(E, lane, order[i].id)
+        intersect_edges_zon(E, lane, node.edge1, node.edge2, node.pt, nz)
+        swap_positions_in_ael(E, node.edge1, node.edge2)
+
+        ae(E, node.edge1)^.curr_x = node.pt.x
+        ae(E, node.edge2)^.curr_x = node.pt.x
+        check_join_left_zon(E, lane, node.edge2, node.pt, nz, true)
+        check_join_right_zon(E, lane, node.edge1, node.pt, nz, true)
+
+// `SwapPositionsInAEL`: precondition: e1 is immediately to the left of e2.
+private void swap_positions_in_ael(^Engine E, AeId e1, AeId e2):
+    AeId next = ae(E, e2).next_in_ael
+    if next != NO_AE:
+        ae(E, next)^.prev_in_ael = e1
+    AeId prev = ae(E, e1).prev_in_ael
+    if prev != NO_AE:
+        ae(E, prev)^.next_in_ael = e2
+    ae(E, e2)^.prev_in_ael = prev
+    ae(E, e2)^.next_in_ael = e1
+    ae(E, e1)^.prev_in_ael = e2
+    ae(E, e1)^.next_in_ael = next
+    if ae(E, e2).prev_in_ael == NO_AE:
+        E.actives = e2
+
+// ── horizontals ─────────────────────────────────────────────────────────────
+
+// `ResetHorzDirection`: the horizontal's extent at this point; answers whether it
+// runs left to right.
+private (bool ltr, i64 horz_left, i64 horz_right) reset_horz_direction(^Engine E, AeId horz, VxId max_vertex):
+    ^Active h = ae(E, horz)
+    if h.bot.x == h.top.x:
+        // the horizontal edge is going nowhere ...
+        AeId e = h.next_in_ael
+        for e != NO_AE && ae(E, e).vertex_top != max_vertex:
+            e = ae(E, e).next_in_ael
+        return (e != NO_AE, h.curr_x, h.curr_x)
+    else if h.curr_x < h.top.x:
+        return (true, h.curr_x, h.top.x)
+    return (false, h.top.x, h.curr_x) // right to left
+
+// `DoHorizontal`: a horizontal edge (and any consecutive ones in its bound) crosses
+// the edges it passes over at its scanline; see upstream's diagram.
+// do_horizontal at Plain (generated from the template `do_horizontal`)
+private void do_horizontal_plain(^Engine E, Plain lane, AeId horz):
+    ^Active h = ae(E, horz)
+    Point64 pt = (0, 0)
+    bool horz_is_open = is_open_ae(E, horz)
+    i64 y = h.bot.y
+    VxId vertex_max = NO_VX
+    if horz_is_open:
+        vertex_max = get_curr_y_maxima_vertex_open(E, horz)
+    else:
+        vertex_max = get_curr_y_maxima_vertex(E, horz)
+
+    (bool is_left_to_right, i64 horz_left, i64 horz_right) = reset_horz_direction(E, horz, vertex_max)
+
+    if is_hot(E, horz):
+        // under USINGZ: `Point64(horz.curr_x, y, horz.bot.z)`
+        OpId op = add_out_pt_plain(E, lane, horz, (h.curr_x, y), abv_plain(E, lane, horz))
+        add_trial_horz_join(E, op)
+
+    for: // loop through consec. horizontal edges
+        AeId e = h.next_in_ael if is_left_to_right else h.prev_in_ael
+
+        for e != NO_AE:
+            if ae(E, e).vertex_top == vertex_max:
+                if is_hot(E, horz) && is_joined(E, e):
+                    split_plain(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+
+                if is_hot(E, horz):
+                    for h.vertex_top != vertex_max:
+                        _ = add_out_pt_plain(E, lane, horz, h.top, h.vertex_top)
+                        update_edge_into_ael_plain(E, lane, horz)
+                    if is_left_to_right:
+                        _ = add_local_max_poly_plain(E, lane, horz, e, h.top, h.vertex_top)
+                    else:
+                        _ = add_local_max_poly_plain(E, lane, e, horz, h.top, h.vertex_top)
+                delete_from_ael(E, e)
+                delete_from_ael(E, horz)
+                return
+
+            // if horzEdge is a maxima, keep going until we reach
+            // its maxima pair, otherwise check for break conditions
+            if vertex_max != h.vertex_top || is_open_end(E, horz):
+                // otherwise stop when 'ae' is beyond the end of the horizontal line
+                if (is_left_to_right && ae(E, e).curr_x > horz_right) || (!is_left_to_right && ae(E, e).curr_x < horz_left):
+                    break
+
+                if ae(E, e).curr_x == h.top.x && !is_horizontal(E, e):
+                    pt = vx(E, next_vertex(E, horz)).pt
+                    if is_left_to_right:
+                        // with open paths we'll only break once past horz's end
+                        if is_open_ae(E, e) && !is_same_poly_type(E, e, horz) && !is_hot(E, e):
+                            if top_x(ae(E, e), pt.y) > pt.x:
+                                break
+                        // otherwise we'll only break when horz's outslope is greater than e's
+                        else if top_x(ae(E, e), pt.y) >= pt.x:
+                            break
+                    else:
+                        if is_open_ae(E, e) && !is_same_poly_type(E, e, horz) && !is_hot(E, e):
+                            if top_x(ae(E, e), pt.y) < pt.x:
+                                break
+                        else if top_x(ae(E, e), pt.y) <= pt.x:
+                            break
+
+            // `Point64(e->curr_x, horz.bot.y)`: z 0
+            pt = (ae(E, e).curr_x, h.bot.y)
+            if is_left_to_right:
+                intersect_edges_plain(E, lane, horz, e, pt, NO_VX)
+                swap_positions_in_ael(E, horz, e)
+                check_join_left_plain(E, lane, e, pt, NO_VX, false)
+                h.curr_x = ae(E, e).curr_x
+                e = h.next_in_ael
+            else:
+                intersect_edges_plain(E, lane, e, horz, pt, NO_VX)
+                swap_positions_in_ael(E, e, horz)
+                check_join_right_plain(E, lane, e, pt, NO_VX, false)
+                h.curr_x = ae(E, e).curr_x
+                e = h.prev_in_ael
+
+            if h.outrec != NO_OR:
+                // nb: The outrec containing the op returned by IntersectEdges
+                // above may no longer be associated with horzEdge.
+                add_trial_horz_join(E, get_last_op(E, horz))
+
+        // check if we've finished with (consecutive) horizontals ...
+        if horz_is_open && is_open_end(E, horz): // ie open at top
+            if is_hot(E, horz):
+                _ = add_out_pt_plain(E, lane, horz, h.top, h.vertex_top)
+                if is_front(E, horz):
+                    orc(E, h.outrec)^.front_edge = NO_AE
+                else:
+                    orc(E, h.outrec)^.back_edge = NO_AE
+                h.outrec = NO_OR
+            delete_from_ael(E, horz)
+            return
+        else if vx(E, next_vertex(E, horz)).pt.y != h.top.y:
+            break
+
+        // still more horizontals in bound to process ...
+        if is_hot(E, horz):
+            _ = add_out_pt_plain(E, lane, horz, h.top, h.vertex_top)
+        update_edge_into_ael_plain(E, lane, horz)
+
+        (is_left_to_right, horz_left, horz_right) = reset_horz_direction(E, horz, vertex_max)
+
+    if is_hot(E, horz):
+        OpId op = add_out_pt_plain(E, lane, horz, h.top, h.vertex_top)
+        add_trial_horz_join(E, op)
+
+    update_edge_into_ael_plain(E, lane, horz) // end of an intermediate horiz.
+
+// do_horizontal at ZOn (generated from the template `do_horizontal`)
+private void do_horizontal_zon(^Engine E, ZOn lane, AeId horz):
+    ^Active h = ae(E, horz)
+    Point64 pt = (0, 0)
+    bool horz_is_open = is_open_ae(E, horz)
+    i64 y = h.bot.y
+    VxId vertex_max = NO_VX
+    if horz_is_open:
+        vertex_max = get_curr_y_maxima_vertex_open(E, horz)
+    else:
+        vertex_max = get_curr_y_maxima_vertex(E, horz)
+
+    (bool is_left_to_right, i64 horz_left, i64 horz_right) = reset_horz_direction(E, horz, vertex_max)
+
+    if is_hot(E, horz):
+        // under USINGZ: `Point64(horz.curr_x, y, horz.bot.z)`
+        OpId op = add_out_pt_zon(E, lane, horz, (h.curr_x, y), abv_zon(E, lane, horz))
+        add_trial_horz_join(E, op)
+
+    for: // loop through consec. horizontal edges
+        AeId e = h.next_in_ael if is_left_to_right else h.prev_in_ael
+
+        for e != NO_AE:
+            if ae(E, e).vertex_top == vertex_max:
+                if is_hot(E, horz) && is_joined(E, e):
+                    split_zon(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+
+                if is_hot(E, horz):
+                    for h.vertex_top != vertex_max:
+                        _ = add_out_pt_zon(E, lane, horz, h.top, h.vertex_top)
+                        update_edge_into_ael_zon(E, lane, horz)
+                    if is_left_to_right:
+                        _ = add_local_max_poly_zon(E, lane, horz, e, h.top, h.vertex_top)
+                    else:
+                        _ = add_local_max_poly_zon(E, lane, e, horz, h.top, h.vertex_top)
+                delete_from_ael(E, e)
+                delete_from_ael(E, horz)
+                return
+
+            // if horzEdge is a maxima, keep going until we reach
+            // its maxima pair, otherwise check for break conditions
+            if vertex_max != h.vertex_top || is_open_end(E, horz):
+                // otherwise stop when 'ae' is beyond the end of the horizontal line
+                if (is_left_to_right && ae(E, e).curr_x > horz_right) || (!is_left_to_right && ae(E, e).curr_x < horz_left):
+                    break
+
+                if ae(E, e).curr_x == h.top.x && !is_horizontal(E, e):
+                    pt = vx(E, next_vertex(E, horz)).pt
+                    if is_left_to_right:
+                        // with open paths we'll only break once past horz's end
+                        if is_open_ae(E, e) && !is_same_poly_type(E, e, horz) && !is_hot(E, e):
+                            if top_x(ae(E, e), pt.y) > pt.x:
+                                break
+                        // otherwise we'll only break when horz's outslope is greater than e's
+                        else if top_x(ae(E, e), pt.y) >= pt.x:
+                            break
+                    else:
+                        if is_open_ae(E, e) && !is_same_poly_type(E, e, horz) && !is_hot(E, e):
+                            if top_x(ae(E, e), pt.y) < pt.x:
+                                break
+                        else if top_x(ae(E, e), pt.y) <= pt.x:
+                            break
+
+            // `Point64(e->curr_x, horz.bot.y)`: z 0
+            pt = (ae(E, e).curr_x, h.bot.y)
+            if is_left_to_right:
+                intersect_edges_zon(E, lane, horz, e, pt, NO_VX)
+                swap_positions_in_ael(E, horz, e)
+                check_join_left_zon(E, lane, e, pt, NO_VX, false)
+                h.curr_x = ae(E, e).curr_x
+                e = h.next_in_ael
+            else:
+                intersect_edges_zon(E, lane, e, horz, pt, NO_VX)
+                swap_positions_in_ael(E, e, horz)
+                check_join_right_zon(E, lane, e, pt, NO_VX, false)
+                h.curr_x = ae(E, e).curr_x
+                e = h.prev_in_ael
+
+            if h.outrec != NO_OR:
+                // nb: The outrec containing the op returned by IntersectEdges
+                // above may no longer be associated with horzEdge.
+                add_trial_horz_join(E, get_last_op(E, horz))
+
+        // check if we've finished with (consecutive) horizontals ...
+        if horz_is_open && is_open_end(E, horz): // ie open at top
+            if is_hot(E, horz):
+                _ = add_out_pt_zon(E, lane, horz, h.top, h.vertex_top)
+                if is_front(E, horz):
+                    orc(E, h.outrec)^.front_edge = NO_AE
+                else:
+                    orc(E, h.outrec)^.back_edge = NO_AE
+                h.outrec = NO_OR
+            delete_from_ael(E, horz)
+            return
+        else if vx(E, next_vertex(E, horz)).pt.y != h.top.y:
+            break
+
+        // still more horizontals in bound to process ...
+        if is_hot(E, horz):
+            _ = add_out_pt_zon(E, lane, horz, h.top, h.vertex_top)
+        update_edge_into_ael_zon(E, lane, horz)
+
+        (is_left_to_right, horz_left, horz_right) = reset_horz_direction(E, horz, vertex_max)
+
+    if is_hot(E, horz):
+        OpId op = add_out_pt_zon(E, lane, horz, h.top, h.vertex_top)
+        add_trial_horz_join(E, op)
+
+    update_edge_into_ael_zon(E, lane, horz) // end of an intermediate horiz.
+
+// ── the top of a scanbeam ───────────────────────────────────────────────────
+
+// `DoTopOfScanbeam`
+// do_top_of_scanbeam at Plain (generated from the template `do_top_of_scanbeam`)
+private void do_top_of_scanbeam_plain(^Engine E, Plain lane, i64 y):
+    E.sel = NO_AE // sel_ is reused to flag horizontals (see PushHorz below)
+    AeId e = E.actives
+    for e != NO_AE:
+        ^Active a = ae(E, e)
+        // nb: 'e' will never be horizontal here
+        if a.top.y != y: // i.e. not the top of the edge (upstream's else, first)
+            a.curr_x = top_x(a, y)
+            e = a.next_in_ael
+            continue
+        a.curr_x = a.top.x
+        if is_maxima(E, e):
+            e = do_maxima_plain(E, lane, e) // TOP OF BOUND (MAXIMA)
+            continue
+        // INTERMEDIATE VERTEX ...
+        if is_hot(E, e):
+            _ = add_out_pt_plain(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+        update_edge_into_ael_plain(E, lane, e)
+        if is_horizontal(E, e):
+            push_horz(E, e) // horizontals are processed later
+        e = ae(E, e).next_in_ael
+
+// do_top_of_scanbeam at ZOn (generated from the template `do_top_of_scanbeam`)
+private void do_top_of_scanbeam_zon(^Engine E, ZOn lane, i64 y):
+    E.sel = NO_AE // sel_ is reused to flag horizontals (see PushHorz below)
+    AeId e = E.actives
+    for e != NO_AE:
+        ^Active a = ae(E, e)
+        // nb: 'e' will never be horizontal here
+        if a.top.y != y: // i.e. not the top of the edge (upstream's else, first)
+            a.curr_x = top_x(a, y)
+            e = a.next_in_ael
+            continue
+        a.curr_x = a.top.x
+        if is_maxima(E, e):
+            e = do_maxima_zon(E, lane, e) // TOP OF BOUND (MAXIMA)
+            continue
+        // INTERMEDIATE VERTEX ...
+        if is_hot(E, e):
+            _ = add_out_pt_zon(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+        update_edge_into_ael_zon(E, lane, e)
+        if is_horizontal(E, e):
+            push_horz(E, e) // horizontals are processed later
+        e = ae(E, e).next_in_ael
+
+// `DoMaxima`: the top of a bound. Answers the edge to continue from.
+// do_maxima at Plain (generated from the template `do_maxima`)
+private AeId do_maxima_plain(^Engine E, Plain lane, AeId e):
+    AeId prev_e = ae(E, e).prev_in_ael
+    AeId next_e = ae(E, e).next_in_ael
+    if is_open_end(E, e):
+        if is_hot(E, e):
+            _ = add_out_pt_plain(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+        if !is_horizontal(E, e):
+            if is_hot(E, e):
+                if is_front(E, e):
+                    orc(E, ae(E, e).outrec)^.front_edge = NO_AE
+                else:
+                    orc(E, ae(E, e).outrec)^.back_edge = NO_AE
+                ae(E, e)^.outrec = NO_OR
+            delete_from_ael(E, e)
+        return next_e
+
+    AeId max_pair = get_maxima_pair(E, e)
+    if max_pair == NO_AE:
+        return next_e // eMaxPair is horizontal
+
+    if is_joined(E, e):
+        split_plain(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+    if is_joined(E, max_pair):
+        split_plain(E, lane, max_pair, ae(E, max_pair).top, ae(E, max_pair).vertex_top)
+
+    // only non-horizontal maxima here.
+    // process any edges between maxima pair ...
+    for next_e != max_pair:
+        intersect_edges_plain(E, lane, e, next_e, ae(E, e).top, ae(E, e).vertex_top)
+        swap_positions_in_ael(E, e, next_e)
+        next_e = ae(E, e).next_in_ael
+
+    if is_open_ae(E, e):
+        if is_hot(E, e):
+            _ = add_local_max_poly_plain(E, lane, e, max_pair, ae(E, e).top, ae(E, e).vertex_top)
+        delete_from_ael(E, max_pair)
+        delete_from_ael(E, e)
+        return ae(E, prev_e).next_in_ael if prev_e != NO_AE else E.actives
+
+    // e.next_in_ael== max_pair ...
+    if is_hot(E, e):
+        _ = add_local_max_poly_plain(E, lane, e, max_pair, ae(E, e).top, ae(E, e).vertex_top)
+
+    delete_from_ael(E, e)
+    delete_from_ael(E, max_pair)
+    return ae(E, prev_e).next_in_ael if prev_e != NO_AE else E.actives
+
+// do_maxima at ZOn (generated from the template `do_maxima`)
+private AeId do_maxima_zon(^Engine E, ZOn lane, AeId e):
+    AeId prev_e = ae(E, e).prev_in_ael
+    AeId next_e = ae(E, e).next_in_ael
+    if is_open_end(E, e):
+        if is_hot(E, e):
+            _ = add_out_pt_zon(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+        if !is_horizontal(E, e):
+            if is_hot(E, e):
+                if is_front(E, e):
+                    orc(E, ae(E, e).outrec)^.front_edge = NO_AE
+                else:
+                    orc(E, ae(E, e).outrec)^.back_edge = NO_AE
+                ae(E, e)^.outrec = NO_OR
+            delete_from_ael(E, e)
+        return next_e
+
+    AeId max_pair = get_maxima_pair(E, e)
+    if max_pair == NO_AE:
+        return next_e // eMaxPair is horizontal
+
+    if is_joined(E, e):
+        split_zon(E, lane, e, ae(E, e).top, ae(E, e).vertex_top)
+    if is_joined(E, max_pair):
+        split_zon(E, lane, max_pair, ae(E, max_pair).top, ae(E, max_pair).vertex_top)
+
+    // only non-horizontal maxima here.
+    // process any edges between maxima pair ...
+    for next_e != max_pair:
+        intersect_edges_zon(E, lane, e, next_e, ae(E, e).top, ae(E, e).vertex_top)
+        swap_positions_in_ael(E, e, next_e)
+        next_e = ae(E, e).next_in_ael
+
+    if is_open_ae(E, e):
+        if is_hot(E, e):
+            _ = add_local_max_poly_zon(E, lane, e, max_pair, ae(E, e).top, ae(E, e).vertex_top)
+        delete_from_ael(E, max_pair)
+        delete_from_ael(E, e)
+        return ae(E, prev_e).next_in_ael if prev_e != NO_AE else E.actives
+
+    // e.next_in_ael== max_pair ...
+    if is_hot(E, e):
+        _ = add_local_max_poly_zon(E, lane, e, max_pair, ae(E, e).top, ae(E, e).vertex_top)
+
+    delete_from_ael(E, e)
+    delete_from_ael(E, max_pair)
+    return ae(E, prev_e).next_in_ael if prev_e != NO_AE else E.actives
+
+// ── joins between adjacent edges ────────────────────────────────────────────
+
+// `Split`: undoes a join, starting a new output at pt.
+// split at Plain (generated from the template `split`)
+private void split_plain(^Engine E, Plain lane, AeId e, Point64 pt, VxId z):
+    if ae(E, e).join_with == JW_RIGHT:
+        ae(E, e)^.join_with = JW_NONE
+        ae(E, ae(E, e).next_in_ael)^.join_with = JW_NONE
+        _ = add_local_min_poly_plain(E, lane, e, ae(E, e).next_in_ael, pt, z, true)
+    else:
+        ae(E, e)^.join_with = JW_NONE
+        ae(E, ae(E, e).prev_in_ael)^.join_with = JW_NONE
+        _ = add_local_min_poly_plain(E, lane, ae(E, e).prev_in_ael, e, pt, z, true)
+
+// split at ZOn (generated from the template `split`)
+private void split_zon(^Engine E, ZOn lane, AeId e, Point64 pt, VxId z):
+    if ae(E, e).join_with == JW_RIGHT:
+        ae(E, e)^.join_with = JW_NONE
+        ae(E, ae(E, e).next_in_ael)^.join_with = JW_NONE
+        _ = add_local_min_poly_zon(E, lane, e, ae(E, e).next_in_ael, pt, z, true)
+    else:
+        ae(E, e)^.join_with = JW_NONE
+        ae(E, ae(E, e).prev_in_ael)^.join_with = JW_NONE
+        _ = add_local_min_poly_zon(E, lane, ae(E, e).prev_in_ael, e, pt, z, true)
+
+// `CheckJoinLeft`: joins e's output with its left neighbour's when they are collinear
+// and touch at pt.
+// check_join_left at Plain (generated from the template `check_join_left`)
+private void check_join_left_plain(^Engine E, Plain lane, AeId e, Point64 pt, VxId z, bool check_curr_x):
+    AeId prev = ae(E, e).prev_in_ael
+    if prev == NO_AE || !is_hot(E, e) || !is_hot(E, prev) || is_horizontal(E, e) || is_horizontal(E, prev) || is_open_ae(E, e) || is_open_ae(E, prev):
+        return
+    ^Active a = ae(E, e)
+    ^Active p = ae(E, prev)
+    if (pt.y < a.top.y + 2 || pt.y < p.top.y + 2) && (a.bot.y > pt.y || p.bot.y > pt.y):
+        return // avoid trivial joins
+
+    if check_curr_x:
+        if perpendic_dist_from_line_sqrd(pt, p.bot, p.top) > 0.25:
+            return
+    else if a.curr_x != p.curr_x:
+        return
+    if !is_collinear(a.top, pt, p.top):
+        return
+
+    if a.outrec == p.outrec:
+        _ = add_local_max_poly_plain(E, lane, prev, e, pt, z)
+    else if a.outrec < p.outrec:
+        join_outrec_paths(E, e, prev)
+    else:
+        join_outrec_paths(E, prev, e)
+    p.join_with = JW_RIGHT
+    a.join_with = JW_LEFT
+
+// check_join_left at ZOn (generated from the template `check_join_left`)
+private void check_join_left_zon(^Engine E, ZOn lane, AeId e, Point64 pt, VxId z, bool check_curr_x):
+    AeId prev = ae(E, e).prev_in_ael
+    if prev == NO_AE || !is_hot(E, e) || !is_hot(E, prev) || is_horizontal(E, e) || is_horizontal(E, prev) || is_open_ae(E, e) || is_open_ae(E, prev):
+        return
+    ^Active a = ae(E, e)
+    ^Active p = ae(E, prev)
+    if (pt.y < a.top.y + 2 || pt.y < p.top.y + 2) && (a.bot.y > pt.y || p.bot.y > pt.y):
+        return // avoid trivial joins
+
+    if check_curr_x:
+        if perpendic_dist_from_line_sqrd(pt, p.bot, p.top) > 0.25:
+            return
+    else if a.curr_x != p.curr_x:
+        return
+    if !is_collinear(a.top, pt, p.top):
+        return
+
+    if a.outrec == p.outrec:
+        _ = add_local_max_poly_zon(E, lane, prev, e, pt, z)
+    else if a.outrec < p.outrec:
+        join_outrec_paths(E, e, prev)
+    else:
+        join_outrec_paths(E, prev, e)
+    p.join_with = JW_RIGHT
+    a.join_with = JW_LEFT
+
+// `CheckJoinRight`
+// check_join_right at Plain (generated from the template `check_join_right`)
+private void check_join_right_plain(^Engine E, Plain lane, AeId e, Point64 pt, VxId z, bool check_curr_x):
+    AeId next = ae(E, e).next_in_ael
+    if next == NO_AE || !is_hot(E, e) || !is_hot(E, next) || is_horizontal(E, e) || is_horizontal(E, next) || is_open_ae(E, e) || is_open_ae(E, next):
+        return
+    ^Active a = ae(E, e)
+    ^Active n = ae(E, next)
+    if (pt.y < a.top.y + 2 || pt.y < n.top.y + 2) && (a.bot.y > pt.y || n.bot.y > pt.y):
+        return // avoid trivial joins
+
+    if check_curr_x:
+        if perpendic_dist_from_line_sqrd(pt, n.bot, n.top) > 0.35:
+            return
+    else if a.curr_x != n.curr_x:
+        return
+    if !is_collinear(a.top, pt, n.top):
+        return
+
+    if a.outrec == n.outrec:
+        _ = add_local_max_poly_plain(E, lane, e, next, pt, z)
+    else if a.outrec < n.outrec:
+        join_outrec_paths(E, e, next)
+    else:
+        join_outrec_paths(E, next, e)
+
+    a.join_with = JW_RIGHT
+    n.join_with = JW_LEFT
+
+// check_join_right at ZOn (generated from the template `check_join_right`)
+private void check_join_right_zon(^Engine E, ZOn lane, AeId e, Point64 pt, VxId z, bool check_curr_x):
+    AeId next = ae(E, e).next_in_ael
+    if next == NO_AE || !is_hot(E, e) || !is_hot(E, next) || is_horizontal(E, e) || is_horizontal(E, next) || is_open_ae(E, e) || is_open_ae(E, next):
+        return
+    ^Active a = ae(E, e)
+    ^Active n = ae(E, next)
+    if (pt.y < a.top.y + 2 || pt.y < n.top.y + 2) && (a.bot.y > pt.y || n.bot.y > pt.y):
+        return // avoid trivial joins
+
+    if check_curr_x:
+        if perpendic_dist_from_line_sqrd(pt, n.bot, n.top) > 0.35:
+            return
+    else if a.curr_x != n.curr_x:
+        return
+    if !is_collinear(a.top, pt, n.top):
+        return
+
+    if a.outrec == n.outrec:
+        _ = add_local_max_poly_zon(E, lane, e, next, pt, z)
+    else if a.outrec < n.outrec:
+        join_outrec_paths(E, e, next)
+    else:
+        join_outrec_paths(E, next, e)
+
+    a.join_with = JW_RIGHT
+    n.join_with = JW_LEFT

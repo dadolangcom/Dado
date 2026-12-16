@@ -1,0 +1,244 @@
+// The reusable engine: upstream's `Clipper64` object, kept by the
+// caller across calls. Its pools persist (engine.dado: slabs with counts), so a caller
+// that clips inputs of a size it has clipped before allocates nothing: the steady state
+// makes no allocator call at all (clipper_test.dado counts them).
+//
+// **Memory.** A `Clipper` is made in the caller's ambient allocator (`clipper_new`), and
+// its pools grow through that allocator, whatever ambient the later calls are made in.
+// No call opens a scratch frame, and none needs the result rule: the
+// engine's working state is the Clipper's own, so the solution is appended straight to
+// the caller's sets, growing them through their own allocator. So a Clipper and its
+// output may live in the caller's scratch frame, in an arena, or on the heap; what a
+// caller must not do is keep a Clipper made in a scratch frame past that frame's close.
+//
+// **Misuse guard**: a `Clipper` is a value holding pools, so the
+// two natural mistakes are to copy it (the copies share the pools, and whichever grows
+// them leaves the other dangling: a use after free) and to keep one made in a scratch
+// frame past that frame (its pools are gone: a use after free that, unsanitized, can
+// loop for ever). `ClipperGuard` catches both where it cheaply can: see `guard_check`.
+package clipper2
+
+import "core:runtime"
+
+// `Clipper`: upstream's `Clipper64`, as a value the caller keeps: add subjects, open
+// subjects and clips, execute (as often as wanted, with any clip type and fill rule),
+// `c.clear()` and add again. Everything it allocates persists across calls and is
+// reused, so clipping inputs no larger than it has seen allocates nothing.
+// `preserve_collinear` and `reverse_solution` are upstream's `PreserveCollinear` and
+// `ReverseSolution`; set them between calls. Made by `clipper_new` (a function: there
+// is no value yet to call it on), freed by `c.destroy()`; everything else is a method.
+//
+// **Keep it in one place, and pass `^Clipper`.** A copy shares the original's pools,
+// and whichever grows them leaves the other dangling. So the first `Clipper` value a
+// call is made through owns the pools (a method takes `^self`, the address of the
+// value it is called on), and a call through any other copy (made before or after)
+// fails with `E_UNDEFINED`; `clear()` and `destroy()` through it do nothing. Do not
+// move a `Clipper` after its first use (into a growing run, say): the moved value is a
+// copy. (Once the owner is destroyed, a copy's calls read freed memory: destroy the
+// one you used, and drop the copies.)
+//
+// **It lives no longer than the ambient it was made in.** A `Clipper` made in a scratch
+// frame dies when the frame closes; a call after that fails with `E_UNDEFINED`, and
+// `destroy()` does nothing, where it would read freed memory (the check compares
+// the scratch's depth and use with those at `clipper_new`, so it catches a Clipper used
+// after its frame closed and before the scratch refilled past its pools; it cannot see
+// an arena drawn from the scratch). Use it in the frame it was made in, not in frames
+// nested inside it (its pools would grow in the nested frame and die with it). A
+// `Clipper` made on the heap or in an arena lives until `c.destroy()` or the arena.
+type Clipper: (Engine engine, bool preserve_collinear, bool reverse_solution, ClipperGuard guard)
+    // The bodies are the functions below; the guard compares the engine of the value
+    // the call was made through with the owner.
+
+    // Frees a `Clipper`'s pools (only needed outside an arena).
+    void destroy(^self): clipper_destroy(self)
+    // Upstream's `Clear`: every path added so far is dropped (and a failed allocation
+    // forgotten), keeping the pools for the next inputs.
+    void clear(^self): clipper_clear(self)
+    // Upstream's `AddSubject`: closed subject polygons.
+    !void add_subject(^self, Paths64 paths): try clipper_add_subject(self, paths)
+    // Upstream's `AddOpenSubject`: open subject lines.
+    !void add_open_subject(^self, Paths64 paths): try clipper_add_open_subject(self, paths)
+    // Upstream's `AddClip`: closed clip polygons.
+    !void add_clip(^self, Paths64 paths): try clipper_add_clip(self, paths)
+    // Upstream's `Execute(cliptype, fillrule, closed, open)` over everything added since the
+    // last `c.clear()`, the solution **appended** to `closed` and `open` (grown through their
+    // own allocators; they need not be empty, and are not cleared).
+    !void execute_into(^self, ClipType cliptype, FillRule fillrule, ^PathSet64 closed, ^PathSet64 open):
+        try clipper_execute_into(self, cliptype, fillrule, closed, open)
+    // `execute_into` with upstream's polytree output (`Execute(cliptype, fillrule, polytree,
+    // open)`): the closed solution's polygons and their nodes **appended** to `tree` (a node's
+    // `parent` counts from the first node appended, and parents come before children), the open
+    // paths to `open`.
+    !void execute_tree_into(^self, ClipType cliptype, FillRule fillrule, ^PolyTree64 tree, ^PathSet64 open):
+        try clipper_execute_tree_into(self, cliptype, fillrule, tree, open)
+
+// The misuse guard of a `Clipper` or `ClipperZ`: `owner` (a cell in the ambient the
+// engine was made in, shared by every copy) holds the address of the engine of the first
+// value a call was made through; `in_scratch`, `depth` and `used` record whether the engine was made
+// in the runtime's scratch, how deep, and how full the scratch was once its pools were.
+private type ClipperGuard: (ref ^Engine owner, bool in_scratch, u64 depth, u64 used)
+
+// A guard for an engine being made in the ambient allocator. `false` when out of memory.
+private (ClipperGuard g, bool ok) guard_new():
+    ClipperGuard g
+    g.owner = #new(^Engine)
+    g.in_scratch = runtime.is_temp(#default)
+    g.depth = runtime.temp_depth()
+    return (g, g.owner != nil)
+
+// Records how full the scratch is once the engine's pools are made.
+private void guard_made(^ClipperGuard g):
+    g.used = runtime.temp_used()
+
+// 0, or E_UNDEFINED: for an engine made in a scratch frame that has closed (the scratch
+// is shallower than at `*_new`, or holds less than it did once the pools were made), and
+// for a call through a copy (the owner cell names another value). The first call binds
+// the owner. A destroyed guard (no cell) answers 0, and the engine answers as before
+// (E_OUT_OF_MEMORY: its pools are gone).
+private i32 guard_check(^ClipperGuard g, ^Engine self):
+    if g.in_scratch && (runtime.temp_depth() < g.depth || runtime.temp_used() < g.used):
+        return E_UNDEFINED
+    if g.owner == nil:
+        return 0
+    if g.owner^ == nil:
+        g.owner^ = self
+        return 0
+    return 0 if g.owner^ == self else E_UNDEFINED
+
+// Frees the guard's cell, if `self` may: the owner (or a value no call was made through,
+// with no owner bound yet), in a live frame.
+private bool guard_release(^ClipperGuard g, ^Engine self):
+    if guard_check(g, self) != 0:
+        return false
+    #delete(g.owner)
+    return true
+
+// `clipper_new(preserve_collinear = true, reverse_solution = false)`: an empty
+// `Clipper` in the caller's ambient allocator, where its pools will grow. Fails with
+// `E_OUT_OF_MEMORY`.
+!Clipper clipper_new(bool preserve_collinear = true, bool reverse_solution = false):
+    Plain lane
+    Clipper c
+    (ClipperGuard g, bool gok) = guard_new()
+    c.guard = g
+    if !gok || !engine_init(&c.engine, lane):
+        engine_free(&c.engine)
+        #delete(c.guard.owner)
+        fail E_OUT_OF_MEMORY
+    guard_made(&c.guard)
+    c.preserve_collinear = preserve_collinear
+    c.reverse_solution = reverse_solution
+    return c
+
+// `c.destroy()`: frees a `Clipper`'s pools (only needed outside an arena). It
+// is empty and unusable afterwards; a second call does nothing, and so does a call
+// through a copy or after the Clipper's scratch frame closed (see `Clipper`).
+private void clipper_destroy(^Clipper c):
+    if !guard_release(&c.guard, &c.engine):
+        return
+    engine_free(&c.engine)
+
+// `c.clear()`: upstream's `Clear`: every path added so far is dropped (and a
+// failed allocation forgotten), keeping the pools for the next inputs. Does nothing
+// through a copy or after the Clipper's scratch frame closed (see `Clipper`).
+private void clipper_clear(^Clipper c):
+    if guard_check(&c.guard, &c.engine) != 0:
+        return
+    c.engine.oom = false
+    engine_clear(&c.engine)
+
+// `c.add_subject(paths)`: upstream's `AddSubject`: closed subject polygons.
+// Fails with `E_OUT_OF_MEMORY`; the Clipper then answers `E_OUT_OF_MEMORY` to every
+// execute until `c.clear()`. Fails with `E_UNDEFINED`, adding nothing, through a
+// copy or after the Clipper's scratch frame closed (see `Clipper`).
+private !void clipper_add_subject(^Clipper c, Paths64 paths):
+    i32 g = guard_check(&c.guard, &c.engine)
+    if g != 0:
+        fail g
+    add_paths(&c.engine, paths, PT_SUBJECT, false)
+    if c.engine.oom:
+        fail E_OUT_OF_MEMORY
+
+// `c.add_open_subject(paths)`: upstream's `AddOpenSubject`: open subject lines.
+// Fails as `add_subject`.
+private !void clipper_add_open_subject(^Clipper c, Paths64 paths):
+    i32 g = guard_check(&c.guard, &c.engine)
+    if g != 0:
+        fail g
+    add_paths(&c.engine, paths, PT_SUBJECT, true)
+    if c.engine.oom:
+        fail E_OUT_OF_MEMORY
+
+// `c.add_clip(paths)`: upstream's `AddClip`: closed clip polygons. Fails as
+// `add_subject`.
+private !void clipper_add_clip(^Clipper c, Paths64 paths):
+    i32 g = guard_check(&c.guard, &c.engine)
+    if g != 0:
+        fail g
+    add_paths(&c.engine, paths, PT_CLIP, false)
+    if c.engine.oom:
+        fail E_OUT_OF_MEMORY
+
+// `c.execute_into(cliptype, fillrule, &closed, &open)`: upstream's
+// `Execute(cliptype, fillrule, closed, open)` over everything added since the last
+// `c.clear()`, the solution **appended** to `closed` and `open` (grown through
+// their own allocators; they need not be empty, and are not cleared). The paths added
+// are kept, so the next call may execute them again, with another clip type. The
+// solution is `boolean`'s exactly for the same paths added in the same order. Fails
+// with `E_UNDEFINED` where upstream's `Execute` answers false, and with
+// `E_OUT_OF_MEMORY`; the sets may then hold part of the solution. Fails with
+// `E_UNDEFINED`, appending nothing, through a copy or after the Clipper's scratch frame
+// closed (see `Clipper`).
+private !void clipper_execute_into(^Clipper c, ClipType cliptype, FillRule fillrule, ^PathSet64 closed, ^PathSet64 open):
+    i32 g = guard_check(&c.guard, &c.engine)
+    if g != 0:
+        fail g
+    Plain lane
+    ^Engine E = &c.engine
+    E.preserve_collinear = c.preserve_collinear
+    E.reverse_solution = c.reverse_solution
+    E.small_tri_open = false
+    Fill cf = fill_growable()
+    Fill of = fill_growable()
+    if !E.oom && execute_internal(E, lane, cliptype, fillrule, false):
+        build_paths64(E, lane, closed, &cf, open, &of)
+    i32 code = engine_code(E)
+    engine_clean_up(E)
+    if code != 0:
+        fail code
+
+// `c.execute_tree_into(cliptype, fillrule, &tree, &open)`:
+// `execute_into` with upstream's polytree output (`Execute(cliptype, fillrule,
+// polytree, open)`): the closed solution's polygons and their nodes **appended** to
+// `tree` (a node's `parent` counts from the first node appended, and parents come
+// before children), the open paths to `open`. Fails as `execute_into`.
+private !void clipper_execute_tree_into(^Clipper c, ClipType cliptype, FillRule fillrule, ^PolyTree64 tree, ^PathSet64 open):
+    i32 g = guard_check(&c.guard, &c.engine)
+    if g != 0:
+        fail g
+    Plain lane
+    ^Engine E = &c.engine
+    E.preserve_collinear = c.preserve_collinear
+    E.reverse_solution = c.reverse_solution
+    E.small_tri_open = false
+    Fill tf = fill_growable()
+    Fill of = fill_growable()
+    i64 base = #len(tree.nodes)
+    if !E.oom && execute_internal(E, lane, cliptype, fillrule, true):
+        build_tree64(E, lane, open, &of)
+        if !E.oom:
+            append_tree64(E, lane, tree, &tf)
+            offset_parents(tree, base)
+    i32 code = engine_code(E)
+    engine_clean_up(E)
+    if code != 0:
+        fail code
+
+// A tree's nodes appended at `base` hold parents counted from `base`: make them indices
+// into the whole node run.
+private void offset_parents(^PolyTree64 tree, i64 base):
+    if base == 0:
+        return
+    for i in base..<#len(tree.nodes):
+        if tree.nodes[i].parent >= 0:
+            tree.nodes[i].parent = tree.nodes[i].parent + i32(base)

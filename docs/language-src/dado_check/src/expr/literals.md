@@ -5,15 +5,15 @@
 //@ type does not hold **wraps**, exactly as the conversion does at run
 //@ time: `u8 f = 300` holds 44, `i8 c = 200` holds -56, and `u32 x = -1`
 //@ holds 4294967295. Because that is rarely what was meant, it is a
-//@ lint — a warning while writing, an error under `--strict` — whose repair
+//@ lint (`LNT0505`, an error under `dado` check and build) whose repair
 //@ is to write the conversion, `u8(300)`, which says the wrap is on
 //@ purpose and is accepted. The rule is the same wherever a number meets a
 //@ type: a constant's initializer, a value folded from other constants, an
 //@ untyped constant at its use, a default argument, an enum member, a
 //@ `#LEN`, a slot of an array literal, and a literal meeting no type at
 //@ all, which is an `i32`. A character literal that does not fit its
-//@ character type keeps its low bits on the same terms, and `char8('é')`
-//@ says so on purpose.
+//@ character type is an error instead (`ERR0510`): a character is not a
+//@ number written loosely, and `char8('é')` keeps the low bits on purpose.
 //@
 //@ **The arithmetic over literals is done in the type the literals took.**
 //@ A literal written for a float is a float, an integer one included, so

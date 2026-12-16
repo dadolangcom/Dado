@@ -14,7 +14,11 @@
 //@ wrapper exists to be compared, dumped or mangled two ways, and a
 //@ declaration of one named position over an `i32` *is* `i32`. Keeping the
 //@ wrapper and teaching each consumer to erase it writes one rule into
-//@ dozens of places and gets it wrong in one of them.
+//@ dozens of places and gets it wrong in one of them. The collapse is of
+//@ what is *made* a one-slot tuple: a declaration of one position, a
+//@ one-element literal such as `["a"]`, and a name whose type is inferred
+//@ from either. A type **written** `[1]T` is not made that way, and is an
+//@ array of one (below).
 //@
 //@ **The one name a one-slot declaration gives names the whole element**,
 //@ there being nothing else for it to name. With `type Outer: (Inner r)`,
@@ -38,8 +42,8 @@
 //@ **An array is a tuple whose slots share a type.** `TypeArena::array` is
 //@ `TypeArena::tuple` over N copies of one id and nothing else, so `[N]T`
 //@ is not a second kind of type with rules of its own: `[0]T` is the
-//@ empty tuple and `[1]T` is its element, both by the collapse above
-//@ rather than by a case written here.
+//@ empty tuple, and a written `[1]T` is a tuple of one slot that the
+//@ collapse above leaves alone, since it was written as an array.
 //@
 //@ Being subscriptable is then a consequence and not a grant. Every slot
 //@ is the same width, so slot k sits k widths from the front and a

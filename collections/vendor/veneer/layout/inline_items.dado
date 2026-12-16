@@ -1,0 +1,703 @@
+package layout
+
+// Inline formatting contexts, part 1: from the box tree to measured pieces.
+//
+// For each block container with inline content (BOX_INLINE_CONTENT) layout
+// builds, once, its *paragraph*: the text of every Text box in it after
+// CSS Text 3 §4.1.1 white space processing (phase I), text-transform (§2)
+// and small-caps synthesis, concatenated in `Layout.text` with U+FFFC for
+// each atomic inline. Its *items* (Open/Close of inline boxes, Text runs of
+// one font, Atomic inlines, out-of-flow placeholders) index the paragraph.
+// UAX #14 break opportunities are computed over the whole paragraph (so
+// "a<b>b</b>" is one word), then tailored by each item's white-space,
+// word-break, line-break and hyphens. The paragraph is then cut into
+// *pieces* at every opportunity, tab and preserved newline; each text piece
+// is measured once. Line breaking (inline_lines.dado) and intrinsic sizing
+// (intrinsic.dado) work on the pieces.
+//
+// Measuring is shaping. Each Text item is shaped once, whole (so kerning and
+// ligatures inside a run are the platform shaper's), into `Ctx.glyphs`, with
+// clusters as absolute offsets into Layout.text. The width of a sub-range
+// `a..<b` of an item is the sum of the advances of the glyphs whose cluster
+// starts in `a..<b` (`glyph_width`). A glyph cluster is therefore
+// unbreakable: a break opportunity strictly inside one (a ligature or a
+// cluster the shaper merged) is removed (`unbreakable_clusters`), and a range
+// edge that still falls inside one (an emergency break, text-overflow) gives
+// the whole cluster to the side where it starts. Soft hyphens have no width:
+// their glyphs are skipped. Items are not reshaped at line ends (Blink
+// reshapes where a break is not safe-to-break; the difference is the kerning
+// of a pair across a break).
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/styletree"
+import "vendor:veneer/unicode"
+import "vendor:veneer/css/computed"
+
+// What an item is.
+enum u8 ItemKind: (
+    Text = 0,
+    Open = 1,
+    Close = 2,
+    Atomic = 3,
+    Oof = 4,
+)
+
+// One item of a paragraph.
+type Item:
+    ItemKind kind
+    // The Text, Inline, Atomic or out-of-flow Block box.
+    i32 box
+    i32 style
+    // Paragraph bytes (absolute offsets in Layout.text): the run's text, U+FFFC for an atomic.
+    i32 begin
+    i32 end
+    // Text: Layout.fonts index.
+    i32 font
+    // Text: drawn with the synthesised small-caps font.
+    bool small
+    // Text: shaped with the font's own small capitals (OpenType `smcp`).
+    bool smcp
+    // Text: its glyphs, Ctx.glyphs[glyph_begin ..< glyph_end].
+    i32 glyph_begin
+    i32 glyph_end
+
+// What a piece is.
+enum u8 PieceKind: (
+    Text = 0,
+    // A preserved tab (Text 3 §4.2): its width depends on where it lands.
+    Tab = 1,
+    // A preserved segment break: a forced line break, no width.
+    Newline = 2,
+    Open = 3,
+    Close = 4,
+    Atomic = 5,
+    Oof = 6,
+)
+
+// No break after a piece.
+const u8 BRK_NONE = 0
+// A soft wrap opportunity after a piece.
+const u8 BRK_ALLOWED = 1
+// A forced line break after a piece.
+const u8 BRK_FORCED = 2
+
+// A piece: the unit of line breaking.
+type Piece:
+    PieceKind kind
+    i32 item
+    i32 begin
+    i32 end
+    // Text: the advance including letter- and word-spacing.
+    f32 width
+    // Text: the trailing spaces that are removed (collapsible) or hang
+    // (pre-wrap) at the end of a line: their width and bytes.
+    f32 trail
+    i32 trail_bytes
+    // Text: a leading collapsible space, removed at the start of a line.
+    f32 lead
+    i32 lead_bytes
+    // The break opportunity after the piece (BRK_*).
+    u8 brk
+    // Text: ends with a soft hyphen (U+00AD) that shows a hyphen when the line breaks here.
+    bool hyphen
+    // Text: word separators (inter-word justification opportunities), and how many are trailing.
+    i32 seps
+    i32 trail_seps
+    // Text: grapheme clusters (inter-character justification).
+    i32 clusters
+
+// One inline formatting context's prepared content.
+type Ifc:
+    i32 box
+    i32 item_begin
+    i32 item_count
+    i32 piece_begin
+    i32 piece_count
+    i32 text_begin
+    i32 text_end
+
+// Builder state for one paragraph.
+private type ParaState:
+    // The previous character was a collapsible space (Text 3 §4.1.1 collapses across inline boundaries).
+    bool prev_space
+    // The text so far ends inside a word (for `capitalize`).
+    bool in_word
+
+// Whether white-space `ws` collapses spaces and tabs.
+bool ws_collapses(computed.WhiteSpace ws):
+    return ws == computed.WhiteSpace.Normal || ws == computed.WhiteSpace.Nowrap || ws == computed.WhiteSpace.PreLine
+
+// Whether white-space `ws` keeps segment breaks.
+bool ws_keeps_newlines(computed.WhiteSpace ws):
+    return ws != computed.WhiteSpace.Normal && ws != computed.WhiteSpace.Nowrap
+
+// Whether white-space `ws` allows soft wrapping.
+bool ws_wraps(computed.WhiteSpace ws):
+    return ws != computed.WhiteSpace.Nowrap && ws != computed.WhiteSpace.Pre
+
+// The used letter-spacing of `style` in px.
+f32 letter_spacing_of(^Ctx c, i32 style):
+    computed.ComputedStyle s = st(c, style)
+    if s.text.letter_spacing.normal:
+        return 0.0
+    return lp(c, s.text.letter_spacing.lp, s.font.size)
+
+// The used word-spacing of `style` in px.
+f32 word_spacing_of(^Ctx c, i32 style):
+    computed.ComputedStyle s = st(c, style)
+    if s.text.word_spacing.normal:
+        return 0.0
+    return lp(c, s.text.word_spacing.lp, s.font.size)
+
+// The prepared inline content of block container `box` (built on first use).
+i32 ifc_for(^Ctx c, i32 box):
+    for i32(#len(c.ifc_of)) <= box:
+        c.ifc_of = #append(c.ifc_of, -1)
+    if c.ifc_of[box] >= 0:
+        return c.ifc_of[box]
+    Ifc f
+    f.box = box
+    f.item_begin = i32(#len(c.items))
+    f.text_begin = i32(#len(c.out.text))
+    ParaState ps
+    collect_items(c, box, &ps)
+    f.item_count = i32(#len(c.items)) - f.item_begin
+    f.text_end = i32(#len(c.out.text))
+    f.piece_begin = i32(#len(c.pieces))
+    make_pieces(c, &f)
+    f.piece_count = i32(#len(c.pieces)) - f.piece_begin
+    i32 id = i32(#len(c.ifcs))
+    c.ifcs = #append(c.ifcs, f)
+    // ifc_of may have grown inside (nested atomics are built lazily, not here).
+    for i32(#len(c.ifc_of)) <= box:
+        c.ifc_of = #append(c.ifc_of, -1)
+    c.ifc_of[box] = id
+    return id
+
+private void add_item(^Ctx c, ItemKind k, i32 box, i32 style, i32 begin, i32 end, i32 font, bool small, bool smcp = false):
+    Item it = shaped_item(c, box, style, begin, end, font, small, smcp)
+    it.kind = k
+    c.items = #append(c.items, it)
+
+// A Text item over Layout.text `begin..<end`, shaped (no glyphs when `font` < 0).
+Item shaped_item(^Ctx c, i32 box, i32 style, i32 begin, i32 end, i32 font, bool small, bool smcp):
+    Item it
+    it.kind = ItemKind.Text
+    it.box = box
+    it.style = style
+    it.begin = begin
+    it.end = end
+    it.font = font
+    it.small = small
+    it.smcp = smcp
+    it.glyph_begin = i32(#len(c.glyphs))
+    if font >= 0 && end > begin:
+        shape_range(c, font, begin, end, shape_options(c, style, smcp), &c.glyphs)
+    it.glyph_end = i32(#len(c.glyphs))
+    return it
+
+// How text in `style` is shaped: true small caps when `smcp`, and no optional
+// ligatures when letter-spacing is not 0 (CSS Text 3 §8.2).
+text.ShapeOptions shape_options(^Ctx c, i32 style, bool smcp):
+    text.ShapeOptions o
+    o.small_caps = smcp
+    o.no_ligatures = letter_spacing_of(c, style) != 0.0
+    return o
+
+// The shape options item `it` was shaped with.
+text.ShapeOptions item_options(^Ctx c, Item it):
+    return shape_options(c, it.style, it.smcp)
+
+private void collect_items(^Ctx c, i32 parent, ^ParaState ps):
+    i32 b = c.out.boxes[parent].first_child
+    for b >= 0:
+        Box x = c.out.boxes[b]
+        i32 at = i32(#len(c.out.text))
+        if x.kind == BoxKind.Text:
+            add_text_items(c, b, ps)
+        else if x.kind == BoxKind.Inline:
+            add_item(c, ItemKind.Open, b, x.style, at, at, -1, false)
+            collect_items(c, b, ps)
+            i32 at2 = i32(#len(c.out.text))
+            add_item(c, ItemKind.Close, b, x.style, at2, at2, -1, false)
+        else if x.kind == BoxKind.Atomic:
+            // U+FFFC OBJECT REPLACEMENT CHARACTER: UAX #14 class CB, breaks on both sides.
+            c.out.text = #append(c.out.text, ..OBJ_CHAR)
+            add_item(c, ItemKind.Atomic, b, x.style, at, at + 3, -1, false)
+            ps^.prev_space = false
+            ps^.in_word = false
+        else:
+            // An out-of-flow box: a placeholder for its static position.
+            add_item(c, ItemKind.Oof, b, x.style, at, at, -1, false)
+        b = x.next_sibling
+
+// U+FFFC in UTF-8.
+const []const char8 OBJ_CHAR = "\xEF\xBF\xBC"
+
+// U+200B ZERO WIDTH SPACE in UTF-8: the text of a <wbr>.
+const []const char8 ZWSP_TEXT = "\xE2\x80\x8B"
+
+// Whether item `it` is the break opportunity of a <wbr> (no width, never drawn).
+bool is_wbr_item(^Ctx c, Item it):
+    return it.box >= 0 && (c.out.boxes[it.box].flags & BOX_WBR) != 0
+
+// White space processing phase I (Text 3 §4.1.1) of one Text box, then
+// text-transform, then small-caps runs: appends Text items.
+private void add_text_items(^Ctx c, i32 b, ^ParaState ps):
+    Box x = c.out.boxes[b]
+    if (x.flags & (BOX_LINE_BREAK | BOX_WBR)) != 0:
+        // <br>: a segment break that is preserved whatever white-space says
+        // (a Newline piece, a forced break); collapsible spaces after it are
+        // at the start of a line. <wbr>: U+200B (UAX #14 ZW: a break
+        // opportunity after it), zero width (measure_text).
+        i32 at = i32(#len(c.out.text))
+        bool br = (x.flags & BOX_LINE_BREAK) != 0
+        if br:
+            c.out.text = #append(c.out.text, '\n')
+            ps^.prev_space = true
+            ps^.in_word = false
+        else:
+            c.out.text = #append(c.out.text, ..ZWSP_TEXT)
+        add_item(c, ItemKind.Text, b, x.style, at, i32(#len(c.out.text)), font_for(c, x.style, false), false)
+        return
+    computed.ComputedStyle s = st(c, x.style)
+    computed.WhiteSpace ws = s.text.white_space
+    bool collapse = ws_collapses(ws)
+    bool keep_nl = ws_keeps_newlines(ws)
+    []const char8 raw = styletree.text_of(c.tree, x.node)
+    ref []char8 buf = #make([]char8, 0)
+    defer #delete(buf)
+    i32 n = i32(#len(raw))
+    i32 i = 0
+    for i < n:
+        char8 ch = raw[i]
+        if ch == '\r':
+            // CR LF and lone CR are segment breaks (the HTML parser normalises them).
+            if i + 1 < n && raw[i + 1] == '\n':
+                i += 1
+                continue
+            ch = '\n'
+        if ch == '\n':
+            if keep_nl:
+                if collapse:
+                    // pre-line: spaces and tabs around a segment break are removed.
+                    for #len(buf) > 0 && buf[#len(buf) - 1] == ' ':
+                        #truncate(buf, #len(buf) - 1)
+                buf = #append(buf, '\n')
+                ps^.prev_space = collapse
+            else:
+                // normal, nowrap: a segment break becomes a space (and collapses).
+                if !ps^.prev_space:
+                    buf = #append(buf, ' ')
+                    ps^.prev_space = true
+            i += 1
+            continue
+        if ch == ' ' || ch == '\t':
+            if collapse:
+                if !ps^.prev_space:
+                    buf = #append(buf, ' ')
+                    ps^.prev_space = true
+            else:
+                buf = #append(buf, ch)
+                ps^.prev_space = false
+            i += 1
+            continue
+        buf = #append(buf, ch)
+        ps^.prev_space = false
+        i += 1
+    if #len(buf) == 0:
+        return
+    // text-transform (Text 3 §2.1), after white space collapsing.
+    unicode.CaseTransform ct = unicode.CaseTransform.None
+    computed.TextCase tc = s.text.transform.capitalization
+    if tc == computed.TextCase.Uppercase:
+        ct = unicode.CaseTransform.Uppercase
+    else if tc == computed.TextCase.Lowercase:
+        ct = unicode.CaseTransform.Lowercase
+    else if tc == computed.TextCase.Capitalize:
+        ct = unicode.CaseTransform.Capitalize
+    []const char8 bufv = buf
+    ref []char8 t = unicode.transform(bufv, ct, s.text.transform.full_width, s.text.transform.full_size_kana, ps^.in_word)
+    defer #delete(t)
+    []const char8 tv = t
+    // Does the text end inside a word (for capitalize in the next run)?
+    unicode.Decoded last = unicode.decode_last(tv, i32(#len(tv)))
+    ps^.in_word = unicode.is_letter(last.cp) || unicode.is_number(last.cp) || unicode.is_mark(last.cp)
+    add_caps_runs(c, b, x.style, s.font.variant_caps, tv)
+
+// Splits `t` into runs for synthesised small capitals (Fonts 4 §2.6 allows
+// synthesis): for small-caps and petite-caps, lowercase letters are
+// uppercased and drawn at SMALL_CAPS_SCALE × the size; all-small-caps and
+// all-petite-caps do the same to uppercase letters too; unicase draws
+// uppercase letters at the small size and leaves lowercase alone;
+// titling-caps and normal draw everything at full size. Marks stay with
+// their base. Appends one Text item per run. small-caps in a face that has
+// true small capitals (OpenType `smcp`) is not synthesised: one item, shaped
+// with `ShapeOptions.small_caps`.
+private void add_caps_runs(^Ctx c, i32 b, i32 style, computed.FontVariantCaps caps, []const char8 t):
+    if caps == computed.FontVariantCaps.Normal || caps == computed.FontVariantCaps.TitlingCaps:
+        i32 at = i32(#len(c.out.text))
+        c.out.text = #append(c.out.text, ..t)
+        add_item(c, ItemKind.Text, b, style, at, at + i32(#len(t)), font_for(c, style, false), false)
+        return
+    i32 full = font_for(c, style, false)
+    if caps == computed.FontVariantCaps.SmallCaps && c.out.fonts[full].small_caps:
+        // The face has true small capitals: the shaper uses them (`smcp`).
+        i32 at = i32(#len(c.out.text))
+        c.out.text = #append(c.out.text, ..t)
+        add_item(c, ItemKind.Text, b, style, at, at + i32(#len(t)), full, false, true)
+        return
+    bool lower_small = caps != computed.FontVariantCaps.Unicase
+    bool upper_small = caps == computed.FontVariantCaps.AllSmallCaps || caps == computed.FontVariantCaps.AllPetiteCaps || caps == computed.FontVariantCaps.Unicase
+    i32 n = i32(#len(t))
+    i32 i = 0
+    i32 run_start = i32(#len(c.out.text))
+    bool run_small = false
+    bool started = false
+    for i < n:
+        unicode.Decoded d = unicode.decode(t, i)
+        bool small = run_small
+        bool is_lower = unicode.simple_upper(d.cp) != d.cp
+        bool is_upper = unicode.simple_lower(d.cp) != d.cp
+        if !unicode.is_mark(d.cp) || !started:
+            small = (is_lower && lower_small) || (is_upper && upper_small)
+        if started && small != run_small:
+            i32 here = i32(#len(c.out.text))
+            add_item(c, ItemKind.Text, b, style, run_start, here, font_for(c, style, run_small), run_small)
+            run_start = here
+        run_small = small
+        started = true
+        if small && is_lower:
+            unicode.append_upper(&c.out.text, d.cp)
+        else:
+            c.out.text = #append(c.out.text, ..t[i..<i + d.len])
+        i += d.len
+    i32 end = i32(#len(c.out.text))
+    if end > run_start:
+        add_item(c, ItemKind.Text, b, style, run_start, end, font_for(c, style, run_small), run_small)
+
+// unicode.BreakOptions for a style's word-break and line-break.
+unicode.BreakOptions break_options(^Ctx c, i32 style):
+    computed.ComputedStyle s = st(c, style)
+    unicode.BreakOptions o
+    o.word_break = unicode.WordBreak.Normal
+    if s.text.word_break == computed.WordBreak.BreakAll:
+        o.word_break = unicode.WordBreak.BreakAll
+    else if s.text.word_break == computed.WordBreak.KeepAll:
+        o.word_break = unicode.WordBreak.KeepAll
+    else if s.text.word_break == computed.WordBreak.BreakWord:
+        o.word_break = unicode.WordBreak.BreakWord
+    o.line_break = unicode.LineBreakStrictness.Auto
+    if s.text.line_break == computed.LineBreak.Loose:
+        o.line_break = unicode.LineBreakStrictness.Loose
+    else if s.text.line_break == computed.LineBreak.Normal:
+        o.line_break = unicode.LineBreakStrictness.Normal
+    else if s.text.line_break == computed.LineBreak.Strict:
+        o.line_break = unicode.LineBreakStrictness.Strict
+    else if s.text.line_break == computed.LineBreak.Anywhere:
+        o.line_break = unicode.LineBreakStrictness.Anywhere
+    return o
+
+private bool same_options(unicode.BreakOptions a, unicode.BreakOptions b):
+    return a.word_break == b.word_break && a.line_break == b.line_break
+
+// Break opportunities of the paragraph (index 0 = paragraph start), tailored
+// per item (Text 3 §5): white-space nowrap/pre suppress soft wraps after
+// their characters, break-spaces allows one after every space, hyphens:
+// none removes the opportunity after a soft hyphen, and items whose
+// word-break/line-break differ from the container's use their own.
+private ref []u8 paragraph_breaks(^Ctx c, ^Ifc f):
+    []const char8 all = c.out.text
+    []const char8 p = all[f^.text_begin..<f^.text_end]
+    i32 n = i32(#len(p))
+    unicode.BreakOptions base_opt = break_options(c, c.out.boxes[f^.box].style)
+    ref []unicode.Break br = unicode.line_breaks(p, base_opt)
+    defer #delete(br)
+    ref []u8 out = #make([]u8, n + 1)
+    for q in 0..=n:
+        out[q] = u8(br[q])
+    for k in f^.item_begin..<f^.item_begin + f^.item_count:
+        Item it = c.items[k]
+        if it.kind != ItemKind.Text:
+            continue
+        i32 b = it.begin - f^.text_begin
+        i32 e = it.end - f^.text_begin
+        computed.ComputedStyle s = st(c, it.style)
+        unicode.BreakOptions o = break_options(c, it.style)
+        if !same_options(o, base_opt):
+            ref []unicode.Break own = unicode.line_breaks(p, o)
+            for q in b + 1..=e:
+                out[q] = u8(own[q])
+            #delete(own)
+        computed.WhiteSpace ws = s.text.white_space
+        for q in b + 1..=e:
+            // The opportunity after byte q - 1 belongs to the character before it.
+            if out[q] == BRK_FORCED:
+                continue
+            char8 prev = p[q - 1]
+            if !ws_wraps(ws):
+                out[q] = BRK_NONE
+            else if ws == computed.WhiteSpace.BreakSpaces && (prev == ' ' || prev == '\t') && q < n:
+                out[q] = BRK_ALLOWED
+            if s.text.hyphens == computed.Hyphens.None && q >= 2 && u8(p[q - 2]) == 0xC2 && u8(p[q - 1]) == 0xAD:
+                out[q] = BRK_NONE
+    // The end of the paragraph is not a break *between* anything.
+    out[n] = BRK_NONE
+    return out
+
+// Cuts the paragraph into pieces and measures the text ones.
+private void make_pieces(^Ctx c, ^Ifc f):
+    ref []u8 brk = paragraph_breaks(c, f)
+    defer #delete(brk)
+    i32 tb = f^.text_begin
+    unbreakable_clusters(c, f, brk[:])
+    for k in f^.item_begin..<f^.item_begin + f^.item_count:
+        Item it = c.items[k]
+        if it.kind == ItemKind.Open:
+            push_piece(c, PieceKind.Open, k, it.begin, it.end, BRK_NONE)
+        else if it.kind == ItemKind.Close:
+            push_piece(c, PieceKind.Close, k, it.begin, it.end, BRK_NONE)
+            // The opportunity at a boundary goes after the closing edges (CSS 2.1 §16.6 / Text 3 §5).
+            i32 m = i32(#len(c.pieces))
+            if m >= 2:
+                Piece prev = c.pieces[m - 2]
+                if prev.kind != PieceKind.Open && prev.end == it.begin && prev.brk != BRK_NONE:
+                    c.pieces[m - 1].brk = prev.brk
+                    c.pieces[m - 2].brk = BRK_NONE
+        else if it.kind == ItemKind.Oof:
+            push_piece(c, PieceKind.Oof, k, it.begin, it.end, BRK_NONE)
+        else if it.kind == ItemKind.Atomic:
+            push_piece(c, PieceKind.Atomic, k, it.begin, it.end, brk[it.end - tb])
+        else:
+            text_pieces(c, k, it, brk[:], tb)
+    kern_across_items(c, f^.piece_begin)
+
+// A glyph cluster is unbreakable: soft break opportunities strictly inside
+// one (a ligature such as "fi" over a break opportunity, or characters the
+// shaper merged) are removed.
+private void unbreakable_clusters(^Ctx c, ^Ifc f, []u8 brk):
+    i32 tb = f^.text_begin
+    for k in f^.item_begin..<f^.item_begin + f^.item_count:
+        Item it = c.items[k]
+        if it.kind != ItemKind.Text:
+            continue
+        i32 g = it.glyph_begin
+        for g < it.glyph_end:
+            i32 cl = c.glyphs[g].cluster
+            i32 h = g + 1
+            for h < it.glyph_end && c.glyphs[h].cluster == cl:
+                h += 1
+            i32 nxt = c.glyphs[h].cluster if h < it.glyph_end else it.end
+            // The segment may end at a tab or segment break before the next cluster.
+            i32 q = cl + 1
+            for q < nxt && q < it.end:
+                char8 ch = c.out.text[q]
+                if ch == '\t' || ch == '\n':
+                    break
+                if brk[q - tb] == BRK_ALLOWED:
+                    brk[q - tb] = BRK_NONE
+                q += 1
+            g = h
+
+// CSS Text 3, "Shaping Across Element Boundaries": shaping is not broken
+// at an inline box boundary that changes nothing about the text. Text items
+// are shaped apart, so the kerning of the glyph pair across such a boundary
+// is measured by shaping the pair and added here, to the earlier piece (as
+// Blink attributes it); paint draws each item's own glyphs, the later one
+// starting that much earlier. Ligatures across the boundary are not formed.
+// Only where the font and shaping options are the same, nothing with a width
+// (margin, border, padding) or a break opportunity is between, and
+// letter-spacing is 0 (a conservative choice: with spacing the pair is not
+// adjusted).
+private void kern_across_items(^Ctx c, i32 first):
+    i32 prev = -1
+    for k in first..<i32(#len(c.pieces)):
+        Piece p = c.pieces[k]
+        if p.kind == PieceKind.Open || p.kind == PieceKind.Close:
+            if p.brk != BRK_NONE || has_inline_edge(c, c.items[p.item].style, p.kind == PieceKind.Open):
+                prev = -1
+            continue
+        if p.kind != PieceKind.Text:
+            prev = -1
+            continue
+        if prev >= 0:
+            Piece a = c.pieces[prev]
+            Item ia = c.items[a.item]
+            Item ib = c.items[p.item]
+            bool ok = a.item != p.item && ia.font == ib.font && ia.smcp == ib.smcp && a.brk == BRK_NONE && a.trail_bytes == 0 && p.lead_bytes == 0
+            ok = ok && a.end == p.begin && a.end > a.begin && p.end > p.begin && !is_wbr_item(c, ia) && !is_wbr_item(c, ib)
+            ok = ok && letter_spacing_of(c, ia.style) == 0.0 && letter_spacing_of(c, ib.style) == 0.0
+            if ok:
+                c.pieces[prev].width += pair_kern(c, ia, a.end, p.begin)
+        prev = k
+
+// Whether an inline box styled `style` has a margin, border or padding on its start (or end) side.
+private bool has_inline_edge(^Ctx c, i32 style, bool start):
+    base.Edges mg = margin_of(c, style, -1.0)
+    base.Edges bd = border_of(c, style)
+    base.Edges pd = padding_of(c, style, -1.0)
+    if start:
+        return mg.left != 0.0 || bd.left != 0.0 || pd.left != 0.0
+    return mg.right != 0.0 || bd.right != 0.0 || pd.right != 0.0
+
+// The kerning between the code point ending at byte `a_end` and the one
+// starting at `b_begin` (paragraph text), in item `ia`'s font: the pair's
+// shaped advance minus the two advances (0 at a soft hyphen).
+private f32 pair_kern(^Ctx c, Item ia, i32 a_end, i32 b_begin):
+    i32 font = ia.font
+    text.ShapeOptions o = item_options(c, ia)
+    []const char8 all = c.out.text
+    unicode.Decoded la = unicode.decode_last(all, a_end)
+    unicode.Decoded fb = unicode.decode(all, b_begin)
+    if la.cp == 0xAD || fb.cp == 0xAD:
+        return 0.0
+    []const char8 sa = all[a_end - la.len..<a_end]
+    []const char8 sb = all[b_begin..<b_begin + fb.len]
+    ref []char8 pair = #make([]char8, 0)
+    defer #delete(pair)
+    pair = #append(pair, ..sa)
+    pair = #append(pair, ..sb)
+    []const char8 pv = pair
+    return advance(c, font, pv, o) - advance(c, font, sa, o) - advance(c, font, sb, o)
+
+private void push_piece(^Ctx c, PieceKind kind, i32 item, i32 begin, i32 end, u8 brk):
+    Piece p
+    p.kind = kind
+    p.item = item
+    p.begin = begin
+    p.end = end
+    p.brk = brk
+    c.pieces = #append(c.pieces, p)
+
+private void text_pieces(^Ctx c, i32 k, Item it, []u8 brk, i32 tb):
+    []const char8 all = c.out.text
+    i32 start = it.begin
+    i32 q = it.begin
+    for q < it.end:
+        char8 ch = all[q]
+        if ch == '\t' || ch == '\n':
+            if q > start:
+                add_text_piece(c, k, it, start, q, brk[q - tb])
+            PieceKind pk = PieceKind.Tab if ch == '\t' else PieceKind.Newline
+            u8 b = brk[q + 1 - tb]
+            if ch == '\n':
+                b = BRK_FORCED
+            push_piece(c, pk, k, q, q + 1, b)
+            q += 1
+            start = q
+            continue
+        q += 1
+        if q < it.end && brk[q - tb] != BRK_NONE && all[q] != '\t' && all[q] != '\n':
+            add_text_piece(c, k, it, start, q, brk[q - tb])
+            start = q
+    if it.end > start:
+        add_text_piece(c, k, it, start, it.end, brk[it.end - tb])
+
+// The first glyph of item `it` whose cluster is at or after byte `at`
+// (clusters ascend: the subset is left-to-right).
+i32 first_glyph_at(^Ctx c, Item it, i32 at):
+    i32 lo = it.glyph_begin
+    i32 hi = it.glyph_end
+    for lo < hi:
+        i32 mid = lo + (hi - lo) / 2
+        if c.glyphs[mid].cluster < at:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+// Whether a soft hyphen (U+00AD) starts at byte `at` of Layout.text.
+bool shy_at(^Ctx c, i32 at):
+    return at + 1 < i32(#len(c.out.text)) && u8(c.out.text[at]) == 0xC2 && u8(c.out.text[at + 1]) == 0xAD
+
+// The advance of the glyphs of item `it` whose cluster starts in
+// `begin..<end`, soft hyphens skipped.
+f32 glyph_width(^Ctx c, Item it, i32 begin, i32 end):
+    f32 w = 0.0
+    i32 g = first_glyph_at(c, it, begin)
+    for g < it.glyph_end && c.glyphs[g].cluster < end:
+        if !shy_at(c, c.glyphs[g].cluster):
+            w += c.glyphs[g].advance
+        g += 1
+    return w
+
+// Measures text `begin..<end` of item `it`: the shaped advance with soft
+// hyphens removed, plus letter-spacing after every grapheme cluster and
+// word-spacing after every word separator (Text 3 §8).
+f32 measure_text(^Ctx c, Item it, i32 begin, i32 end):
+    if end <= begin || is_wbr_item(c, it):
+        return 0.0
+    []const char8 all = c.out.text
+    []const char8 s = all[begin..<end]
+    f32 w = glyph_width(c, it, begin, end)
+    f32 ls = letter_spacing_of(c, it.style)
+    f32 ws = word_spacing_of(c, it.style)
+    if ls != 0.0:
+        w += ls * f32(unicode.grapheme_count(s))
+    if ws != 0.0:
+        w += ws * f32(count_separators(s))
+    return w
+
+// Whether `s` holds U+00AD.
+bool strings_has_shy([]const char8 s):
+    i32 n = i32(#len(s))
+    for i in 0..<n - 1:
+        if u8(s[i]) == 0xC2 && u8(s[i + 1]) == 0xAD:
+            return true
+    return false
+
+// `s` without U+00AD. Caller owns.
+ref []char8 strip_shy([]const char8 s):
+    ref []char8 out = #make([]char8, 0)
+    i32 n = i32(#len(s))
+    i32 i = 0
+    for i < n:
+        if i + 1 < n && u8(s[i]) == 0xC2 && u8(s[i + 1]) == 0xAD:
+            i += 2
+            continue
+        out = #append(out, s[i])
+        i += 1
+    return out
+
+// How many word-separator characters `s` holds.
+i32 count_separators([]const char8 s):
+    i32 n = 0
+    i32 i = 0
+    i32 len = i32(#len(s))
+    for i < len:
+        unicode.Decoded d = unicode.decode(s, i)
+        if is_word_separator(d.cp):
+            n += 1
+        i += d.len
+    return n
+
+private void add_text_piece(^Ctx c, i32 k, Item it, i32 begin, i32 end, u8 brk):
+    []const char8 all = c.out.text
+    computed.ComputedStyle s = st(c, it.style)
+    computed.WhiteSpace ws = s.text.white_space
+    Piece p
+    p.kind = PieceKind.Text
+    p.item = k
+    p.begin = begin
+    p.end = end
+    p.brk = brk
+    p.width = measure_text(c, it, begin, end)
+    []const char8 txt = all[begin..<end]
+    p.seps = count_separators(txt)
+    p.clusters = 0 if is_wbr_item(c, it) else unicode.grapheme_count(txt)
+    // Trailing spaces: removed if collapsible, hanging if pre-wrap (Text 3 §4.1.2).
+    if ws_collapses(ws) || ws == computed.WhiteSpace.PreWrap:
+        i32 t = end
+        for t > begin && all[t - 1] == ' ':
+            t -= 1
+        if t < end:
+            p.trail_bytes = end - t
+            p.trail = measure_text(c, it, t, end)
+            p.trail_seps = end - t
+    if ws_collapses(ws) && all[begin] == ' ':
+        p.lead_bytes = 1
+        p.lead = measure_text(c, it, begin, begin + 1)
+    if s.text.hyphens != computed.Hyphens.None && end - begin >= 2 && u8(all[end - 2]) == 0xC2 && u8(all[end - 1]) == 0xAD:
+        p.hyphen = true
+    c.pieces = #append(c.pieces, p)

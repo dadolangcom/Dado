@@ -1,0 +1,276 @@
+package layout
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/diag"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/textcache"
+
+// The layout state of one document: inputs, the output being built, caches.
+type Ctx:
+    ^styletree.Tree tree
+    ^computed.StyleStore ss
+    // The text system: fonts, metrics, shaping.
+    text.TextSystem ts
+    // Shaped runs remembered across layouts (nil: shape every time).
+    ^textcache.Cache cache
+    ^diag.List diags
+    Layout out
+    base.Size viewport
+    // Per style index: its font (Layout.fonts index) and its synthesised
+    // small-caps font, or -1 when not looked up yet.
+    ref []i32 style_font
+    ref []i32 style_small_font
+    // Per box: cached min-content / max-content inline sizes of the content box (-1 unknown).
+    ref []f32 min_cache
+    ref []f32 max_cache
+    // Per box: its inline formatting context in `ifcs` (-1 = not built yet).
+    ref []i32 ifc_of
+    ref []Ifc ifcs
+    ref []Item items
+    ref []Piece pieces
+    // Shaped glyphs of the items (Item.glyph_begin..<glyph_end); clusters are
+    // absolute byte offsets into Layout.text.
+    ref []text.Glyph glyphs
+    // Scratch for shaping.
+    text.GlyphRun run
+    // IMP0001 notes already given (unused since flex and positioning are implemented).
+    bool noted_flex
+    bool noted_sticky
+    bool noted_abs
+    // Scratch for family name lists.
+    ref [][]const char8 family_names
+    // Per box: its last trial layout (flex measuring, see flex.dado `measure`).
+    ref []Measured measured
+    // Absolutely positioned and fixed boxes waiting for their containing
+    // block to finish layout (positioned.dado).
+    ref []Pending pending
+    // A relayout update (reuse.dado): the boxes it changed (their nodes'
+    // changes, or their children).
+    ref []i32 touched
+    // Out-of-flow boxes of the boundary being asked whose containing block
+    // is outside it and which must be laid out again or moved (reuse.dado).
+    ref []MovedAbs moved
+    // Per styletree node: its first box, or -1 (built on first use, positioned.dado).
+    ref []i32 node_box
+    // The outside marker box (BoxKind.Marker) of the list item being laid
+    // out whose first line box has not been made yet, or -1. That line box
+    // holds the marker's inline box too (block.dado, inline_lines.dado).
+    i32 line_marker
+    // > 0 inside a trial layout (undone with frag_reset: flex measuring).
+    i32 trial_depth
+    // Every layout_block call of this pass (reuse.dado).
+    ref []CallRecord calls
+    // Per fragment: the fragment whose child list it was linked into, or -1
+    // (frag_reset repairs those lists).
+    ref []i32 frag_link
+    // Per box: its latest record in `calls` (chained by CallRecord.next), or -1.
+    ref []i32 call_head
+    // Tables laid out in this pass: grids, collapsed borders, column constraints (table.dado).
+    TableCache tables
+    // Grid containers laid out in this pass (grid.dado): each one's lines
+    // and names, for its absolutely positioned children's grid areas.
+    ref []GridSave grid_saves
+    ref []f32 grid_pos
+    ref []GridName grid_names
+
+// The ComputedStyle at `i`.
+computed.ComputedStyle st(^Ctx c, i32 i):
+    return c.ss.styles[i]
+
+// The used px of `lp` against `basis`; an indefinite basis (< 0) makes a percentage 0.
+f32 lp(^Ctx c, computed.LengthPercentage v, f32 basis):
+    f32 b = basis if basis >= 0.0 else 0.0
+    return computed.resolve_in(c.ss, v, b)
+
+// A margin's used value against the containing block width (auto → 0).
+f32 margin(^Ctx c, computed.LpAuto m, f32 cbw):
+    if m.auto:
+        return 0.0
+    return lp(c, m.lp, cbw)
+
+// Padding (never negative) against the containing block width.
+f32 pad(^Ctx c, computed.LengthPercentage v, f32 cbw):
+    f32 p = lp(c, v, cbw)
+    return p if p > 0.0 else 0.0
+
+// Used paddings of `style` against containing block width `cbw` (-1: percentages are 0).
+base.Edges padding_of(^Ctx c, i32 style, f32 cbw):
+    computed.ComputedStyle s = st(c, style)
+    return base.Edges(pad(c, s.box.padding_top, cbw), pad(c, s.box.padding_right, cbw), pad(c, s.box.padding_bottom, cbw), pad(c, s.box.padding_left, cbw))
+
+// Used border widths of `style`.
+base.Edges border_of(^Ctx c, i32 style):
+    computed.ComputedStyle s = st(c, style)
+    return base.Edges(s.border.top.width, s.border.right.width, s.border.bottom.width, s.border.left.width)
+
+// Margins with `auto` as 0.
+base.Edges margin_of(^Ctx c, i32 style, f32 cbw):
+    computed.ComputedStyle s = st(c, style)
+    return base.Edges(margin(c, s.box.margin_top, cbw), margin(c, s.box.margin_right, cbw), margin(c, s.box.margin_bottom, cbw), margin(c, s.box.margin_left, cbw))
+
+// Reports an IMP0001 note (in the subset, not implemented yet).
+void not_implemented(^Ctx c, []const char8 what):
+    diag.report(c.diags, "IMP0001", diag.Severity.Note, diag.Why.NotImplemented, base.NO_SPAN, what, "this is in the subset (SUBSET.md) but layout does not implement it yet", "")
+
+// ---------------------------------------------------------------------
+// Fonts
+
+// The font of `style` (Layout.fonts index); `small` asks for the
+// synthesised small-caps font (SMALL_CAPS_SCALE × the size).
+i32 font_for(^Ctx c, i32 style, bool small):
+    for i32(#len(c.style_font)) <= style:
+        c.style_font = #append(c.style_font, -1)
+        c.style_small_font = #append(c.style_small_font, -1)
+    i32 have = c.style_small_font[style] if small else c.style_font[style]
+    if have >= 0:
+        return have
+    computed.ComputedStyle s = st(c, style)
+    text.FontRequest rq
+    rq.size = s.font.size * SMALL_CAPS_SCALE if small else s.font.size
+    rq.weight = s.font.weight
+    rq.style = text.FontStyle.Normal
+    if s.font.style.kind == computed.FontStyleKind.Italic:
+        rq.style = text.FontStyle.Italic
+    else if s.font.style.kind == computed.FontStyleKind.Oblique:
+        rq.style = text.FontStyle.Oblique
+    rq.oblique_angle = s.font.style.angle
+    rq.stretch = s.font.stretch
+    i32 found = -1
+    for i in 0..<#len(c.out.fonts):
+        FontInfo f = c.out.fonts[i]
+        if f.family_begin == s.font.family.begin && f.family_count == s.font.family.count && same_request(f.request, rq):
+            found = i32(i)
+            break
+    if found < 0:
+        #truncate(c.family_names, 0)
+        for k in 0..<s.font.family.count:
+            computed.FamilyEntry e = c.ss.families[s.font.family.begin + k]
+            if e.generic == computed.GenericFamily.Named:
+                c.family_names = #append(c.family_names, computed.text_of(c.ss, e.name))
+            else:
+                c.family_names = #append(c.family_names, generic_name(e.generic))
+        i32 h = c.ts.font(c.family_names[:], rq)
+        FontInfo fi
+        fi.handle = h
+        fi.metrics = c.ts.metrics(h)
+        fi.small_caps = c.ts.has_small_caps(h)
+        fi.family_begin = s.font.family.begin
+        fi.family_count = s.font.family.count
+        fi.request = rq
+        found = i32(#len(c.out.fonts))
+        c.out.fonts = #append(c.out.fonts, fi)
+    if small:
+        c.style_small_font[style] = found
+    else:
+        c.style_font[style] = found
+    return found
+
+// The metrics of Layout.fonts entry `font`.
+text.FontMetrics metrics(^Ctx c, i32 font):
+    return c.out.fonts[font].metrics
+
+// The advance of `s` shaped in Layout.fonts entry `font` (no spacing).
+f32 advance(^Ctx c, i32 font, []const char8 s, text.ShapeOptions o):
+    if #len(s) == 0:
+        return 0.0
+    shape_run(c, c.out.fonts[font].handle, s, o)
+    return c.run.width
+
+// Shapes paragraph text `begin..<end` (Layout.text) in Layout.fonts entry
+// `font` and appends the glyphs to `dst`, clusters made absolute. Tabs and
+// segment breaks are not shaped (a TextSystem shapes one line): the text is
+// shaped in segments between them, and they get no glyph.
+void shape_range(^Ctx c, i32 font, i32 begin, i32 end, text.ShapeOptions o, ^ref []text.Glyph dst):
+    i32 h = c.out.fonts[font].handle
+    i32 s = begin
+    for s < end:
+        i32 e = s
+        for e < end && c.out.text[e] != '\t' && c.out.text[e] != '\n':
+            e += 1
+        if e > s:
+            []const char8 all = c.out.text
+            shape_run(c, h, all[s..<e], o)
+            for g in c.run.glyphs:
+                text.Glyph x = g
+                x.cluster += s
+                dst^ = #append(dst^, x)
+        s = e + 1
+
+// Shapes `s` in TextSystem handle `h` into `c.run`, through the shaped-run
+// cache when there is one.
+void shape_run(^Ctx c, i32 h, []const char8 s, text.ShapeOptions o):
+    if c.cache != nil:
+        textcache.shape(c.cache, &c.ts, h, s, o, &c.run)
+    else:
+        c.ts.shape(h, s, o, &c.run)
+
+// The used line-height of `style` (CSS 2.1 §10.8.1; normal = ascent + descent + line gap).
+f32 line_height(^Ctx c, i32 style):
+    computed.ComputedStyle s = st(c, style)
+    if s.font.line_height.kind == computed.LineHeightKind.Number:
+        return s.font.line_height.value * s.font.size
+    if s.font.line_height.kind == computed.LineHeightKind.Px:
+        return s.font.line_height.value
+    text.FontMetrics m = metrics(c, font_for(c, style, false))
+    return m.ascent + m.descent + m.line_gap
+
+// The half-leading above a line's content area (CSS 2.1 §10.8.1), floored
+// to a whole pixel as Chrome does (Blink's CalculateLeadingSpace floors the
+// ascent side; the descent side gets the rest).
+f32 half_leading(f32 lh, text.FontMetrics m):
+    f32 h = (lh - m.ascent - m.descent) / 2.0
+    f32 t = f32(i32(h))
+    if t > h:
+        t -= 1.0
+    return t
+
+// The size factor of synthesised small capitals (Fonts 4 §2.6 leaves it to
+// the UA; 0.7 is what Gecko and Blink use).
+const f32 SMALL_CAPS_SCALE = 0.7
+
+private bool same_request(text.FontRequest a, text.FontRequest b):
+    return a.size == b.size && a.weight == b.weight && a.style == b.style && a.oblique_angle == b.oblique_angle && a.stretch == b.stretch
+
+// The family name a generic family is asked for with (text.FontRequest's family list).
+[]const char8 generic_name(computed.GenericFamily g):
+    switch g:
+        case computed.GenericFamily.Serif:
+            return "serif"
+        case computed.GenericFamily.SansSerif:
+            return "sans-serif"
+        case computed.GenericFamily.Cursive:
+            return "cursive"
+        case computed.GenericFamily.Fantasy:
+            return "fantasy"
+        case computed.GenericFamily.Monospace:
+            return "monospace"
+        case computed.GenericFamily.SystemUi:
+            return "system-ui"
+        case computed.GenericFamily.Emoji:
+            return "emoji"
+        case computed.GenericFamily.Math:
+            return "math"
+        case computed.GenericFamily.Fangsong:
+            return "fangsong"
+        case computed.GenericFamily.UiSerif:
+            return "ui-serif"
+        case computed.GenericFamily.UiSansSerif:
+            return "ui-sans-serif"
+        case computed.GenericFamily.UiMonospace:
+            return "ui-monospace"
+        case computed.GenericFamily.UiRounded:
+            return "ui-rounded"
+        case computed.GenericFamily.Named:
+            return "serif"
+        else:
+            return "serif"
+
+// The larger of two.
+f32 maxf(f32 a, f32 b):
+    return a if a > b else b
+
+// The smaller of two.
+f32 minf(f32 a, f32 b):
+    return a if a < b else b

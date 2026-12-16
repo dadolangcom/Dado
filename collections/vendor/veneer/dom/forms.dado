@@ -1,0 +1,1200 @@
+package dom
+
+// Form controls (FORMS.md): the document's form
+// state, activation behaviour, submission and reset with their events,
+// interactive validation, input/change helpers, focus, and the `FormHost`
+// provider for what only the page host can do.
+//
+// **Form state is not DOM.** Every value, checkedness, selectedness and
+// selection lives in the document's `forms.Store` (one per attached
+// document, made on first use, freed by `detach`). Changing it never bumps
+// `generation()`: each change goes to the host as `control_changed(n,
+// CHG_*)` (the store also records it for `forms.take_dirty`: a radio group,
+// a reset, an option's select change several controls, and the host reads
+// the full set there). What *is* DOM — the `value` attribute behind
+// `defaultValue`, a button's `value`, `textarea.defaultValue`, an option's
+// `value` — goes through mutate.dado and bumps the generation as any
+// mutation does.
+//
+// **Activation** (DOM §2.9, HTML §4.10.5.1.15–22, §4.10.6, §4.10.4): a
+// `click` that is a MouseEvent (trusted, `element_click`, or marked with
+// `event_set_mouse`) finds its activation target in `dispatch_event`
+// (events.dado calls `activation_begin`/`activation_end` here): a checkbox
+// toggles (a radio is checked) before any listener runs, is restored if the
+// click is canceled, and fires `input` then `change` after it otherwise (not
+// for a radio that was already checked, as Chrome); a submit or image button
+// submits its form owner, a reset button resets it; a label forwards a click
+// to its labeled control unless the click came from the control or from
+// interactive content inside the label. Links and `summary` are activation
+// targets (so a label around them does not forward) whose behaviour is the
+// host's.
+//
+// Everything a script calls takes and answers seam-safe types; `form_store`
+// and the FormHost registration are host-only.
+
+import "core:strings"
+import "core:math"
+import forms "vendor:veneer/forms"
+import lexbor "vendor:lexbor"
+
+// HTML InvalidStateError (also `Failure.INVALID_STATE`).
+const i32 INVALID_STATE = 608
+
+// What the page host does for forms (registered per document, like
+// LayoutQueries).
+trait FormHost:
+    // Focus (HTML focusing steps): the host fires focus/blur events itself,
+    // and ignores an element that is not focusable. `visible`: the element
+    // takes keyboard input (`:focus-visible` for script focus).
+    void focus_element(^self, Node n, bool visible)
+    void blur_element(^self, Node n)
+    Node focused_element(^self)
+    // A control's rendered state changed (CHG_* bits): no DOM generation bump.
+    void control_changed(^self, Node n, u32 what)
+    // A submission to hand to the host application (form data built by
+    // forms/: `forms.submission(dom.form_store(), form, submitter)`).
+    // `submitter` is Node(0) when the form submitted itself.
+    void submitted(^self, Node form, Node submitter)
+    // reportValidity / interactive validation chose `n`: show `message`.
+    void report_invalid(^self, Node n, []const char8 message)
+
+// The host when none is registered: nothing is focused and nothing happens.
+type NoFormHost using FormHost:
+    i32 unused
+
+    void focus_element(^self, Node n, bool visible):
+        pass
+
+    void blur_element(^self, Node n):
+        pass
+
+    Node focused_element(^self):
+        return Node(0)
+
+    void control_changed(^self, Node n, u32 what):
+        pass
+
+    void submitted(^self, Node form, Node submitter):
+        pass
+
+    void report_invalid(^self, Node n, []const char8 message):
+        pass
+
+private NoFormHost g_no_form_host
+
+// One attached document's form side.
+private type DocForms:
+    i64 doc
+    ref forms.Store store
+    FormHost host
+    bool has_host
+    // Forms whose submission events are being fired (HTML "firing
+    // submission events"), elements whose `click()` is in progress (HTML
+    // "click in progress flag"): lexbor node addresses (false = not).
+    {u64: bool} firing
+    {u64: bool} clicking
+    // Controls owed a `select` event (queued: `flush_form_events`).
+    ref []Node queued_select
+
+private ref []DocForms g_forms
+
+// The current document's slot in g_forms (-1 when none is attached, or
+// none was made yet and `create` is false).
+private i64 forms_slot(bool create):
+    if !attached():
+        return -1
+    for i in 0..<#len(g_forms):
+        if g_forms[i].doc == current_id:
+            return i
+    if !create:
+        return -1
+    DocForms d
+    d.doc = current_id
+    using #heap:
+        d.store = #new(forms.Store)
+        d.store^ = forms.new_store()
+        g_forms = #append(g_forms, d)
+    return #len(g_forms) - 1
+
+// detach (state.dado): frees document `doc`'s store and queue.
+private void forms_forget(i64 doc):
+    for i in 0..<#len(g_forms):
+        if g_forms[i].doc != doc:
+            continue
+        using #heap:
+            forms.free_store(g_forms[i].store)
+            #delete(g_forms[i].store)
+            #delete(g_forms[i].queued_select)
+        for j in i..<#len(g_forms) - 1:
+            g_forms[j] = g_forms[j + 1]
+        #truncate(g_forms, #len(g_forms) - 1)
+        return
+
+// Registers the current document's form host: pass a pointer to the
+// implementer itself (never a trait value), which must
+// stay where it is while registered. Replaces any earlier one.
+void set_form_host(^FormHost h):
+    i64 i = forms_slot(true)
+    if i < 0:
+        return
+    g_forms[i].host = h
+    g_forms[i].has_host = true
+
+// Forgets the current document's form host.
+void clear_form_host():
+    i64 i = forms_slot(false)
+    if i >= 0:
+        g_forms[i].has_host = false
+
+private FormHost host():
+    i64 i = forms_slot(false)
+    if i >= 0 && g_forms[i].has_host:
+        return g_forms[i].host
+    FormHost none = g_no_form_host
+    return none
+
+// The document's form state (host-only: lexbor/forms types); nil when no
+// document is attached. Made on first use; stays where it is until `detach`.
+^forms.Store form_store():
+    i64 i = forms_slot(true)
+    if i < 0:
+        return nil
+    return g_forms[i].store
+
+// The DOM changed (state.dado `touched`, wherever the generation bumps): the
+// store's document index is rebuilt on next use. No store is made for it.
+private void forms_dom_changed():
+    i64 i = forms_slot(false)
+    if i >= 0:
+        forms.dom_changed(g_forms[i].store)
+
+// Attribute `name` of `el` was set or removed (mutate.dado): controls whose
+// state follows the attribute follow it again (forms.attribute_changed).
+private void forms_attribute_changed(lexbor.Node el, []const char8 name):
+    i64 i = forms_slot(false)
+    if i >= 0:
+        forms.attribute_changed(g_forms[i].store, el, name)
+
+// Tells the host that `el`'s rendered state changed (no generation bump).
+private void changed(lexbor.Node el, u32 what):
+    FormHost h = host()
+    h.control_changed(node_of(el), what)
+
+// ── kinds ────────────────────────────────────────────────────────────────────
+
+private bool is_text_kind(forms.Kind k):
+    return k == forms.Kind.Text || k == forms.Kind.Search || k == forms.Kind.Tel || k == forms.Kind.Url || k == forms.Kind.Email || k == forms.Kind.Password
+
+// The value mode "value" (§4.10.5.4) or a textarea's raw value: kept in the store.
+private bool stored_value(forms.Kind k):
+    return is_text_kind(k) || k == forms.Kind.Number || k == forms.Kind.Range || k == forms.Kind.TextArea
+
+// Whether the selection APIs apply (§4.10.5 table; textarea §4.10.18.8).
+private bool selection_applies(forms.Kind k):
+    return k == forms.Kind.Text || k == forms.Kind.Search || k == forms.Kind.Tel || k == forms.Kind.Url || k == forms.Kind.Password || k == forms.Kind.TextArea
+
+// Whether `select()` applies (it also does on email and number).
+private bool select_applies(forms.Kind k):
+    return selection_applies(k) || k == forms.Kind.Email || k == forms.Kind.Number
+
+private bool is_input_kind(forms.Kind k):
+    return (u8(k) >= u8(forms.Kind.Text) && u8(k) <= u8(forms.Kind.Image))
+
+// Listed elements (§4.10.2) as `elements` lists them (image buttons excluded).
+private bool in_elements(forms.Kind k):
+    return (is_input_kind(k) && k != forms.Kind.Image) || k == forms.Kind.Button || k == forms.Kind.Fieldset || k == forms.Kind.TextArea || k == forms.Kind.Select || k == forms.Kind.Output
+
+private bool html_el(lexbor.Node el, []const char8 name):
+    return lexbor.is_element(el) && lexbor.namespace_of(el) == lexbor.Namespace.Html && lexbor.local_name(el) == name
+
+// A `<button>`'s type state: "submit" (missing or invalid), "reset", "button".
+private []const char8 button_type(lexbor.Node el):
+    ([]const char8 t, bool has) = lexbor.get_attr(el, "type")
+    if has && strings.equal_fold(t, "reset"):
+        return "reset"
+    if has && strings.equal_fold(t, "button"):
+        return "button"
+    return "submit"
+
+// Whether `el` is a submit button (§4.10.2): input submit/image, button submit.
+private bool is_submit_button(lexbor.Node el):
+    forms.Kind k = forms.kind_of(el)
+    if k == forms.Kind.Submit || k == forms.Kind.Image:
+        return true
+    return k == forms.Kind.Button && button_type(el) == "submit"
+
+private bool is_reset_button(lexbor.Node el):
+    forms.Kind k = forms.kind_of(el)
+    return k == forms.Kind.Reset || (k == forms.Kind.Button && button_type(el) == "reset")
+
+// Elements that take keyboard input (script focus shows :focus-visible).
+private bool keyboard_input(lexbor.Node el):
+    forms.Kind k = forms.kind_of(el)
+    return is_text_kind(k) || k == forms.Kind.Number || k == forms.Kind.TextArea
+
+// The select an option belongs to (through an optgroup), or nil.
+private lexbor.Node select_of(lexbor.Node opt):
+    lexbor.Node p = lexbor.parent(opt)
+    if p != nil && html_el(p, "optgroup"):
+        p = lexbor.parent(p)
+    if p != nil && html_el(p, "select"):
+        return p
+    return nil
+
+private lexbor.Node tree_root(lexbor.Node el):
+    lexbor.Node r = el
+    lexbor.Node p = lexbor.parent(r)
+    for p != nil:
+        r = p
+        p = lexbor.parent(r)
+    return r
+
+// Whether `a` is `b` or inside it.
+private bool inclusive_descendant(lexbor.Node a, lexbor.Node b):
+    lexbor.Node c = a
+    for c != nil:
+        if c == b:
+            return true
+        c = lexbor.parent(c)
+    return false
+
+private ref []Node handles(^ref []lexbor.Node els):
+    ref []Node out
+    for el in els^:
+        out = #append(out, node_of(el))
+    return out
+
+private !lexbor.Node need_kind(Node n, ^forms.Kind k):
+    try lexbor.Node el = need_element(n)
+    k^ = forms.kind_of(el)
+    return el
+
+private Failure invalid_state(Node n, []const char8 what):
+    return failed(Failure.INVALID_STATE, #format(what, " does not apply to Node(", i64(n), ") (InvalidStateError)"))
+
+// ── values and state ─────────────────────────────────────────────────────────
+// Each fails NOT_ELEMENT / BAD_HANDLE as usual, INVALID_STATE where HTML throws.
+
+// The IDL `value` (input, textarea, select, option, button, output): ""
+// for any other element.
+!ref []char8 value(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k == forms.Kind.None:
+        return strings.clone("")
+    return forms.value(form_store(), el)
+
+// Setting `value`: the stored value for text kinds, number, range and
+// textarea (sanitized, dirty, caret to the end; no generation bump); the
+// `value` attribute for the other input types, buttons and options; the
+// first option with that value for a select (none: no option selected); the
+// text content for an output.
+!void set_value(Node n, []const char8 v):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if stored_value(k):
+        try forms.set_value(form_store(), el, v) else:
+            fail invalid_state(n, "setting value")
+        changed(el, forms.CHG_VALUE)
+        return
+    if k == forms.Kind.Select:
+        ^forms.Store s = form_store()
+        ref []lexbor.Node opts = forms.options_of(el)
+        i32 at = -1
+        for i in 0..<#len(opts):
+            ref []char8 ov = forms.value(s, opts[i])
+            []const char8 ovs = ov
+            bool hit = ovs == v
+            #delete(ov)
+            if hit:
+                at = i32(i)
+                break
+        #delete(opts)
+        forms.set_selected_index(s, el, at)
+        changed(el, forms.CHG_VALUE)
+        return
+    if k == forms.Kind.Output:
+        try set_text(n, v)
+        return
+    if is_input_kind(k) || k == forms.Kind.Button || k == forms.Kind.Option || k == forms.Kind.Progress || k == forms.Kind.Meter:
+        try set_attr(n, "value", v)
+        if k == forms.Kind.Option:
+            lexbor.Node sel = select_of(el)
+            if sel != nil:
+                changed(sel, forms.CHG_VALUE)
+    return
+
+// `defaultValue`: the value attribute, a textarea's (or output's) text.
+!ref []char8 default_value(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k == forms.Kind.None:
+        return strings.clone("")
+    return forms.default_value(el)
+
+// Setting `defaultValue` (a DOM change: bumps the generation).
+!void set_default_value(Node n, []const char8 v):
+    forms.Kind k
+    try lexbor.Node _ = need_kind(n, &k)
+    if k == forms.Kind.TextArea || k == forms.Kind.Output:
+        try set_text(n, v)
+        return
+    if k != forms.Kind.None:
+        try set_attr(n, "value", v)
+    return
+
+// Checkedness (checkbox, radio; false for anything else).
+!bool checked(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k != forms.Kind.Checkbox && k != forms.Kind.Radio:
+        return false
+    return forms.checked(form_store(), el)
+
+// Setting `checked`: dirty checkedness; a radio unchecks its group. No events.
+!void set_checked(Node n, bool on):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k != forms.Kind.Checkbox && k != forms.Kind.Radio:
+        return
+    forms.set_checked(form_store(), el, on)
+    changed(el, forms.CHG_CHECKED)
+    return
+
+!bool indeterminate(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if !is_input_kind(k):
+        return false
+    return forms.indeterminate(form_store(), el)
+
+!void set_indeterminate(Node n, bool on):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if !is_input_kind(k):
+        return
+    forms.set_indeterminate(form_store(), el, on)
+    changed(el, forms.CHG_CHECKED)
+    return
+
+// `selectedIndex` of a select (-1: none); of an option, its `index`.
+!i64 selected_index(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k == forms.Kind.Select:
+        return forms.selected_index(form_store(), el)
+    if k == forms.Kind.Option:
+        lexbor.Node sel = select_of(el)
+        if sel == nil:
+            return 0
+        ref []lexbor.Node opts = forms.options_of(sel)
+        i64 at = 0
+        for i in 0..<#len(opts):
+            if opts[i] == el:
+                at = i
+        #delete(opts)
+        return at
+    return -1
+
+!void set_selected_index(Node n, i64 i):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k != forms.Kind.Select:
+        return
+    forms.set_selected_index(form_store(), el, i32(i))
+    changed(el, forms.CHG_VALUE)
+    return
+
+// An option's selectedness.
+!bool option_selected(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k != forms.Kind.Option:
+        return false
+    return forms.option_selected(form_store(), el)
+
+// Setting `option.selected` (the selectedness setting algorithm runs on its select).
+!void set_option_selected(Node n, bool on):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k != forms.Kind.Option:
+        return
+    forms.set_option_selected(form_store(), el, on)
+    lexbor.Node sel = select_of(el)
+    changed(sel if sel != nil else el, forms.CHG_VALUE)
+    return
+
+// A select's list of options (§4.10.7), in tree order (a snapshot).
+!ref []Node select_options(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if k != forms.Kind.Select:
+        return #make([]Node, 0)
+    ref []lexbor.Node opts = forms.options_of(el)
+    ref []Node out = handles(&opts)
+    #delete(opts)
+    return out
+
+// The selected options of a select (`selectedOptions`, a snapshot).
+!ref []Node selected_options(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    ref []Node out
+    if k != forms.Kind.Select:
+        return out
+    ^forms.Store s = form_store()
+    ref []lexbor.Node opts = forms.options_of(el)
+    for o in opts:
+        if forms.option_selected(s, o):
+            out = #append(out, node_of(o))
+    #delete(opts)
+    return out
+
+// The `type` IDL value: an input's canonical type ("text" for an out or
+// invalid one), "textarea", "select-one"/"select-multiple", a button's type
+// state, "output", "fieldset"; "" for anything else.
+!ref []char8 input_type(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if is_input_kind(k):
+        return strings.clone(forms.input_type(el))
+    if k == forms.Kind.TextArea:
+        return strings.clone("textarea")
+    if k == forms.Kind.Select:
+        if lexbor.has_attribute(el, "multiple"):
+            return strings.clone("select-multiple")
+        return strings.clone("select-one")
+    if k == forms.Kind.Button:
+        return strings.clone(button_type(el))
+    if k == forms.Kind.Output:
+        return strings.clone("output")
+    if k == forms.Kind.Fieldset:
+        return strings.clone("fieldset")
+    return strings.clone("")
+
+// `valueAsNumber`: NaN when none (or the type has none).
+!f64 value_as_number(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    forms.NumberRead r = forms.value_as_number(form_store(), el)
+    if !r.ok:
+        return math.nan()
+    return r.value
+
+// Setting `valueAsNumber` (INVALID_STATE where the type has none).
+!void set_value_as_number(Node n, f64 v):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    try forms.set_value_as_number(form_store(), el, v) else:
+        fail invalid_state(n, "valueAsNumber")
+    changed(el, forms.CHG_VALUE)
+    return
+
+// stepUp(count); a negative count is stepDown (INVALID_STATE: not number/range, no step).
+!void step_up(Node n, i64 count):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    try forms.step_up(form_store(), el, i32(count)) else:
+        fail invalid_state(n, "stepUp/stepDown")
+    changed(el, forms.CHG_VALUE)
+    return
+
+// ── selection (UTF-16 code units at the seam; bytes in the store) ────────────
+
+// The value's length in UTF-16 code units.
+private i32 length16(^forms.Store s, lexbor.Node el):
+    ref []char8 v = forms.value(s, el)
+    i32 bytes = i32(#len(v))
+    #delete(v)
+    return forms.to_utf16(s, el, bytes)
+
+private i64 clamp_units(i64 u, i32 len16):
+    if u < 0:
+        return 0
+    if u > i64(len16):
+        return i64(len16)
+    return u
+
+private void queue_select(lexbor.Node el):
+    i64 i = forms_slot(true)
+    if i < 0:
+        return
+    Node n = node_of(el)
+    for q in g_forms[i].queued_select:
+        if i64(q) == i64(n):
+            return
+    using #heap:
+        g_forms[i].queued_select = #append(g_forms[i].queued_select, n)
+
+// Selection in UTF-16 code units: (start, end, direction 0 none / 1 forward / 2 backward).
+// INVALID_STATE where the selection APIs do not apply (a script reads null).
+![3]i64 selection_range(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if !selection_applies(k):
+        fail invalid_state(n, "the selection")
+    ^forms.Store s = form_store()
+    (i32 a, i32 b, forms.Direction d) = forms.selection(s, el)
+    [3]i64 r = [0, 0, 0]
+    r[0] = forms.to_utf16(s, el, a)
+    r[1] = forms.to_utf16(s, el, b)
+    if d == forms.Direction.Forward:
+        r[2] = 1
+    else if d == forms.Direction.Backward:
+        r[2] = 2
+    return r
+
+// setSelectionRange(start, end, direction) (UTF-16 code units; "forward",
+// "backward", anything else none). Queues `select` when it changed.
+!void set_selection_range(Node n, i64 start, i64 end, []const char8 direction):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if !selection_applies(k):
+        fail invalid_state(n, "setSelectionRange")
+    ^forms.Store s = form_store()
+    i32 len16 = length16(s, el)
+    i64 e = clamp_units(end, len16)
+    i64 b = clamp_units(start, len16)
+    if b > e:
+        b = e
+    forms.Direction d = forms.Direction.None
+    if direction == "forward":
+        d = forms.Direction.Forward
+    else if direction == "backward":
+        d = forms.Direction.Backward
+    i32 bs = forms.from_utf16(s, el, i32(b))
+    i32 be = forms.from_utf16(s, el, i32(e))
+    (i32 os, i32 oe, forms.Direction od) = forms.selection(s, el)
+    if os == bs && oe == be && od == d:
+        return
+    forms.set_selection(s, el, bs, be, d)
+    changed(el, forms.CHG_SELECTION)
+    queue_select(el)
+    return
+
+// select(): selects the whole value (nothing where it does not apply).
+!void select_text(Node n):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if !select_applies(k):
+        return
+    ^forms.Store s = form_store()
+    ref []char8 v = forms.value(s, el)
+    i32 bytes = i32(#len(v))
+    #delete(v)
+    forms.set_selection(s, el, 0, bytes, forms.Direction.None)
+    changed(el, forms.CHG_SELECTION)
+    queue_select(el)
+    return
+
+// setRangeText(text, start, end, mode) (UTF-16 code units; `start` < 0:
+// the current selection, the one-argument form). `mode` is "select",
+// "start", "end" or "preserve" (default). DOM_FAILURE when start > end
+// (IndexSizeError).
+!void set_range_text(Node n, []const char8 text, i64 start, i64 end, []const char8 mode):
+    forms.Kind k
+    try lexbor.Node el = need_kind(n, &k)
+    if !selection_applies(k):
+        fail invalid_state(n, "setRangeText")
+    ^forms.Store s = form_store()
+    i32 bs = 0
+    i32 be = 0
+    if start < 0:
+        (i32 a, i32 b, forms.Direction _) = forms.selection(s, el)
+        bs = a
+        be = b
+    else:
+        if start > end:
+            fail failed(Failure.DOM_FAILURE, "setRangeText: start is after end (IndexSizeError)")
+        i32 len16 = length16(s, el)
+        bs = forms.from_utf16(s, el, i32(clamp_units(start, len16)))
+        be = forms.from_utf16(s, el, i32(clamp_units(end, len16)))
+    try forms.set_range_text(s, el, text, bs, be, mode) else:
+        fail invalid_state(n, "setRangeText")
+    changed(el, forms.CHG_VALUE | forms.CHG_SELECTION)
+    return
+
+// Host side: fires the queued `select` events (bubbling; HTML queues them
+// as tasks). The page host calls it once per frame, after input delivery.
+void flush_form_events():
+    i64 i = forms_slot(false)
+    if i < 0 || #len(g_forms[i].queued_select) == 0:
+        return
+    ref []Node q = g_forms[i].queued_select
+    g_forms[i].queued_select = nil
+    for n in q:
+        lexbor.Node el = lexbor_of(n)
+        if el != nil:
+            _ = fire(el, "select", true, false)
+    using #heap:
+        #delete(q)
+
+// ── associations ─────────────────────────────────────────────────────────────
+
+// The form owner (Node(0): none).
+!Node form_of(Node n):
+    try lexbor.Node el = need_element(n)
+    return node_of(forms.form_owner(el))
+
+// `elements` of a form (listed elements whose owner it is, image buttons
+// excluded) or of a fieldset (listed descendants), tree order; a snapshot.
+!ref []Node form_elements(Node form):
+    forms.Kind k
+    try lexbor.Node el = need_kind(form, &k)
+    ref []Node out
+    if k == forms.Kind.Form:
+        ref []lexbor.Node els = forms.listed_elements(el)
+        out = handles(&els)
+        #delete(els)
+        return out
+    if k == forms.Kind.Fieldset:
+        lexbor.Node c = lexbor.next_in_tree(el, el)
+        for c != nil:
+            if lexbor.is_element(c) && in_elements(forms.kind_of(c)):
+                out = #append(out, node_of(c))
+            c = lexbor.next_in_tree(c, el)
+    return out
+
+// A labelable element's labels (tree order; a snapshot).
+!ref []Node labels(Node n):
+    try lexbor.Node el = need_element(n)
+    ref []lexbor.Node ls = forms.labels_of(el)
+    ref []Node out = handles(&ls)
+    #delete(ls)
+    return out
+
+// A label's labeled control (Node(0): none).
+!Node label_control(Node label):
+    try lexbor.Node el = need_element(label)
+    if !html_el(el, "label"):
+        return Node(0)
+    return node_of(forms.labeled_control(el))
+
+// document.forms (a snapshot, tree order).
+!ref []Node document_forms():
+    return elements_by_tag("form")
+
+// ── validation ───────────────────────────────────────────────────────────────
+
+!bool will_validate(Node n):
+    try lexbor.Node el = need_element(n)
+    return forms.will_validate(el)
+
+// forms.V_* bits (0: valid).
+!i64 validity(Node n):
+    try lexbor.Node el = need_element(n)
+    return i64(forms.validity(form_store(), el))
+
+// Chrome's English message ("" when valid or not a candidate).
+!ref []char8 validation_message(Node n):
+    try lexbor.Node el = need_element(n)
+    if !forms.will_validate(el):
+        return strings.clone("")
+    return forms.validation_message(form_store(), el)
+
+!void set_custom_validity(Node n, []const char8 msg):
+    try lexbor.Node el = need_element(n)
+    forms.set_custom_validity(form_store(), el, msg)
+    changed(el, forms.CHG_VALIDITY)
+    return
+
+// Statically validates `els` (§4.10.20.2): fires `invalid` (cancelable, not
+// bubbling) at each invalid candidate; answers whether all were valid, and
+// appends the ones whose `invalid` was not canceled to `unhandled`.
+private bool statically_validate(^ref []lexbor.Node els, ^ref []lexbor.Node unhandled):
+    ^forms.Store s = form_store()
+    bool all = true
+    for el in els^:
+        if !forms.will_validate(el) || forms.validity(s, el) == 0:
+            continue
+        all = false
+        if !fire(el, "invalid", false, true):
+            unhandled^ = #append(unhandled^, el)
+    return all
+
+// Reports `el`'s problem to the user: focus (scrolled into view) and the
+// message to the host.
+private void report_problem(lexbor.Node el):
+    Node n = node_of(el)
+    focus_internal(n, true, false)
+    ref []char8 msg = forms.validation_message(form_store(), el)
+    []const char8 m = msg
+    FormHost h = host()
+    h.report_invalid(n, m)
+    #delete(msg)
+
+// The validation targets of `el`: a form's listed elements, else `el`
+// (a fieldset is never a candidate: it answers true, as Chrome).
+private ref []lexbor.Node validation_targets(lexbor.Node el):
+    if forms.kind_of(el) == forms.Kind.Form:
+        return forms.listed_elements(el)
+    ref []lexbor.Node one
+    one = #append(one, el)
+    return one
+
+// checkValidity(): fires `invalid` at each invalid candidate (a form: every
+// one of its controls); answers whether all were valid.
+!bool check_validity(Node n):
+    try lexbor.Node el = need_element(n)
+    ref []lexbor.Node els = validation_targets(el)
+    ref []lexbor.Node unhandled
+    bool ok = statically_validate(&els, &unhandled)
+    #delete(els)
+    #delete(unhandled)
+    return ok
+
+// reportValidity(): as check_validity, and the first invalid control whose
+// `invalid` was not canceled is focused and reported to the host.
+!bool report_validity(Node n):
+    try lexbor.Node el = need_element(n)
+    ref []lexbor.Node els = validation_targets(el)
+    ref []lexbor.Node unhandled
+    bool ok = statically_validate(&els, &unhandled)
+    if !ok && #len(unhandled) > 0:
+        report_problem(unhandled[0])
+    #delete(els)
+    #delete(unhandled)
+    return ok
+
+// Interactive validation for a submission (§4.10.20.2): a submission
+// attempt sets every control's user validity (:user-valid/:user-invalid),
+// then as report_validity.
+private bool interactively_validate(lexbor.Node form):
+    ^forms.Store s = form_store()
+    ref []lexbor.Node els = forms.listed_elements(form)
+    for el in els:
+        if forms.will_validate(el):
+            forms.set_user_validity(s, el, true)
+            changed(el, forms.CHG_VALIDITY)
+    ref []lexbor.Node unhandled
+    bool ok = statically_validate(&els, &unhandled)
+    if !ok && #len(unhandled) > 0:
+        report_problem(unhandled[0])
+    #delete(els)
+    #delete(unhandled)
+    return ok
+
+// ── submission and reset (§4.10.21, §4.10.22) ────────────────────────────────
+
+private bool get_flag(bool firing_map, lexbor.Node el):
+    i64 i = forms_slot(true)
+    if i < 0:
+        return false
+    u64 key = lexbor.node_key(el)
+    bool v = false
+    if firing_map:
+        try v = g_forms[i].firing[key] else:
+            v = false
+    else:
+        try v = g_forms[i].clicking[key] else:
+            v = false
+    return v
+
+private void set_flag(bool firing_map, lexbor.Node el, bool on):
+    i64 i = forms_slot(true)
+    if i < 0:
+        return
+    u64 key = lexbor.node_key(el)
+    if firing_map:
+        g_forms[i].firing[key] = on
+    else:
+        g_forms[i].clicking[key] = on
+
+// Submits `form` from `submitter` (the form itself when none): HTML's
+// "submit" algorithm without navigation. `from_method` (form.submit()):
+// no validation and no `submit` event.
+private void submit_form(lexbor.Node form, lexbor.Node submitter, bool from_method):
+    if !is_connected(node_of(form)):
+        return
+    Node sub = Node(0)
+    if submitter != nil && submitter != form:
+        sub = node_of(submitter)
+    if !from_method:
+        if get_flag(true, form):
+            return
+        set_flag(true, form, true)
+        bool novalidate = lexbor.has_attribute(form, "novalidate")
+        if i64(sub) != 0 && lexbor.has_attribute(submitter, "formnovalidate"):
+            novalidate = true
+        if !novalidate && !interactively_validate(form):
+            set_flag(true, form, false)
+            return
+        bool canceled = fire(form, "submit", true, true, sub)
+        set_flag(true, form, false)
+        if canceled || !is_connected(node_of(form)):
+            return
+    FormHost h = host()
+    h.submitted(node_of(form), sub)
+
+// form.submit(): no validation, no submit event.
+!void submit(Node form):
+    forms.Kind k
+    try lexbor.Node el = need_kind(form, &k)
+    if k != forms.Kind.Form:
+        fail invalid_state(form, "submit()")
+    submit_form(el, el, true)
+    return
+
+// form.requestSubmit(submitter) (Node(0): none): validation, `submit`
+// (SubmitEvent with the submitter), then the host. INVALID_STATE when
+// `submitter` is not a submit button (TypeError), HIERARCHY when its form
+// owner is another form (NotFoundError).
+!void request_submit(Node form, Node submitter):
+    forms.Kind k
+    try lexbor.Node el = need_kind(form, &k)
+    if k != forms.Kind.Form:
+        fail invalid_state(form, "requestSubmit()")
+    lexbor.Node sub = el
+    if i64(submitter) != 0:
+        try lexbor.Node s = need_element(submitter)
+        if !is_submit_button(s):
+            fail failed(Failure.INVALID_STATE, "requestSubmit: the submitter is not a submit button (TypeError)")
+        if forms.form_owner(s) != el:
+            fail failed(Failure.HIERARCHY, "requestSubmit: the submitter's form owner is another form (NotFoundError)")
+        sub = s
+    submit_form(el, sub, false)
+    return
+
+// Resets `form` (§4.10.22): `reset` (cancelable); unless canceled, every
+// control's reset algorithm.
+private void reset_form_el(lexbor.Node form):
+    if fire(form, "reset", true, true):
+        return
+    ^forms.Store s = form_store()
+    forms.reset_form(s, form)
+    ref []lexbor.Node els = forms.listed_elements(form)
+    for el in els:
+        changed(el, forms.CHG_VALUE | forms.CHG_CHECKED | forms.CHG_SELECTION | forms.CHG_VALIDITY)
+    #delete(els)
+
+// form.reset().
+!void reset_form(Node form):
+    forms.Kind k
+    try lexbor.Node el = need_kind(form, &k)
+    if k == forms.Kind.Form:
+        reset_form_el(el)
+    return
+
+// The form data set of `form` with `submitter` (Node(0): none) as
+// "name\x1Fvalue\x1E…" (each entry: name, U+001F, value, U+001E): the
+// seam-safe encoding `new FormData(form, submitter)` decodes.
+!ref []char8 form_data(Node form, Node submitter):
+    forms.Kind k
+    try lexbor.Node el = need_kind(form, &k)
+    if k != forms.Kind.Form:
+        fail invalid_state(form, "FormData")
+    lexbor.Node sub = nil
+    if i64(submitter) != 0:
+        try sub = need_element(submitter)
+    ref []forms.FormEntry entries = forms.form_data(form_store(), el, sub)
+    ref []char8 out
+    for e in entries:
+        []const char8 name = e.name
+        []const char8 val = e.value
+        for c in name:
+            out = #append(out, c)
+        out = #append(out, char8(0x1F))
+        for c in val:
+            out = #append(out, c)
+        out = #append(out, char8(0x1E))
+    using #heap:
+        for i in 0..<#len(entries):
+            #delete(entries[i].name)
+            #delete(entries[i].value)
+    #delete(entries)
+    return out
+
+// Implicit submission (§4.10.21.2): Enter in `field`. Clicks the form's
+// default button (a trusted click: its activation submits) when it has one
+// that is not disabled, else submits the form when it may be submitted
+// without one. Answers whether anything was done (the page host calls it
+// for an uncanceled Enter keydown in a single-line field).
+!bool implicit_submit(Node field):
+    try lexbor.Node el = need_element(field)
+    ^forms.Store s = form_store()
+    (lexbor.Node btn, bool may) = forms.implicit_submission(s, el)
+    if btn != nil:
+        if forms.actually_disabled(btn):
+            return false
+        simulated_click(btn, true, 0)
+        return true
+    if may:
+        lexbor.Node owner = forms.form_owner(el)
+        if owner != nil:
+            submit_form(owner, owner, false)
+            return true
+    return false
+
+// ── focus ────────────────────────────────────────────────────────────────────
+
+private void focus_internal(Node n, bool visible, bool prevent_scroll):
+    FormHost h = host()
+    h.focus_element(n, visible)
+    if prevent_scroll:
+        return
+    FormHost h2 = host()
+    if i64(h2.focused_element()) == i64(n):
+        try scroll_into_view(n, "nearest", "nearest") else:
+            pass
+
+// Element.focus({preventScroll}): the host's focusing steps (nothing for an
+// element that is not focusable), then scrolled into view.
+!void focus(Node n, bool prevent_scroll):
+    try lexbor.Node el = need_element(n)
+    focus_internal(n, keyboard_input(el), prevent_scroll)
+    return
+
+// Element.blur(): unfocuses `n` when it is focused.
+!void blur(Node n):
+    try lexbor.Node _ = need_element(n)
+    FormHost h = host()
+    if i64(h.focused_element()) == i64(n):
+        h.blur_element(n)
+    return
+
+// document.activeElement: the focused element, else `<body>` (Node(0)
+// when there is none or no document).
+Node active_element():
+    if !attached():
+        return Node(0)
+    FormHost h = host()
+    Node f = h.focused_element()
+    if i64(f) != 0:
+        return f
+    try Node b = body() else:
+        return Node(0)
+    return b
+
+// ── events ───────────────────────────────────────────────────────────────────
+
+// Fires a trusted event `kind` at `el`; answers whether it was canceled.
+// `submitter` fills SubmitEvent.submitter; `input` makes it an InputEvent.
+private bool fire(lexbor.Node el, []const char8 kind, bool bubbles, bool cancelable, Node submitter = Node(0), bool input = false, []const char8 input_type = "", []const char8 data = ""):
+    try i64 ev = event_new(kind, bubbles, cancelable) else:
+        return false
+    i64 slot = event_slot(ev)
+    st.events[slot].trusted = true
+    st.events[slot].extra.submitter = submitter
+    if input:
+        put_text(&st.events[slot].extra.input_type, input_type)
+        put_text(&st.events[slot].extra.data, data)
+    bool canceled = false
+    try canceled = dispatch_event(node_of(el), ev) else:
+        canceled = false
+    event_free(ev)
+    return canceled
+
+// Fires a trusted `input` InputEvent (bubbles, not cancelable) at `n`.
+!void fire_input(Node n, []const char8 input_type, []const char8 data):
+    try lexbor.Node el = need_element(n)
+    _ = fire(el, "input", true, false, Node(0), true, input_type, data)
+    return
+
+// Fires a trusted `change` (bubbles, not cancelable) at `n`.
+!void fire_change(Node n):
+    try lexbor.Node el = need_element(n)
+    _ = fire(el, "change", true, false)
+    return
+
+// Fires a trusted `beforeinput` InputEvent (bubbles, cancelable) at `n`;
+// answers whether it was canceled (the edit does not happen).
+!bool fire_beforeinput(Node n, []const char8 input_type, []const char8 data):
+    try lexbor.Node el = need_element(n)
+    return fire(el, "beforeinput", true, true, Node(0), true, input_type, data)
+
+// ── activation (DOM §2.9; called by dispatch_event) ─────────────────────────
+
+// The activation target of one `click` dispatch and what
+// legacy-pre-activation saved.
+private type Activation:
+    lexbor.Node el
+    forms.Kind kind
+    Node target
+    bool trusted
+    i64 mods
+    bool pre
+    bool old_checked
+    bool old_indeterminate
+    lexbor.Node old_radio
+
+// Whether `el` has activation behaviour (HTML): input, button, label,
+// a/area with href, summary.
+private bool has_activation_behavior(lexbor.Node el):
+    if !lexbor.is_element(el) || lexbor.namespace_of(el) != lexbor.Namespace.Html:
+        return false
+    []const char8 name = lexbor.local_name(el)
+    if name == "input" || name == "button" || name == "label" || name == "summary":
+        return true
+    if name == "a" || name == "area":
+        return lexbor.has_attribute(el, "href")
+    return false
+
+// Interactive content (HTML §3.2.5.2.7) that keeps a label from forwarding.
+private bool interactive(lexbor.Node el):
+    if !lexbor.is_element(el) || lexbor.namespace_of(el) != lexbor.Namespace.Html:
+        return false
+    []const char8 name = lexbor.local_name(el)
+    if name == "a":
+        return lexbor.has_attribute(el, "href")
+    if name == "input":
+        return forms.kind_of(el) != forms.Kind.Hidden
+    return name == "button" || name == "select" || name == "textarea" || name == "label" || name == "details" || name == "embed" || name == "iframe"
+
+// The checked radio of `el`'s group (§4.10.5.1.16: same tree, same form
+// owner, same non-empty name), or nil.
+private lexbor.Node checked_radio_in_group(lexbor.Node el):
+    ^forms.Store s = form_store()
+    if forms.checked(s, el):
+        return el
+    ([]const char8 name, bool has) = lexbor.get_attr(el, "name")
+    if !has || #len(name) == 0:
+        return nil
+    lexbor.Node owner = forms.form_owner(el)
+    lexbor.Node root = tree_root(el)
+    lexbor.Node x = lexbor.next_in_tree(root, root)
+    for x != nil:
+        if x != el && lexbor.is_element(x) && forms.kind_of(x) == forms.Kind.Radio && forms.checked(s, x):
+            ([]const char8 nm, bool h2) = lexbor.get_attr(x, "name")
+            if h2 && nm == name && forms.form_owner(x) == owner:
+                return x
+        x = lexbor.next_in_tree(x, root)
+    return nil
+
+private bool same_group(lexbor.Node a, lexbor.Node b):
+    ([]const char8 na, bool ha) = lexbor.get_attr(a, "name")
+    ([]const char8 nb, bool hb) = lexbor.get_attr(b, "name")
+    if !ha || !hb || na != nb || #len(na) == 0:
+        return false
+    return forms.kind_of(a) == forms.Kind.Radio && forms.form_owner(a) == forms.form_owner(b) && tree_root(a) == tree_root(b)
+
+// Finds the activation target of event `ev` dispatched along `path`
+// (path[0] the target) and runs its legacy-pre-activation behaviour.
+private Activation activation_begin(^ref []Node path, i64 ev):
+    Activation a
+    i64 slot = event_slot(ev)
+    if slot < 0 || #len(path^) == 0:
+        return a
+    []const char8 kind = st.events[slot].kind
+    if kind != "click" || !(st.events[slot].extra.mouse || st.events[slot].trusted):
+        return a
+    bool bubbles = st.events[slot].bubbles
+    a.trusted = st.events[slot].trusted
+    a.mods = st.events[slot].extra.mods
+    a.target = path^[0]
+    for i in 0..<#len(path^):
+        if i > 0 && !bubbles:
+            break
+        lexbor.Node el = lexbor_of(path^[i])
+        if el != nil && has_activation_behavior(el):
+            a.el = el
+            break
+    if a.el == nil:
+        return a
+    a.kind = forms.kind_of(a.el)
+    if (a.kind == forms.Kind.Checkbox || a.kind == forms.Kind.Radio) && !forms.actually_disabled(a.el):
+        ^forms.Store s = form_store()
+        a.old_checked = forms.checked(s, a.el)
+        a.old_indeterminate = forms.indeterminate(s, a.el)
+        if a.kind == forms.Kind.Checkbox:
+            forms.set_checked(s, a.el, !a.old_checked)
+            forms.set_indeterminate(s, a.el, false)
+        else:
+            a.old_radio = checked_radio_in_group(a.el)
+            forms.set_checked(s, a.el, true)
+        a.pre = true
+        changed(a.el, forms.CHG_CHECKED)
+    return a
+
+// After the dispatch: activation behaviour, or legacy-canceled-activation.
+private void activation_end(^Activation a, i64 ev, bool canceled):
+    lexbor.Node el = a^.el
+    if el == nil:
+        return
+    ^forms.Store s = form_store()
+    if canceled:
+        if !a^.pre:
+            return
+        if a^.kind == forms.Kind.Checkbox:
+            forms.set_checked(s, el, a^.old_checked)
+            forms.set_indeterminate(s, el, a^.old_indeterminate)
+        else if a^.old_radio == el:
+            pass
+        else if a^.old_radio != nil && same_group(a^.old_radio, el):
+            forms.set_checked(s, a^.old_radio, true)
+        else:
+            forms.set_checked(s, el, false)
+        changed(el, forms.CHG_CHECKED)
+        return
+    Node n = node_of(el)
+    forms.Kind k = a^.kind
+    if k == forms.Kind.Checkbox || k == forms.Kind.Radio:
+        if !a^.pre || !is_connected(n):
+            return
+        if k == forms.Kind.Radio && a^.old_checked:
+            return
+        if a^.trusted && forms.will_validate(el):
+            forms.set_user_validity(s, el, true)
+            changed(el, forms.CHG_VALIDITY)
+        _ = fire(el, "input", true, false)
+        _ = fire(el, "change", true, false)
+        return
+    if forms.actually_disabled(el) && (is_input_kind(k) || k == forms.Kind.Button):
+        return
+    if is_submit_button(el):
+        lexbor.Node owner = forms.form_owner(el)
+        if owner != nil:
+            submit_form(owner, el, false)
+        return
+    if is_reset_button(el):
+        lexbor.Node owner = forms.form_owner(el)
+        if owner != nil:
+            reset_form_el(owner)
+        return
+    if html_el(el, "label"):
+        forward_label_click(a)
+
+// A label's activation: a click at its labeled control, unless the click
+// came from the control itself or from interactive content in the label.
+private void forward_label_click(^Activation a):
+    lexbor.Node c = forms.labeled_control(a^.el)
+    if c == nil:
+        return
+    lexbor.Node t = lexbor_of(a^.target)
+    if t == nil || inclusive_descendant(t, c):
+        return
+    lexbor.Node x = t
+    for x != nil && x != a^.el:
+        if interactive(x):
+            return
+        x = lexbor.parent(x)
+    simulated_click(c, a^.trusted, a^.mods)
+
+// Fires a synthetic `click` MouseEvent at `el` (HTML "fire a synthetic
+// pointer event"), guarded by the click-in-progress flag; nothing for a
+// disabled form control.
+private void simulated_click(lexbor.Node el, bool trusted, i64 mods):
+    forms.Kind k = forms.kind_of(el)
+    if k != forms.Kind.None && forms.actually_disabled(el):
+        return
+    if get_flag(false, el):
+        return
+    set_flag(false, el, true)
+    try i64 ev = event_new("click", true, true) else:
+        set_flag(false, el, false)
+        return
+    i64 slot = event_slot(ev)
+    st.events[slot].trusted = trusted
+    st.events[slot].extra.mouse = true
+    st.events[slot].extra.mods = mods
+    try bool _ = dispatch_event(node_of(el), ev) else:
+        pass
+    event_free(ev)
+    set_flag(false, el, false)
+
+// HTMLElement.click() (HTML §6.4.1): an untrusted synthetic `click`
+// MouseEvent at `n`, with activation behaviour; nothing for a disabled form
+// control or while a click() of `n` is already running.
+!void element_click(Node n):
+    try lexbor.Node el = need_element(n)
+    simulated_click(el, false, 0)
+    return

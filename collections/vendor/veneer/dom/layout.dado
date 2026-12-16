@@ -1,0 +1,344 @@
+package dom
+
+// Layout queries (SCRIPTING.md v3; CSSOM View §6–7, CSSOM §6.7.2): what a
+// script reads of the page's boxes and computed style. dom/ knows no layout:
+// the page host registers a *layout provider* for each document
+// (`set_layout_provider`), an implementer of `LayoutQueries`, and every
+// query below goes through it. A provider brings style and layout up to
+// date before it answers (a forced synchronous layout, as browsers do), so a
+// script reading `getBoundingClientRect` right after a mutation sees the
+// mutation. Without a provider (a document no page host lays out) every
+// element answers as one that generates no box: empty lists, zero rects and
+// metrics, "" for every computed value.
+//
+// Coordinates are CSS px. `client_rects`/`rect` are viewport coordinates
+// (document coordinates minus the viewport's scroll; a fixed-position box
+// is not scrolled); `BoxMetrics` follows CSSOM View's element members.
+//
+// The provider is kept as a trait value (a view of the host's implementer,
+// which must stay where it is while registered — in practice a
+// package-level value: dom/'s state is package storage). Nothing here holds
+// a text system: how the provider lays out is its own business
+// (live/queries.dado).
+
+import "core:strings"
+import "core:threads"
+import "core:time"
+import lexbor "vendor:lexbor"
+
+// A rectangle in CSS px: x, y, width, height. (DadoScript sees `[4]float`.)
+type Rect:
+    f64 x
+    f64 y
+    f64 w
+    f64 h
+
+// One element's box metrics (CSSOM View §7 `offset*`, §6 `client*`,
+// `scroll*`), CSS px. All zero (and `offset_parent` Node(0)) for an element
+// that generates no box.
+type BoxMetrics:
+    // Whether the element generates at least one box.
+    bool has_box
+    // offsetParent (Node(0): null).
+    Node offset_parent
+    f64 offset_left
+    f64 offset_top
+    f64 offset_width
+    f64 offset_height
+    f64 client_left
+    f64 client_top
+    f64 client_width
+    f64 client_height
+    f64 scroll_width
+    f64 scroll_height
+    f64 scroll_left
+    f64 scroll_top
+
+// The viewport (window.innerWidth/innerHeight, scrollX/scrollY), CSS px.
+type Viewport:
+    f64 width
+    f64 height
+    f64 scroll_x
+    f64 scroll_y
+
+// An `<img>`'s image (HTML §4.8.4.4): its natural size (CSS px; 0 while it
+// is not available) and whether loading finished (`complete`).
+type ImageInfo:
+    f64 natural_width
+    f64 natural_height
+    bool complete
+
+// What a page host answers about one document's layout. Each method first
+// brings style and layout up to date if the DOM (or the user-action state)
+// changed since the last layout. `n` is an element of the document (dom/
+// checked it).
+trait LayoutQueries:
+    // The border boxes of `n`'s box fragments, in order, in viewport
+    // coordinates (from the current allocator; empty when it has no box).
+    ref []Rect client_rects(^self, Node n)
+    // `n`'s CSSOM View box metrics.
+    BoxMetrics box_metrics(^self, Node n)
+    // The resolved value of `property` (lower-case CSS name) on `n`,
+    // serialized as CSSOM does (from the current allocator); "" for a
+    // property the host does not serialize.
+    ref []char8 computed_value(^self, Node n, []const char8 property)
+    // The viewport's size and scroll position.
+    Viewport viewport_info(^self)
+    // Scrolls `n`'s scroll container (the root element: the viewport) to
+    // (`left`, `top`) CSS px, clamped to its range; nothing when `n` is not
+    // a scroll container. Fires `scroll` on the next frame when it moved.
+    void scroll_element(^self, Node n, f64 left, f64 top)
+    // Scrolls the viewport to (`x`, `y`), clamped.
+    void scroll_viewport(^self, f64 x, f64 y)
+    // Element.scrollIntoView: `block`/`inline` are SCROLL_START,
+    // SCROLL_CENTER, SCROLL_END or SCROLL_NEAREST.
+    void scroll_into_view(^self, Node n, i32 block, i32 inline)
+    // The image of `<img>` `n` (naturalWidth/Height, complete).
+    ImageInfo image_info(^self, Node n)
+
+// The provider when none is registered: no element has a box.
+type NoLayout using LayoutQueries:
+    i32 unused
+
+    ref []Rect client_rects(^self, Node n):
+        return #make([]Rect, 0)
+
+    BoxMetrics box_metrics(^self, Node n):
+        BoxMetrics m
+        return m
+
+    ref []char8 computed_value(^self, Node n, []const char8 property):
+        ref []char8 none
+        return none
+
+    Viewport viewport_info(^self):
+        Viewport v
+        return v
+
+    void scroll_element(^self, Node n, f64 left, f64 top):
+        pass
+
+    void scroll_viewport(^self, f64 x, f64 y):
+        pass
+
+    void scroll_into_view(^self, Node n, i32 block, i32 inline):
+        pass
+
+    ImageInfo image_info(^self, Node n):
+        ImageInfo i
+        i.complete = true
+        return i
+
+private NoLayout g_no_layout
+
+// Registers the layout provider of the current document (host side; the
+// page host calls it when it opens a page, with a pointer to its page, which
+// must stay where it is while registered). Replaces any earlier one.
+void set_layout_provider(^LayoutQueries q):
+    if !attached():
+        return
+    st.layout = q
+    st.has_layout = true
+
+// Forgets the current document's layout provider.
+void clear_layout_provider():
+    st.has_layout = false
+
+// Whether the current document has a layout provider.
+bool has_layout_provider():
+    return attached() && st.has_layout
+
+private LayoutQueries provider():
+    if attached() && st.has_layout:
+        return st.layout
+    LayoutQueries none = g_no_layout
+    return none
+
+// ── host time ────────────────────────────────────────────────────────────────
+
+// Nanoseconds the page host spent on scripts' behalf bringing style and
+// layout up to date (forced layouts), summed since the program started,
+// the section in progress included. A script runtime reads it at a task's
+// start and while the task runs to leave that time out of the task's budget
+// (SCRIPTING.md Decisions 3: the budget is script time; a forced layout is
+// the host's). The host brackets the work with `host_begin`/`host_end` (on
+// the thread that runs scripts); `host_time` may be read from any thread
+// (DadoScript's watchdog): the cells are atomics.
+private i64 g_host_ns
+// When the section in progress began (i64 of a time.Instant), and whether
+// one is in progress.
+private i64 g_host_since
+private i32 g_host_on
+// Nesting of host_begin (the scripts' thread only).
+private i32 g_host_depth
+
+// Host work for a script begins (a forced layout).
+void host_begin():
+    g_host_depth += 1
+    if g_host_depth > 1:
+        return
+    threads.atomic_store(&g_host_since, i64(time.instant()))
+    threads.atomic_store(&g_host_on, 1)
+
+// The host work `host_begin` began ends.
+void host_end():
+    if g_host_depth <= 0:
+        return
+    g_host_depth -= 1
+    if g_host_depth > 0:
+        return
+    i64 since = threads.atomic_load(&g_host_since)
+    i64 ns = time.as_nanoseconds(time.between(time.Instant(since), time.instant()))
+    if ns > 0:
+        _ = threads.atomic_fetch_add(&g_host_ns, ns)
+    threads.atomic_store(&g_host_on, 0)
+
+// The host work done for scripts so far, the section in progress included
+// (ns; only differences mean anything).
+i64 host_time():
+    i64 total = threads.atomic_load(&g_host_ns)
+    if threads.atomic_load(&g_host_on) != 0:
+        i64 since = threads.atomic_load(&g_host_since)
+        i64 ns = time.as_nanoseconds(time.between(time.Instant(since), time.instant()))
+        if ns > 0:
+            total += ns
+    return total
+
+// ── queries ──────────────────────────────────────────────────────────────────
+
+// Element.getClientRects(): the border box of each of `n`'s box fragments
+// (an inline split over lines has one per line), viewport coordinates.
+!ref []Rect client_rects(Node n):
+    try lexbor.Node _ = need_element(n)
+    LayoutQueries q = provider()
+    return q.client_rects(n)
+
+// Element.getBoundingClientRect() (CSSOM View §6.1): the union of the
+// client rects whose width or height is not zero (the first one when all
+// are empty; all zero when there is none), viewport coordinates.
+!Rect rect(Node n):
+    try ref []Rect list = client_rects(n)
+    Rect out = Rect(0.0, 0.0, 0.0, 0.0)
+    if #len(list) == 0:
+        #delete(list)
+        return out
+    out = list[0]
+    bool any = false
+    f64 x0 = 0.0
+    f64 y0 = 0.0
+    f64 x1 = 0.0
+    f64 y1 = 0.0
+    for r in list:
+        if r.w == 0.0 && r.h == 0.0:
+            continue
+        if !any:
+            x0 = r.x
+            y0 = r.y
+            x1 = r.x + r.w
+            y1 = r.y + r.h
+            any = true
+            continue
+        if r.x < x0:
+            x0 = r.x
+        if r.y < y0:
+            y0 = r.y
+        if r.x + r.w > x1:
+            x1 = r.x + r.w
+        if r.y + r.h > y1:
+            y1 = r.y + r.h
+    #delete(list)
+    if any:
+        out = Rect(x0, y0, x1 - x0, y1 - y0)
+    return out
+
+// The element's offset*/client*/scroll* metrics (CSSOM View).
+!BoxMetrics box_metrics(Node n):
+    try lexbor.Node _ = need_element(n)
+    LayoutQueries q = provider()
+    return q.box_metrics(n)
+
+// HTMLImageElement naturalWidth/naturalHeight/complete of element `n`.
+!ImageInfo image_info(Node n):
+    try lexbor.Node _ = need_element(n)
+    LayoutQueries q = provider()
+    return q.image_info(n)
+
+// getComputedStyle(n).getPropertyValue(property): the resolved value of a
+// CSS property (any case), serialized ("rgb(255, 0, 0)", "12px", "block");
+// "" for a custom property or one the host does not serialize.
+!ref []char8 computed(Node n, []const char8 property):
+    try lexbor.Node _ = need_element(n)
+    ref []char8 name = strings.to_lower(strings.trim(property))
+    []const char8 ns = name
+    LayoutQueries q = provider()
+    ref []char8 v = q.computed_value(n, ns)
+    #delete(name)
+    return v
+
+// The viewport's size and scroll position (zero without a provider).
+Viewport viewport():
+    LayoutQueries q = provider()
+    return q.viewport_info()
+
+// ── scrolling (CSSOM View §7: Element scroll members, §4 window scroll) ──────
+
+// ScrollIntoViewOptions' `block`/`inline` (ScrollLogicalPosition).
+const i32 SCROLL_START = 0
+const i32 SCROLL_CENTER = 1
+const i32 SCROLL_END = 2
+const i32 SCROLL_NEAREST = 3
+
+// Element.scrollTop (the root element: the viewport's scrollY).
+!f64 scroll_top(Node n):
+    try BoxMetrics m = box_metrics(n)
+    return m.scroll_top
+
+// Element.scrollLeft.
+!f64 scroll_left(Node n):
+    try BoxMetrics m = box_metrics(n)
+    return m.scroll_left
+
+// Element.scrollTo(left, top) / setting scrollLeft and scrollTop: scrolls
+// `n`'s scroll container (the root element: the viewport), clamped to its
+// range; no effect when `n` is not a scroll container.
+!void scroll_to(Node n, f64 left, f64 top):
+    try lexbor.Node _ = need_element(n)
+    LayoutQueries q = provider()
+    q.scroll_element(n, left, top)
+    return
+
+// Element.scrollBy(dx, dy).
+!void scroll_by(Node n, f64 dx, f64 dy):
+    try BoxMetrics m = box_metrics(n)
+    try scroll_to(n, m.scroll_left + dx, m.scroll_top + dy)
+    return
+
+// Element.scrollIntoView: `block` and `inline` are "start", "center",
+// "end" or "nearest" (anything else: "start" for block, "nearest" for inline).
+!void scroll_into_view(Node n, []const char8 block, []const char8 inline):
+    try lexbor.Node _ = need_element(n)
+    LayoutQueries q = provider()
+    q.scroll_into_view(n, align_code(block, SCROLL_START), align_code(inline, SCROLL_NEAREST))
+    return
+
+private i32 align_code([]const char8 s, i32 fallback):
+    if s == "start":
+        return SCROLL_START
+    if s == "center":
+        return SCROLL_CENTER
+    if s == "end":
+        return SCROLL_END
+    if s == "nearest":
+        return SCROLL_NEAREST
+    return fallback
+
+// window.scrollTo(x, y): the viewport, clamped.
+void window_scroll_to(f64 x, f64 y):
+    LayoutQueries q = provider()
+    q.scroll_viewport(x, y)
+
+// window.scrollBy(dx, dy).
+void window_scroll_by(f64 dx, f64 dy):
+    LayoutQueries q = provider()
+    Viewport v = q.viewport_info()
+    q.scroll_viewport(v.scroll_x + dx, v.scroll_y + dy)

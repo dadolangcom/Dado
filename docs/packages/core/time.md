@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.9 -->
-<!-- commit 925bfab21e40 (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:time
 
 core:time — measuring how long something took, and waiting.
@@ -147,6 +147,6 @@ any header pulls it in. So the macro is written here and the sidecar is gone.
 * `const i64 RFC3339_MAX = 30` — The longest text `put_rfc3339` writes: `YYYY-MM-DDThh:mm:ss.nnnnnnnnnZ`.
 * `Error!i64 put_rfc3339(i64 nanos, []char8 into)` — The moment `nanos` after the Unix epoch as an RFC 3339 timestamp in UTC,…
 * `Error!ref []char8 format_rfc3339(i64 nanos)` — `put_rfc3339` into new text on the ambient allocator. Fails as it does, and…
-* `Error!i64 parse_rfc3339(string8 text)` — An RFC 3339 timestamp as nanoseconds since the Unix epoch, in UTC:
+* `Error!i64 parse_rfc3339([]const char8 text)` — An RFC 3339 timestamp as nanoseconds since the Unix epoch, in UTC:
 * `distinct enum i32 Error` — Why a calendar or RFC 3339 function failed. The numbers are this package's,…
-* `string8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.
+* `[]const char8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.

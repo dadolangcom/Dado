@@ -1,0 +1,966 @@
+package live
+
+// Host input → DOM events, and the user-action state (:hover, :active,
+// :focus, :focus-visible, :focus-within).
+//
+// The host calls `pointer_move`, `pointer_down`, … as its window reports
+// input; they are queued and delivered by the next `frame`, before the
+// runtimes' timers (SCRIPTING.md "The event loop"), each hit-tested against
+// the layout on screen. Positions are viewport coordinates (CSS px);
+// hit-testing places every box where it is painted (scroll offsets,
+// fixed and sticky boxes: hit.dado).
+//
+// Events (all trusted; UI Events / Pointer Events order, as Chrome 158
+// fires them):
+// - move: when the element under the pointer changes, `pointerout`,
+//   `pointerleave`× at the old chain (leave: innermost first, only nodes not
+//   also in the new chain; the document is in the chain, as in Chrome),
+//   `pointerover`, `pointerenter`× at the new one (enter: outermost first),
+//   then the same four as `mouseout`, `mouseleave`×, `mouseover`,
+//   `mouseenter`×, each with relatedTarget; then `pointermove`, `mousemove`
+//   at the target.
+// - down: `pointerdown` (a second button while one is down: `pointermove`,
+//   Pointer Events' chorded buttons), then `mousedown` unless pointerdown
+//   was canceled (Pointer Events: canceling it suppresses the
+//   compatibility mouse events, not `click`); the secondary button then
+//   fires `contextmenu` (cancelable; Chrome on Linux and macOS fires it at
+//   the press); the primary button makes the target `:active` and, unless
+//   pointerdown or mousedown was canceled, moves focus to its nearest
+//   focusable inclusive ancestor (none: focus is cleared) and starts a
+//   text selection or a control's drag.
+// - up: `pointerup` (`pointermove` while other buttons stay down),
+//   `mouseup` (unless suppressed), the implicit release of pointer capture
+//   (`lostpointercapture`), then `click` (primary button) or `auxclick`
+//   (others) at the nearest common inclusive ancestor of the down and up
+//   targets (so a press and release on one element clicks it), and
+//   `dblclick` after the second click of a double click; `:active` ends.
+// - click count: a press of the same button within MULTI_CLICK_MS and
+//   MULTI_CLICK_PX of the last one counts on (UIEvent.detail of
+//   mousedown, mouseup, click, auxclick, dblclick).
+// - pointer capture (dom/mouse.dado): before each pointer event the pending
+//   capture is processed (`lostpointercapture` at the old target, then
+//   `gotpointercapture` at the new one); while an element has it, pointer
+//   and mouse events go to it wherever the pointer is (outside the window
+//   too, when the backend reports positions there), no boundary events are
+//   fired for other elements, and it stays hovered; after it ends the hover
+//   moves to the element under the pointer.
+// - keys: `keydown`/`keyup` at the focused element (else `<body>`); an
+//   uncanceled Tab moves focus in sequential order (Shift: backwards), Enter
+//   on a focused `a[href]`/`button` and Space released on a focused button
+//   click it (activation behaviour).
+// - focus changes: `blur`, `focusout` at the old element, then `focus`,
+//   `focusin` at the new one (focus/blur do not bubble).
+// - wheel: `wheel` (bubbles, cancelable: a listener that is not passive
+//   cancels the scroll; JavaScript's on the window, document, root element
+//   and body are passive by default, as in Chrome), then, unless canceled,
+//   the page scrolls (scroll.dado: the innermost container that can,
+//   chaining to the viewport). Scrolling keys not canceled at keydown scroll
+//   too, and a press on a showing scrollbar thumb drags it (no events for
+//   it).
+//
+// Payload: `send` puts the KeyboardEvent `key` and the modifier bits into
+// dom's event record (`dom.event_set_ui`; scripts read `dom.event_key`,
+// `dom.event_modifiers`), and a MouseEvent's, PointerEvent's or
+// WheelEvent's fields (`dom.event_set_mouse_data`: positions, movement,
+// button(s), click count, relatedTarget, pointerId/Type, pressure, deltas;
+// scripts read `dom.event_client_x`, …). The same payload is kept here,
+// keyed by its event id, for host code to read (`input_info`) while it is
+// dispatched.
+//
+// Form controls (forms.dado) take the default actions of keys, presses,
+// drags and the wheel at controls, and an open select popup takes the
+// pointer before the page does.
+//
+// User-action state reaches style through `style.Environment`'s node fields
+// (the exact lexbor nodes), so `:hover`/`:active`/`:focus` apply to id-less
+// elements too. Every state change restyles on the next frame.
+
+import "core:math"
+import "core:strings"
+import "vendor:veneer/base"
+import "vendor:veneer/layout"
+import "vendor:veneer/styletree"
+import "vendor:veneer/dom"
+import "vendor:veneer"
+import forms "vendor:veneer/forms"
+import "vendor:veneer/editing"
+import lexbor "vendor:lexbor"
+
+// Modifier bits for input events.
+const u8 MOD_SHIFT = 1
+const u8 MOD_CTRL = 2
+const u8 MOD_ALT = 4
+const u8 MOD_META = 8
+
+// Mouse buttons (DOM MouseEvent.button).
+const i32 BUTTON_PRIMARY = 0
+const i32 BUTTON_AUXILIARY = 1
+const i32 BUTTON_SECONDARY = 2
+
+// What a queued input event is.
+enum i32 InputKind: (Move, Leave, Down, Up, KeyDown, KeyUp, Wheel, Text)
+
+// One queued host input event (strings on the heap).
+type InputEvent:
+    InputKind kind
+    base.Point at
+    i32 button
+    u8 mods
+    ref []char8 key
+    ref []char8 text
+    f32 dx
+    f32 dy
+
+// The input payload of an event being dispatched (MouseEvent, PointerEvent,
+// KeyboardEvent, WheelEvent, FocusEvent fields).
+type InputInfo:
+    i64 event
+    // clientX/Y (viewport) and pageX/Y (document), CSS px.
+    f32 client_x
+    f32 client_y
+    f32 page_x
+    f32 page_y
+    // MouseEvent.button and .buttons (bit 0 primary, 1 secondary, 2 auxiliary).
+    i32 button
+    i32 buttons
+    // MOD_* bits (shiftKey, ctrlKey, altKey, metaKey).
+    u8 mods
+    // WheelEvent.deltaX/Y (CSS px, DOM_DELTA_PIXEL).
+    f32 delta_x
+    f32 delta_y
+    // relatedTarget (mouseover/out, focus/blur), Node(0) when none.
+    dom.Node related
+    // UIEvent.detail: the click count for mousedown/mouseup/click/auxclick/
+    // dblclick, else 0.
+    i32 detail
+    // pointerId (1, the mouse) and isPrimary.
+    i32 pointer_id
+    // screenX/Y (the client position plus `Page.screen_origin`).
+    f32 screen_x
+    f32 screen_y
+    // movementX/Y (pointermove/mousemove): whole px moved since the last
+    // pointer event.
+    f32 movement_x
+    f32 movement_y
+
+private type Inflight:
+    InputInfo info
+
+private ref []Inflight g_inflight
+
+// The input payload of event `ev` while it is being dispatched; false (and
+// `out` untouched) for an event that is not a host input event in flight.
+bool input_info(i64 ev, ^InputInfo out):
+    i64 k = #len(g_inflight) - 1
+    for k >= 0:
+        if g_inflight[k].info.event == ev:
+            out^ = g_inflight[k].info
+            return true
+        k -= 1
+    return false
+
+// ── the public input API (queued) ───────────────────────────────────────────
+
+private void enqueue(^Page p, InputKind kind, base.Point at, i32 button, u8 mods, []const char8 key, []const char8 txt, f32 dx, f32 dy):
+    InputEvent e
+    e.kind = kind
+    e.at = at
+    e.button = button
+    e.mods = mods
+    e.dx = dx
+    e.dy = dy
+    using #heap:
+        e.key = strings.clone(key)
+        e.text = strings.clone(txt)
+        p^.queue = #append(p^.queue, e)
+
+// The pointer moved to `at` (viewport coordinates).
+void pointer_move(^Page p, base.Point at, u8 mods = 0):
+    enqueue(p, InputKind.Move, at, 0, mods, "", "", 0.0, 0.0)
+
+// The pointer left the window: nothing is hovered.
+void pointer_leave(^Page p):
+    enqueue(p, InputKind.Leave, p^.pointer, 0, 0, "", "", 0.0, 0.0)
+
+// Where the viewport's top-left corner is on the screen, CSS px (screenX/Y
+// of pointer events are their client position plus this; 0, 0 until set).
+void set_screen_origin(^Page p, base.Point at):
+    p^.screen_origin = at
+
+// A button went down at `at` (BUTTON_*).
+void pointer_down(^Page p, base.Point at, i32 button, u8 mods = 0):
+    enqueue(p, InputKind.Down, at, button, mods, "", "", 0.0, 0.0)
+
+// A button went up at `at`.
+void pointer_up(^Page p, base.Point at, i32 button, u8 mods = 0):
+    enqueue(p, InputKind.Up, at, button, mods, "", "", 0.0, 0.0)
+
+// A key went down: `key` is its DOM `key` value ("a", "Enter", "Tab",
+// "ArrowLeft", " "), `txt` the text it types ("" for none).
+void key_down(^Page p, []const char8 key, []const char8 txt, u8 mods = 0):
+    enqueue(p, InputKind.KeyDown, p^.pointer, 0, mods, key, txt, 0.0, 0.0)
+
+// A key went up.
+void key_up(^Page p, []const char8 key, u8 mods = 0):
+    enqueue(p, InputKind.KeyUp, p^.pointer, 0, mods, key, "", 0.0, 0.0)
+
+// The wheel turned at `at` by (`dx`, `dy`) CSS px. The `wheel` event is
+// passive: the page scrolls (scroll.dado), whatever listeners do.
+void wheel(^Page p, base.Point at, f32 dx, f32 dy, u8 mods = 0):
+    enqueue(p, InputKind.Wheel, at, 0, mods, "", "", dx, dy)
+
+// The element under the pointer (Node(0) when none or outside the window).
+dom.Node hovered(^Page p):
+    return p^.hover
+
+// The focused element (document.activeElement is `<body>` when Node(0)).
+dom.Node focused(^Page p):
+    return p^.focus
+
+// ── delivery ────────────────────────────────────────────────────────────────
+
+// Delivers and frees every queued event (frame calls it).
+void deliver_input(^Page p):
+    if #len(p^.queue) == 0:
+        return
+    ref []InputEvent q = p^.queue
+    p^.queue = nil
+    for i in 0..<#len(q):
+        _ = dom.select(p^.dom_id)
+        deliver(p, &q[i])
+    using #heap:
+        for i in 0..<#len(q):
+            #delete(q[i].key)
+            #delete(q[i].text)
+        #delete(q)
+
+private InputInfo info_at(^Page p, base.Point at, i32 button, u8 mods):
+    InputInfo info
+    info.client_x = at.x
+    info.client_y = at.y
+    base.Point s = veneer.viewport_scroll(&p^.doc)
+    info.page_x = at.x + s.x
+    info.page_y = at.y + s.y
+    info.screen_x = at.x + p^.screen_origin.x
+    info.screen_y = at.y + p^.screen_origin.y
+    info.button = button
+    info.buttons = p^.buttons
+    info.mods = mods
+    info.pointer_id = 1
+    return info
+
+// The interface dom gives a trusted event of `kind` (dom.IFACE_*): Chrome's
+// `click`, `auxclick` and `contextmenu` are PointerEvents.
+private i64 iface_of([]const char8 kind):
+    if kind == "wheel":
+        return dom.IFACE_WHEEL
+    if strings.starts_with(kind, "pointer") || kind == "gotpointercapture" || kind == "lostpointercapture" || kind == "click" || kind == "auxclick" || kind == "contextmenu":
+        return dom.IFACE_POINTER
+    if strings.starts_with(kind, "mouse") || kind == "dblclick":
+        return dom.IFACE_MOUSE
+    return dom.IFACE_EVENT
+
+// The MouseEvent/PointerEvent/WheelEvent fields of a trusted `kind` event
+// with payload `info` (Chrome 158's values: `pointer*` events keep
+// fractional coordinates, the others read whole px; a pointer event that
+// changes no button has button -1; pressure 0.5 while a button is down;
+// movement only on moves).
+private dom.MouseData mouse_data([]const char8 kind, i64 iface, ^InputInfo info):
+    dom.MouseData d
+    d.iface = iface
+    bool pointer_kind = strings.starts_with(kind, "pointer") || kind == "gotpointercapture" || kind == "lostpointercapture"
+    d.whole = !pointer_kind
+    d.client_x = f64(info^.client_x)
+    d.client_y = f64(info^.client_y)
+    d.screen_x = f64(info^.screen_x)
+    d.screen_y = f64(info^.screen_y)
+    d.page_x = f64(info^.page_x)
+    d.page_y = f64(info^.page_y)
+    if kind == "pointermove" || kind == "mousemove":
+        d.movement_x = f64(info^.movement_x)
+        d.movement_y = f64(info^.movement_y)
+    d.button = i64(info^.button)
+    if kind == "pointermove" && info^.button < 0:
+        d.button = -1
+    else if kind == "pointerover" || kind == "pointerout" || kind == "pointerenter" || kind == "pointerleave":
+        d.button = -1
+    else if kind == "mousemove" || kind == "mouseover" || kind == "mouseout" || kind == "mouseenter" || kind == "mouseleave":
+        d.button = 0
+    if !pointer_kind && d.button < 0:
+        d.button = 0
+    d.buttons = i64(info^.buttons)
+    d.detail = i64(info^.detail)
+    d.related = info^.related
+    d.pointer_id = i64(info^.pointer_id)
+    d.width = 1.0
+    d.height = 1.0
+    if iface == dom.IFACE_POINTER && info^.buttons != 0:
+        d.pressure = 0.5
+    d.is_primary = pointer_kind
+    d.delta_x = f64(info^.delta_x)
+    d.delta_y = f64(info^.delta_y)
+    d.delta_mode = dom.DOM_DELTA_PIXEL
+    return d
+
+// Dispatches a trusted `kind` event with payload `info` at `target`;
+// answers whether a listener canceled it. Node(0) targets get nothing.
+private bool send(dom.Node target, []const char8 kind, bool bubbles, bool cancelable, InputInfo info, []const char8 key = "", []const char8 txt = ""):
+    if i64(target) == 0:
+        return false
+    try i64 ev = dom.event_new(kind, bubbles, cancelable) else:
+        return false
+    try dom.event_set_trusted(ev, true) else:
+        dom.event_free(ev)
+        return false
+    // KeyboardEvent key + modifiers in dom's own record (dom/payload.dado; WP5): event.key/ctrlKey for scripts.
+    dom.event_set_ui(ev, key, "", i64(info.mods), false)
+    // MouseEvent / PointerEvent / WheelEvent fields (dom/mouse.dado).
+    i64 iface = iface_of(kind)
+    if iface != dom.IFACE_EVENT:
+        dom.event_set_mouse_data(ev, mouse_data(kind, iface, &info), "mouse" if iface == dom.IFACE_POINTER else "")
+    Inflight f
+    f.info = info
+    f.info.event = ev
+    using #heap:
+        g_inflight = #append(g_inflight, f)
+    bool canceled = false
+    try canceled = dom.dispatch_event(target, ev) else:
+        canceled = false
+    // Remove this event's record (the last one pushed for it).
+    i64 k = #len(g_inflight) - 1
+    for k >= 0:
+        if g_inflight[k].info.event == ev:
+            for j in k..<#len(g_inflight) - 1:
+                g_inflight[j] = g_inflight[j + 1]
+            #truncate(g_inflight, #len(g_inflight) - 1)
+            break
+        k -= 1
+    dom.event_free(ev)
+    return canceled
+
+private i32 button_bit(i32 button):
+    if button == BUTTON_PRIMARY:
+        return 1
+    if button == BUTTON_SECONDARY:
+        return 2
+    if button == BUTTON_AUXILIARY:
+        return 4
+    return 0
+
+private void deliver(^Page p, ^InputEvent e):
+    InputKind k = e^.kind
+    if k == InputKind.Move:
+        p^.pointer = e^.at
+        p^.pointer_in = true
+        if scroll_pointer_move(p, e^.at):
+            return
+        if forms_move(p, e^.at):
+            return
+        editing_move(p, e^.at)
+        InputInfo info = info_at(p, e^.at, -1, e^.mods)
+        note_movement(p, e^.at, &info)
+        process_capture(p, info)
+        dom.Node t = pointer_target(p, e^.at)
+        set_hover(p, t, info)
+        _ = send(t, "pointermove", true, true, info)
+        _ = send(t, "mousemove", true, true, info)
+    else if k == InputKind.Leave:
+        p^.pointer_in = false
+        p^.has_last_move = false
+        scroll_pointer_leave(p)
+        // A captured pointer stays with its element (Chrome sends no
+        // boundary events while captured).
+        if i64(dom.pointer_capture()) == 0:
+            set_hover(p, dom.Node(0), info_at(p, e^.at, -1, e^.mods))
+    else if k == InputKind.Down:
+        p^.pointer = e^.at
+        if e^.button == BUTTON_PRIMARY && forms_popup_down(p, e^.at):
+            return
+        if e^.button == BUTTON_PRIMARY && scroll_pointer_down(p, e^.at):
+            return
+        count_click(p, e^.at, e^.button)
+        bool chord = p^.buttons != 0
+        p^.buttons |= button_bit(e^.button)
+        dom.set_pointer_buttons(i64(p^.buttons))
+        InputInfo info = info_at(p, e^.at, e^.button, e^.mods)
+        note_movement(p, e^.at, &info)
+        info.movement_x = 0.0
+        info.movement_y = 0.0
+        process_capture(p, info)
+        dom.Node t = pointer_target(p, e^.at)
+        if e^.button == BUTTON_PRIMARY:
+            p^.sui.pressed = t
+        set_hover(p, t, info_at(p, e^.at, -1, e^.mods))
+        // A second button while one is down is a pointermove (chorded
+        // buttons); its compatibility mousedown still fires.
+        bool canceled = false
+        if chord:
+            _ = send(t, "pointermove", true, true, info)
+        else:
+            p^.mouse_suppressed = send(t, "pointerdown", true, true, info)
+            canceled = p^.mouse_suppressed
+        InputInfo mi = info
+        mi.detail = p^.click_count
+        if !p^.mouse_suppressed:
+            canceled = send(t, "mousedown", true, true, mi) || canceled
+        if e^.button == BUTTON_SECONDARY:
+            _ = send(t, "contextmenu", true, true, info)
+        if !chord:
+            p^.down_target = t
+            p^.down_button = e^.button
+        if e^.button == BUTTON_PRIMARY:
+            set_active(p, t)
+            if !canceled:
+                focus_from_click(p, t)
+                forms_down(p, t, e^.at, e^.mods)
+                editing_down(p, t, e^.at, e^.mods)
+    else if k == InputKind.Up:
+        p^.pointer = e^.at
+        if e^.button == BUTTON_PRIMARY:
+            editing_up(p)
+        if e^.button == BUTTON_PRIMARY && scroll_pointer_up(p):
+            p^.buttons &= ~button_bit(e^.button)
+            dom.set_pointer_buttons(i64(p^.buttons))
+            return
+        if e^.button == BUTTON_PRIMARY && forms_up(p, e^.at):
+            p^.buttons &= ~button_bit(e^.button)
+            dom.set_pointer_buttons(i64(p^.buttons))
+            set_active(p, dom.Node(0))
+            p^.down_target = dom.Node(0)
+            p^.mouse_suppressed = false
+            if p^.buttons == 0:
+                release_capture(p, info_at(p, e^.at, e^.button, e^.mods))
+            return
+        p^.buttons &= ~button_bit(e^.button)
+        dom.set_pointer_buttons(i64(p^.buttons))
+        InputInfo info = info_at(p, e^.at, e^.button, e^.mods)
+        note_movement(p, e^.at, &info)
+        info.movement_x = 0.0
+        info.movement_y = 0.0
+        process_capture(p, info)
+        dom.Node t = pointer_target(p, e^.at)
+        bool last = p^.buttons == 0
+        _ = send(t, "pointerup" if last else "pointermove", true, true, info)
+        InputInfo ci = info
+        ci.detail = p^.click_count
+        if !p^.mouse_suppressed:
+            _ = send(t, "mouseup", true, true, ci)
+        // Implicit release of pointer capture after pointerup (Pointer
+        // Events §10.4): `lostpointercapture` before the click.
+        bool captured = i64(dom.pointer_capture()) != 0
+        if last:
+            release_capture(p, info)
+        if e^.button == p^.down_button && i64(p^.down_target) != 0:
+            dom.Node c = common_ancestor(p^.down_target, t)
+            if e^.button == BUTTON_PRIMARY:
+                _ = send(c, "click", true, true, ci)
+                if p^.click_count == 2:
+                    _ = send(c, "dblclick", true, true, ci)
+            else:
+                _ = send(c, "auxclick", true, true, ci)
+        if e^.button == BUTTON_PRIMARY:
+            set_active(p, dom.Node(0))
+        if last:
+            p^.down_target = dom.Node(0)
+            p^.mouse_suppressed = false
+        // The capture ended: the hover goes to what is under the pointer.
+        if captured && last:
+            set_hover(p, target_at(p, e^.at) if p^.pointer_in else dom.Node(0), info)
+    else if k == InputKind.KeyDown:
+        note_keyboard(p, e^.key, e^.mods)
+        dom.Node t = key_target(p)
+        InputInfo info = info_at(p, p^.pointer, 0, e^.mods)
+        []const char8 key = e^.key
+        []const char8 txt = e^.text
+        bool canceled = send(t, "keydown", true, true, info, key, txt)
+        if !canceled && (forms_key(p, key, txt, e^.mods) || editing_key(p, key, txt, e^.mods)):
+            pass
+        else if !canceled:
+            if key == "Tab":
+                p^.fui.tab_focus = true
+                focus_next(p, (e^.mods & MOD_SHIFT) != 0)
+                p^.fui.tab_focus = false
+            else if key == "Enter" && i64(p^.focus) != 0 && activates_on_enter(p^.focus):
+                _ = send(p^.focus, "click", true, true, key_click_info(e^.mods))
+            else:
+                _ = key_scroll(p, key, e^.mods)
+    else if k == InputKind.KeyUp:
+        dom.Node t = key_target(p)
+        InputInfo info = info_at(p, p^.pointer, 0, e^.mods)
+        []const char8 key = e^.key
+        bool canceled = send(t, "keyup", true, true, info, key, "")
+        if !canceled && key == " " && i64(p^.focus) != 0 && button_like(dom.lexbor_of(p^.focus), true):
+            _ = send(p^.focus, "click", true, true, key_click_info(e^.mods))
+    else if k == InputKind.Wheel:
+        dom.Node t = target_at(p, e^.at)
+        InputInfo info = info_at(p, e^.at, 0, e^.mods)
+        info.delta_x = e^.dx
+        info.delta_y = e^.dy
+        // Cancelable: a listener that is not passive stops the scroll.
+        bool canceled = send(t, "wheel", true, true, info)
+        if !canceled && !forms_wheel(p, e^.at, e^.dx, e^.dy):
+            wheel_scroll(p, e^.at, e^.dx, e^.dy)
+    else if k == InputKind.Text:
+        []const char8 txt = e^.text
+        deliver_text(p, txt)
+
+// A click made by a key (Enter, Space): Chrome's has no position and
+// UIEvent.detail 0.
+private InputInfo key_click_info(u8 mods):
+    InputInfo ci
+    ci.mods = mods
+    ci.pointer_id = 1
+    return ci
+
+// The movement since the last pointer event (whole px, as Chrome), into
+// `info`; remembers `at`.
+private void note_movement(^Page p, base.Point at, ^InputInfo info):
+    if p^.has_last_move:
+        info^.movement_x = f32(math.down(f64(at.x)) - math.down(f64(p^.last_move.x)))
+        info^.movement_y = f32(math.down(f64(at.y)) - math.down(f64(p^.last_move.y)))
+    p^.last_move = at
+    p^.has_last_move = true
+
+// The click count of a press of `button` at `at` (UIEvent.detail): one
+// more than the last when the same button is pressed again within
+// MULTI_CLICK_MS and MULTI_CLICK_PX, else 1.
+private void count_click(^Page p, base.Point at, i32 button):
+    f32 dx = at.x - p^.last_down_at.x
+    f32 dy = at.y - p^.last_down_at.y
+    bool near = dx * dx + dy * dy <= MULTI_CLICK_PX * MULTI_CLICK_PX
+    if p^.click_count > 0 && button == p^.last_down_button && near && p^.now - p^.last_down_time <= MULTI_CLICK_MS:
+        p^.click_count += 1
+    else:
+        p^.click_count = 1
+    p^.last_down_time = p^.now
+    p^.last_down_at = at
+    p^.last_down_button = button
+
+// Where pointer and mouse events go: the element that has pointer capture,
+// else the element under `at`.
+private dom.Node pointer_target(^Page p, base.Point at):
+    dom.Node c = dom.pointer_capture()
+    if i64(c) != 0 && dom.is_connected(c):
+        return c
+    return target_at(p, at)
+
+// Pointer Events §10.5 "process pending pointer capture", before each
+// pointer event: when the pending capture target differs from the active
+// one, `lostpointercapture` at the old one (the document when it left it),
+// then `gotpointercapture` at the new one. A pending target that left the
+// document is dropped.
+private void process_capture(^Page p, InputInfo info):
+    dom.Node pending = dom.pointer_capture_pending()
+    if i64(pending) != 0 && !dom.is_connected(pending):
+        dom.clear_pending_capture()
+        pending = dom.Node(0)
+    dom.Node cur = dom.pointer_capture()
+    if i64(cur) == i64(pending):
+        return
+    dom.set_pointer_capture_active(pending)
+    if i64(cur) != 0:
+        dom.Node at = cur
+        if !dom.is_connected(cur):
+            try at = dom.document_node() else:
+                at = dom.Node(0)
+        _ = send(at, "lostpointercapture", true, false, info)
+    if i64(pending) != 0 && i64(dom.pointer_capture()) == i64(pending):
+        _ = send(pending, "gotpointercapture", true, false, info)
+
+// The implicit release after the last button went up: the pending capture
+// is dropped and processed (`lostpointercapture`).
+private void release_capture(^Page p, InputInfo info):
+    dom.clear_pending_capture()
+    process_capture(p, info)
+
+// The element under viewport point `at`.
+private dom.Node target_at(^Page p, base.Point at):
+    return hit_test(p, at)
+
+// Where key events go: the focused element, else `<body>`.
+private dom.Node key_target(^Page p):
+    if i64(p^.focus) != 0:
+        return p^.focus
+    try dom.Node b = dom.body() else:
+        return dom.Node(0)
+    if i64(b) != 0:
+        return b
+    try dom.Node r = dom.document_element() else:
+        return dom.Node(0)
+    return r
+
+// ── hover / active ──────────────────────────────────────────────────────────
+
+// The element and its ancestor elements, innermost first.
+private ref []dom.Node chain_of(dom.Node n):
+    ref []dom.Node out
+    dom.Node c = n
+    for i64(c) != 0:
+        out = #append(out, c)
+        try dom.Node par = dom.parent_element(c) else:
+            break
+        c = par
+    return out
+
+// The element, its ancestor elements and the document, innermost first:
+// where boundary events go (Chrome fires the enter/leave events at the
+// document too).
+private ref []dom.Node boundary_chain_of(dom.Node n):
+    ref []dom.Node out = chain_of(n)
+    if #len(out) > 0:
+        try dom.Node d = dom.document_node() else:
+            return out
+        if dom.is_connected(n):
+            out = #append(out, d)
+    return out
+
+private bool in_list(^ref []dom.Node xs, dom.Node n):
+    for x in xs^:
+        if i64(x) == i64(n):
+            return true
+    return false
+
+// Moves the hover to `t`, firing the boundary events.
+private void set_hover(^Page p, dom.Node t, InputInfo base_info):
+    dom.Node old = p^.hover
+    if i64(old) == i64(t):
+        return
+    p^.hover = t
+    p^.state_dirty = true
+    ref []dom.Node oc = boundary_chain_of(old)
+    ref []dom.Node nc = boundary_chain_of(t)
+    InputInfo out_info = base_info
+    out_info.related = t
+    InputInfo over_info = base_info
+    over_info.related = old
+    // Chrome's order: the pointer boundary events (out, leave×, over,
+    // enter×), then the mouse ones.
+    for round in 0..<2:
+        []const char8 out_kind = "pointerout" if round == 0 else "mouseout"
+        []const char8 leave_kind = "pointerleave" if round == 0 else "mouseleave"
+        []const char8 over_kind = "pointerover" if round == 0 else "mouseover"
+        []const char8 enter_kind = "pointerenter" if round == 0 else "mouseenter"
+        if i64(old) != 0:
+            _ = send(old, out_kind, true, true, out_info)
+            for n in oc:
+                if !in_list(&nc, n):
+                    _ = send(n, leave_kind, false, false, out_info)
+        if i64(t) != 0:
+            _ = send(t, over_kind, true, true, over_info)
+            i64 k = #len(nc) - 1
+            for k >= 0:
+                if !in_list(&oc, nc[k]):
+                    _ = send(nc[k], enter_kind, false, false, over_info)
+                k -= 1
+    #delete(oc)
+    #delete(nc)
+
+private void set_active(^Page p, dom.Node n):
+    if i64(p^.active) == i64(n):
+        return
+    p^.active = n
+    p^.state_dirty = true
+
+// The nearest common inclusive ancestor of `a` and `b` (Node(0) when none).
+private dom.Node common_ancestor(dom.Node a, dom.Node b):
+    if i64(b) == 0:
+        return a
+    ref []dom.Node ac = chain_of(a)
+    dom.Node c = b
+    for i64(c) != 0:
+        if in_list(&ac, c):
+            #delete(ac)
+            return c
+        try dom.Node par = dom.parent_element(c) else:
+            break
+        c = par
+    #delete(ac)
+    return dom.Node(0)
+
+// Forgets hover/active/focus elements a script removed from the document
+// (HTML's focus fixup: focus goes back to the body, with no events).
+void drop_disconnected(^Page p):
+    if i64(p^.hover) != 0 && !dom.is_connected(p^.hover):
+        p^.hover = dom.Node(0)
+        p^.state_dirty = true
+    if i64(p^.active) != 0 && !dom.is_connected(p^.active):
+        p^.active = dom.Node(0)
+        p^.state_dirty = true
+    if i64(p^.focus) != 0 && !dom.is_connected(p^.focus):
+        p^.focus = dom.Node(0)
+        p^.focus_visible = false
+        p^.state_dirty = true
+    if i64(p^.down_target) != 0 && !dom.is_connected(p^.down_target):
+        p^.down_target = dom.Node(0)
+
+// ── focus ───────────────────────────────────────────────────────────────────
+
+private bool is_tag(dom.Node n, []const char8 name):
+    lexbor.Node el = dom.lexbor_of(n)
+    if !lexbor.is_element(el) || lexbor.namespace_of(el) != lexbor.Namespace.Html:
+        return false
+    return lexbor.local_name(el) == name
+
+// The element's tabindex attribute as an integer, if it has a valid one.
+private (bool has, i32 value) tabindex_of(lexbor.Node el):
+    ([]const char8 v, bool found) = lexbor.get_attr(el, "tabindex")
+    if !found:
+        return (false, 0)
+    i64 i = 0
+    i64 n = #len(v)
+    for i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n'):
+        i += 1
+    bool neg = false
+    if i < n && (v[i] == '-' || v[i] == '+'):
+        neg = v[i] == '-'
+        i += 1
+    if i >= n || v[i] < '0' || v[i] > '9':
+        return (false, 0)
+    i32 x = 0
+    for i < n && v[i] >= '0' && v[i] <= '9':
+        if x < 100000000:
+            x = x * 10 + (i32(v[i]) - 48)
+        i += 1
+    return (true, -x if neg else x)
+
+// Whether `el` is focusable at all (HTML §6.6.3 focusable areas, as far as
+// Veneer renders them): `a[href]`, `button`, `input` (not hidden),
+// `select`, `textarea`, `summary`, or any element with a valid tabindex;
+// form controls only when not `disabled`.
+private bool natively_focusable(lexbor.Node el):
+    if !lexbor.is_element(el) || lexbor.namespace_of(el) != lexbor.Namespace.Html:
+        return false
+    []const char8 name = lexbor.local_name(el)
+    if name == "a" || name == "area":
+        return lexbor.has_attribute(el, "href")
+    if name == "button" || name == "select" || name == "textarea":
+        return !forms.actually_disabled(el)
+    if name == "input":
+        ([]const char8 ty, bool has_ty) = lexbor.get_attr(el, "type")
+        if has_ty && ty == "hidden":
+            return false
+        return !forms.actually_disabled(el)
+    if name == "summary":
+        return true
+    return false
+
+private bool focusable(lexbor.Node el):
+    if natively_focusable(el):
+        return true
+    // An editing host (FORMS.md "contenteditable").
+    if editing.is_host(el):
+        return true
+    (bool has, i32 _) = tabindex_of(el)
+    return has
+
+// Where a primary press moves focus: the nearest focusable inclusive ancestor.
+private void focus_from_click(^Page p, dom.Node t):
+    dom.Node c = t
+    for i64(c) != 0:
+        lexbor.Node el = dom.lexbor_of(c)
+        if focusable(el):
+            // Text controls show the ring on mouse focus too (:focus-visible;
+            // forms' kinds: type="EMAIL" and unknown types are text fields).
+            mouse_focus(p, c, forms.is_editable_kind(forms.kind_of(el)) || editing.is_host(el))
+            return
+        if is_tag(c, "label"):
+            // A press on a label focuses its labeled control (FORMS.md).
+            lexbor.Node lc = forms.labeled_control(el, dom.form_store())
+            if lc != nil && focusable(lc):
+                mouse_focus(p, dom.node_of(lc), forms.is_editable_kind(forms.kind_of(lc)))
+                return
+        try dom.Node par = dom.parent_element(c) else:
+            break
+        c = par
+    mouse_focus(p, dom.Node(0), false)
+
+// ── :focus-visible modality (Chrome) ────────────────────────────────────────
+//
+// Measured in Chrome (headless, puppeteer clicks and key presses):
+// - script focus() matches :focus-visible when the element takes keyboard
+//   input (text fields, textarea), or a key was pressed since the last
+//   mouse focus change, or the last user focus change was not a mouse one
+//   (none yet: script focus at load and autofocus show the ring; Tab);
+// - a key press counts unless Ctrl or Meta is held (Control and Meta alone
+//   do not count; Shift and Alt alone do), and it gives the focused element
+//   the ring at once (a button clicked, then a key pressed);
+// - a press that moves focus (to an element, or away to nothing) is a mouse
+//   focus change: it clears the key press; one on the focused element
+//   changes nothing (its ring stays as it was); one that leaves focus
+//   nowhere keeps the last focus type (Tab, then a click on nothing, then
+//   script focus: the ring).
+
+// Whether a script's focus() on a non-text element shows :focus-visible now.
+bool script_focus_visible(^Page p):
+    return p^.had_keyboard_event || !p^.mouse_focused
+
+// A keydown (`mods`: MOD_*): the user is on the keyboard.
+private void note_keyboard(^Page p, []const char8 key, u8 mods):
+    if (mods & (MOD_CTRL | MOD_META)) != 0 || key == "Control" || key == "Meta":
+        return
+    p^.had_keyboard_event = true
+    if i64(p^.focus) != 0 && !p^.focus_visible:
+        p^.focus_visible = true
+        p^.state_dirty = true
+
+// Focus moved by a pointer press (Node(0): to nothing).
+// A press on the focused element keeps its ring as it is (Chrome).
+private void mouse_focus(^Page p, dom.Node n, bool visible):
+    if i64(n) == i64(p^.focus):
+        return
+    p^.had_keyboard_event = false
+    if i64(n) != 0:
+        p^.mouse_focused = true
+    set_focus(p, n, visible)
+
+private bool activates_on_enter(dom.Node n):
+    lexbor.Node el = dom.lexbor_of(n)
+    return button_like(el, false) || (is_tag(n, "a") && lexbor.has_attribute(el, "href"))
+
+// Moves focus to `n` (Node(0): nothing, the body is document.activeElement),
+// firing blur/focusout and focus/focusin; `visible`: :focus-visible.
+void set_focus(^Page p, dom.Node n, bool visible):
+    _ = dom.select(p^.dom_id)
+    dom.Node old = p^.focus
+    bool vis = visible && i64(n) != 0
+    if i64(old) == i64(n):
+        if p^.focus_visible != vis:
+            p^.focus_visible = vis
+            p^.state_dirty = true
+        return
+    p^.focus = n
+    p^.focus_visible = vis
+    p^.state_dirty = true
+    InputInfo info = info_at(p, p^.pointer, 0, 0)
+    if i64(old) != 0:
+        forms_blur(p, old)
+        InputInfo bi = info
+        bi.related = n
+        _ = send(old, "blur", false, false, bi)
+        _ = send(old, "focusout", true, false, bi)
+    if i64(n) != 0:
+        InputInfo fi = info
+        fi.related = old
+        _ = send(n, "focus", false, false, fi)
+        _ = send(n, "focusin", true, false, fi)
+        forms_focused(p, n)
+        editing_focused(p, n)
+
+// Sequential focus navigation (HTML §6.6.5): positive tabindex values
+// ascending, then tabindex 0 and natively focusable elements, each in tree
+// order; elements without a box and tabindex < 0 are skipped. Wraps.
+void focus_next(^Page p, bool backwards):
+    _ = dom.select(p^.dom_id)
+    {u64: bool} rendered = rendered_elements(p)
+    ref []lexbor.Node order
+    ref []i32 keys
+    lexbor.Document d = dom.document()
+    lexbor.Node root = lexbor.document_node(&d)
+    lexbor.Node n = lexbor.next_in_tree(root, root)
+    for n != nil:
+        if lexbor.is_element(n) && focusable(n) && radio_tabbable(n):
+            (bool has, i32 ti) = tabindex_of(n)
+            u64 key = lexbor.node_key(n)
+            bool shown = false
+            try shown = rendered[key] else:
+                shown = false
+            if shown && (!has || ti >= 0):
+                i32 sk = ti if has && ti > 0 else 2147483647
+                // Stable insertion by key.
+                i64 at = #len(order)
+                for at > 0 && keys[at - 1] > sk:
+                    at -= 1
+                order = #append(order, n)
+                keys = #append(keys, sk)
+                i64 j = #len(order) - 1
+                for j > at:
+                    order[j] = order[j - 1]
+                    keys[j] = keys[j - 1]
+                    j -= 1
+                order[at] = n
+                keys[at] = sk
+        n = lexbor.next_in_tree(n, root)
+    i64 count = #len(order)
+    if count == 0:
+        #delete(order)
+        #delete(keys)
+        return
+    lexbor.Node cur = dom.lexbor_of(p^.focus)
+    i64 idx = -1
+    for i in 0..<count:
+        if order[i] == cur:
+            idx = i
+    i64 next = 0
+    if idx < 0:
+        next = count - 1 if backwards else 0
+    else if backwards:
+        next = idx - 1 if idx > 0 else count - 1
+    else:
+        next = idx + 1 if idx + 1 < count else 0
+    dom.Node target = dom.node_of(order[next])
+    #delete(order)
+    #delete(keys)
+    // A keyboard focus change (script focus after it shows the ring).
+    p^.mouse_focused = false
+    set_focus(p, target, true)
+
+// Radios in sequential navigation: only the checked radio of a group, or
+// the first of a group with none checked (HTML §6.6.3, Chrome).
+private bool radio_tabbable(lexbor.Node el):
+    if forms.kind_of(el) != forms.Kind.Radio:
+        return true
+    ^forms.Store s = dom.form_store()
+    if forms.checked(s, el):
+        return true
+    ref []lexbor.Node g = forms.radio_group_of(s, el)
+    bool ok = true
+    for r in g:
+        if r != el && forms.checked(s, r):
+            ok = false
+    if ok && #len(g) > 0 && g[0] != el:
+        ok = false
+    #delete(g)
+    return ok
+
+// The lexbor elements that generated at least one box fragment.
+private {u64: bool} rendered_elements(^Page p):
+    {u64: bool} out
+    if !p^.doc.laid_out:
+        return out
+    ^layout.Layout l = &p^.doc.frags
+    ^styletree.Tree tr = &p^.doc.styled.tree
+    for i in 0..<#len(l^.fragments):
+        i32 node = l^.fragments[i].node
+        if node >= 0:
+            lexbor.Node dp = tr^.nodes[node].dom
+            if dp != nil:
+                out[lexbor.node_key(dp)] = true
+    return out
+
+// ── the state as style sees it ──────────────────────────────────────────────
+
+// The nodes of `style.Environment` for the current state (lexbor nodes as
+// rawptr, nil for none).
+type StateNodes:
+    lexbor.Node hover
+    lexbor.Node active
+    lexbor.Node focus
+    lexbor.Node focus_visible
+
+private lexbor.Node node_ptr(dom.Node n):
+    if i64(n) == 0:
+        return nil
+    lexbor.Node c = dom.lexbor_of(n)
+    if c == nil:
+        return nil
+    return c
+
+StateNodes state_nodes(^Page p):
+    StateNodes s
+    _ = dom.select(p^.dom_id)
+    s.hover = node_ptr(p^.hover)
+    s.active = node_ptr(p^.active)
+    s.focus = node_ptr(p^.focus)
+    if p^.focus_visible:
+        s.focus_visible = s.focus
+    return s

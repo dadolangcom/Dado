@@ -1,0 +1,688 @@
+// bench_dash: times examples/dashboard natively, per frame, scenario by
+// scenario, the way its host (examples/dashboard/main.dado) runs it: app.css
+// as an author sheet and the JavaScript runtime through package
+// dashboard_shared, `live.frame` once per simulated 16 ms frame, and the
+// host's partial repaint (`veneer.paint_dirty` of the damage only).
+//
+//     bench_dash [page.html] [--rounds N] [--only name] [--raster] [--why-full] [--verify]
+//
+// `--verify` checks every incremental layout against a full one
+// (veneer.UpdateInfo.verify) and prints each mismatch (slow: timings of
+// such a run mean nothing).
+//
+// `--why-full` prints, for the first frame of each scenario whose layout
+// fell back to a full one, every box each relayout climb considered and why
+// it was not a relayout boundary (layout/explain.dado); the climb then goes
+// on to the root, which costs time: do not read the timings of such a run.
+//
+// Paint goes to a counting no-op Backend by default: `walk_us` is paint's
+// own walk (culling, stacking, glyph placement) over the damage rect, with
+// no rasterisation. `--raster` paints into the raylib backend headless
+// instead (raylib_live.repaint; software rasteriser here: fill-rate bound).
+//
+// Each scenario runs N rounds (default 3); round 0 is a warm-up and is not
+// recorded. One sample is one host frame: the input queued for it, live.frame
+// (input delivery, scripts, style, layout) and the paint. `--only` takes a
+// scenario name or a prefix of one; the navigation a scenario needs (views,
+// focus) runs anyway, untimed.
+//
+// Scenarios:
+//   idle          a frame with nothing to do (Overview)
+//   task-check    click the first task's checkbox (Overview)
+//   view-switch   sidebar/New message clicks: mail → compose → contacts →
+//                 settings → overview
+//   hover-rows    pointer over 20 inbox rows (visible ones, cycled)
+//   jk-nav        j ×10 then k ×10 in Mail (cursor moves, reading pane)
+//   open-msg      click an inbox row (opens it: read state, counts, reader)
+//   search-type   30 characters typed into #search (filters the list live)
+//   wheel-list    wheel notches over #msg-list (10 down, 10 up)
+//   to-type       30 characters typed into the composer's To field
+//   body-type     30 characters typed into the composer's body (word count)
+//   caret-blink   frames 500 ms apart with the caret in the body
+//   switch-toggle click a settings switch (Notifications tab)
+//
+// Columns (medians unless named): total (what the host spent on the frame),
+// style, layout (live's phase timers), walk (paint, counting backend; with
+// --raster the raylib paint), script (input delivery + runtimes), recomp
+// (elements matched and computed again), dmg_kpx (damage rect area painted,
+// thousands of CSS px²; the viewport is 1296), prims (primitives drawn),
+// isl (form-control islands relaid out without a layout, total), then the
+// totals of restyle kinds none/incremental/full and of layout modes
+// unchanged/paint-only/incremental/full over the recorded frames.
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:time"
+import "core:slices"
+import "core:strings"
+import "core:strings/parse"
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer"
+import "vendor:veneer/live"
+import "vendor:veneer/dom"
+import "vendor:veneer/layout"
+import lexbor "vendor:lexbor"
+import shared "vendor:veneer/examples/dashboard/shared"
+import raylib_backend "vendor:veneer/backends/raylib"
+import raylib_live "vendor:veneer/backends/raylib/live_input"
+import textsys_linux "vendor:veneer/textsys/linux"
+import textsys_coretext "vendor:veneer/textsys/coretext"
+import textsys_directwrite "vendor:veneer/textsys/directwrite"
+
+private const []const char8 USAGE = "usage: bench_dash [page.html] [--rounds N] [--only name] [--raster] [--why-full] [--verify]"
+private const f64 FRAME_MS = 16.0
+
+i32 main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    when #OS == #DARWIN:
+        textsys_coretext.CoreText ts = textsys_coretext.create()
+        i32 r = run(&ts, args)
+        textsys_coretext.destroy(&ts)
+        return r
+    else when #OS == #WINDOWS:
+        textsys_directwrite.DirectWrite ts = textsys_directwrite.create()
+        i32 r = run(&ts, args)
+        textsys_directwrite.destroy(&ts)
+        return r
+    else:
+        textsys_linux.LinuxText ts = textsys_linux.create()
+        i32 r = run(&ts, args)
+        textsys_linux.destroy(&ts)
+        return r
+
+// One recorded frame.
+private type Sample:
+    i64 total_ns
+    i64 style_ns
+    i64 layout_ns
+    i64 walk_ns
+    i64 script_ns
+    i64 recomputed
+    i64 damage
+    i64 prims
+    i32 islands
+
+// The bench's state, made in place in `run` and never moved (the app's page
+// must not move once open).
+private type Bench:
+    shared.App app
+    Counter cnt
+    i32 rounds
+    []const char8 only
+    bool raster
+    bool why_full
+    bool verify
+    // Mismatches of the scenario being recorded, and the first one's text.
+    i32 mismatches
+    ref []char8 mismatch
+    bool explained
+    // The scenario being recorded.
+    ref []Sample samples
+    [3]i32 kinds
+    [4]i32 modes
+    i32 painted
+    i32 frames
+
+private i32 run(^text.TextSystem ts, []const []const char8 args):
+    ref Bench d = #new(Bench)
+    defer #delete(d)
+    d^.rounds = 3
+    []const char8 page_path = shared.DEFAULT_PAGE
+    i64 i = 1
+    for i < #len(args):
+        []const char8 s = args[i]
+        bool has_value = i + 1 < #len(args)
+        if s == "--rounds" && has_value:
+            d^.rounds = i32(number_arg(args[i + 1], 3))
+            i += 2
+        else if s == "--only" && has_value:
+            d^.only = args[i + 1]
+            i += 2
+        else if s == "--raster":
+            d^.raster = true
+            i += 1
+        else if s == "--verify":
+            d^.verify = true
+            i += 1
+        else if s == "--why-full":
+            d^.why_full = true
+            i += 1
+        else if #len(s) > 0 && s[0] != '-':
+            page_path = s
+            i += 1
+        else:
+            fmt.println(USAGE)
+            return 2
+    if d^.rounds < 2:
+        d^.rounds = 2
+    shared.init(&d^.app, page_path, false, false)
+    raylib_backend.Options bo = raylib_backend.default_options()
+    bo.present = false
+    raylib_backend.RaylibBackend b = raylib_backend.create(bo, ts)
+    if d^.raster:
+        b.init_window(shared.WIDTH, shared.HEIGHT, "bench_dash")
+    i32 status = 0
+    if shared.open_page(&d^.app, ts, page_path, shared.WIDTH, shared.HEIGHT):
+        live.set_window_focus(&d^.app.page, true)
+        live.stats_enable(true)
+        layout.explain_enable(d^.why_full)
+        d^.app.page.doc.update.verify = d^.verify
+        print_header(d, page_path)
+        settle(d, ts, &b, 6)
+        run_all(d, ts, &b)
+        live.stats_enable(false)
+    else:
+        status = 1
+    if d^.raster:
+        b.shutdown()
+    shared.close(&d^.app)
+    #delete(d^.samples)
+    return status
+
+private i64 number_arg([]const char8 s, i64 fallback):
+    try i64 v = parse.to_i64(s) else:
+        return fallback
+    return v
+
+private void print_header(^Bench d, []const char8 path):
+    ^live.Page p = &d^.app.page
+    _ = dom.select(p^.dom_id)
+    ref []dom.Node all
+    try all = dom.query_all("*") else:
+        all = nil
+    i64 elements = #len(all)
+    #delete(all)
+    fmt.println("bench_dash: ", path, " at ", shared.WIDTH, "x", shared.HEIGHT, ", ", d^.rounds - 1, " recorded rounds per scenario (+1 warm-up), paint: ", "raylib (raster)" if d^.raster else "counting backend (walk only)")
+    fmt.println("page: ", elements, " elements, ", #len(p^.doc.styled.tree.nodes), " styled nodes, ", #len(p^.doc.frags.fragments), " box fragments, ", #len(p^.doc.frags.controls), " control islands")
+    fmt.println("")
+
+// ── frames ──────────────────────────────────────────────────────────────────
+
+private time.Instant begin_sample():
+    live.stats_reset()
+    return time.instant()
+
+// Ends a host frame begun at `t0` (its input already queued): live.frame at
+// `dt` ms later, the forms reports, the paint. Recorded when `record`.
+private void end_frame(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b, time.Instant t0, f64 dt, bool record):
+    ^live.Page p = &d^.app.page
+    i32 isl0 = p^.fui.control_relayouts
+    if d^.why_full:
+        layout.explain_clear()
+    d^.app.now += dt
+    _ = live.frame(p, ts, d^.app.now)
+    shared.report_forms(p, false)
+    // Paint as raylib_live.repaint does: only the damage.
+    ^veneer.Document doc = &p^.doc
+    if p^.needs_paint && !veneer.needs_paint(doc):
+        veneer.invalidate_all(doc)
+    i64 walk = 0
+    i64 area = 0
+    i64 prims = 0
+    if veneer.needs_paint(doc):
+        base.Rect r = veneer.dirty_rect(doc)
+        area = i64(r.w * r.h)
+        time.Instant tp = time.instant()
+        if d^.raster:
+            _ = raylib_live.repaint(p, b, base.WHITE, &d^.app.paint_mem)
+        else:
+            p^.needs_paint = false
+            counter_reset(&d^.cnt)
+            using arena.allocator(&d^.app.paint_mem):
+                _ = veneer.paint_dirty(doc, &d^.cnt, p^.caret_on)
+            arena.reset(&d^.app.paint_mem)
+            prims = d^.cnt.rects + d^.cnt.quads + d^.cnt.ellipses + d^.cnt.mask_fills + d^.cnt.glyph_runs + d^.cnt.images
+        walk = time.as_nanoseconds(time.elapsed(tp))
+    p^.needs_paint = false
+    i64 total = time.as_nanoseconds(time.elapsed(t0))
+    live.PhaseStats vps = live.stats_read()
+    if d^.verify && vps.layouts > 0:
+        []const char8 vw = p^.doc.update.why
+        if strings.starts_with(vw, "verify"):
+            if d^.mismatches == 0:
+                #delete(d^.mismatch)
+                d^.mismatch = #format("frame ", d^.frames, ": ", vw)
+            d^.mismatches += 1
+    live.PhaseStats ps = live.stats_read()
+    shared.drain(&d^.app)
+    if !record:
+        return
+    Sample s
+    s.total_ns = total
+    s.style_ns = ps.style_ns
+    s.layout_ns = ps.layout_ns
+    s.walk_ns = walk
+    s.script_ns = ps.input_ns + ps.scripts_ns
+    s.recomputed = ps.recomputed
+    s.damage = area
+    s.prims = prims
+    s.islands = p^.fui.control_relayouts - isl0
+    d^.samples = #append(d^.samples, s)
+    d^.kinds[0] += ps.styles_none
+    d^.kinds[1] += ps.styles_incremental
+    d^.kinds[2] += ps.styles_full
+    for k in 0..<4:
+        d^.modes[k] += ps.layout_modes[k]
+    d^.frames += 1
+    if walk > 0:
+        d^.painted += 1
+    if d^.why_full && !d^.explained && ps.layout_modes[3] > 0:
+        d^.explained = true
+        explain(d)
+
+// An untimed frame.
+private void plain_frame(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    time.Instant t0 = begin_sample()
+    end_frame(d, ts, b, t0, FRAME_MS, false)
+
+private void settle(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b, i32 n):
+    for k in 0..<n:
+        plain_frame(d, ts, b)
+
+// ── the page ────────────────────────────────────────────────────────────────
+
+private dom.Node node_of(^Bench d, []const char8 selector):
+    _ = dom.select(d^.app.page.dom_id)
+    try dom.Node n = dom.query(selector) else:
+        return dom.Node(0)
+    return n
+
+// The centre of `selector`'s border box (the page itself does not scroll);
+// false when it has no box or the centre is outside the viewport.
+private bool centre_of(^Bench d, []const char8 selector, ^base.Point at):
+    dom.Node n = node_of(d, selector)
+    if i64(n) == 0:
+        return false
+    base.Rect r
+    if !live.border_box(&d^.app.page, n, &r):
+        return false
+    at^ = base.Point(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    return at^.x >= 0.0 && at^.y >= 0.0 && at^.x < f32(shared.WIDTH) && at^.y < f32(shared.HEIGHT)
+
+// Pointer move, then press and release, each in its own frame; the press +
+// release frame is recorded when `record`.
+private bool click(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b, []const char8 selector, bool record):
+    base.Point at
+    if !centre_of(d, selector, &at):
+        fmt.println("bench_dash: no box on screen for `", selector, "`")
+        return false
+    ^live.Page p = &d^.app.page
+    live.pointer_move(p, at)
+    plain_frame(d, ts, b)
+    time.Instant t0 = begin_sample()
+    live.pointer_down(p, at, live.BUTTON_PRIMARY)
+    live.pointer_up(p, at, live.BUTTON_PRIMARY)
+    end_frame(d, ts, b, t0, FRAME_MS, record)
+    return true
+
+// A key press and release in one frame (a one-character key types itself).
+private void press(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b, []const char8 k, u8 mods, bool record):
+    []const char8 txt = k if #len(k) == 1 && (mods & (live.MOD_CTRL | live.MOD_META)) == 0 else ""
+    ^live.Page p = &d^.app.page
+    time.Instant t0 = begin_sample()
+    live.key_down(p, k, txt, mods)
+    live.key_up(p, k, mods)
+    end_frame(d, ts, b, t0, FRAME_MS, record)
+
+// Types ASCII `s`, one character per frame.
+private void type_text(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b, []const char8 s, bool record):
+    for i in 0..<#len(s):
+        u8 mods = live.MOD_SHIFT if s[i] >= 'A' && s[i] <= 'Z' else 0
+        press(d, ts, b, s[i..<i + 1], mods, record)
+
+// Ctrl+A, Backspace: empties the focused field (untimed).
+private void clear_field(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    press(d, ts, b, "a", live.MOD_CTRL, false)
+    press(d, ts, b, "Backspace", 0, false)
+    settle(d, ts, b, 2)
+
+// Views load in 640 ms the first time they open (app.js load()): 48
+// frames let the load finish, so scenarios time the loaded page.
+private void go_view(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b, []const char8 selector):
+    _ = click(d, ts, b, selector, false)
+    settle(d, ts, b, 48)
+
+private const []const char8 V_OVERVIEW = ".nav [data-view=overview]"
+private const []const char8 V_MAIL = ".nav [data-view=mail]"
+private const []const char8 V_COMPOSE = "#new-message"
+private const []const char8 V_CONTACTS = ".nav [data-view=contacts]"
+private const []const char8 V_SETTINGS = ".nav [data-view=settings]"
+
+// ── scenarios ───────────────────────────────────────────────────────────────
+
+private bool wanted(^Bench d, []const char8 name):
+    if #len(d^.only) == 0:
+        return true
+    return strings.starts_with(name, d^.only)
+
+private void start(^Bench d):
+    #truncate(d^.samples, 0)
+    d^.explained = false
+    d^.mismatches = 0
+    for k in 0..<3:
+        d^.kinds[k] = 0
+    for k in 0..<4:
+        d^.modes[k] = 0
+    d^.painted = 0
+    d^.frames = 0
+
+private void run_all(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    print_columns()
+    go_view(d, ts, b, V_OVERVIEW)
+    if wanted(d, "idle"):
+        start(d)
+        for r in 0..<d^.rounds:
+            for k in 0..<20:
+                time.Instant t0 = begin_sample()
+                end_frame(d, ts, b, t0, FRAME_MS, r > 0)
+        report(d, "idle")
+    if wanted(d, "task-check"):
+        start(d)
+        for r in 0..<d^.rounds:
+            for k in 0..<10:
+                _ = click(d, ts, b, "#tasks .task:first-child .task-check", r > 0)
+                settle(d, ts, b, 1)
+        report(d, "task-check")
+    if wanted(d, "view-switch"):
+        // Each view loaded once first (untimed): switching then shows content.
+        go_view(d, ts, b, V_MAIL)
+        go_view(d, ts, b, V_CONTACTS)
+        go_view(d, ts, b, V_OVERVIEW)
+        start(d)
+        [5][]const char8 views = [V_MAIL, V_COMPOSE, V_CONTACTS, V_SETTINGS, V_OVERVIEW]
+        for r in 0..<d^.rounds:
+            for v in views:
+                _ = click(d, ts, b, v, r > 0)
+                settle(d, ts, b, 2)
+        report(d, "view-switch")
+    go_view(d, ts, b, V_MAIL)
+    live.set_focus(&d^.app.page, dom.Node(0), false)
+    settle(d, ts, b, 2)
+    if wanted(d, "hover-rows"):
+        bench_hover(d, ts, b)
+    if wanted(d, "jk-nav"):
+        start(d)
+        for r in 0..<d^.rounds:
+            for k in 0..<10:
+                press(d, ts, b, "j", 0, r > 0)
+            for k in 0..<10:
+                press(d, ts, b, "k", 0, r > 0)
+        report(d, "jk-nav")
+    if wanted(d, "open-msg"):
+        start(d)
+        for r in 0..<d^.rounds:
+            for k in 1..=10:
+                ref []char8 sel = #format("#msg-list .msg:nth-child(", k, ") .msg-subject")
+                []const char8 s = sel
+                if !click(d, ts, b, s, r > 0):
+                    ref []char8 sel2 = #format("#msg-list .msg:nth-child(", k, ")")
+                    []const char8 s2 = sel2
+                    _ = click(d, ts, b, s2, r > 0)
+                    #delete(sel2)
+                #delete(sel)
+                settle(d, ts, b, 1)
+        report(d, "open-msg")
+    if wanted(d, "search-type"):
+        start(d)
+        []const char8 q = "invoice from ridgeway logistic"
+        for r in 0..<d^.rounds:
+            _ = click(d, ts, b, "#search", false)
+            settle(d, ts, b, 1)
+            type_text(d, ts, b, q[0..<30], r > 0)
+            // Escape clears the search (app.js), a second one leaves the field.
+            press(d, ts, b, "Escape", 0, false)
+            press(d, ts, b, "Escape", 0, false)
+            settle(d, ts, b, 2)
+        report(d, "search-type")
+    if wanted(d, "wheel-list"):
+        bench_wheel(d, ts, b)
+    go_view(d, ts, b, V_COMPOSE)
+    if wanted(d, "to-type"):
+        start(d)
+        []const char8 to = "maya.okafor@fernhill.example, "
+        for r in 0..<d^.rounds:
+            _ = click(d, ts, b, "#c-to", false)
+            settle(d, ts, b, 1)
+            type_text(d, ts, b, to[0..<30], r > 0)
+            clear_field(d, ts, b)
+        report(d, "to-type")
+    if wanted(d, "body-type") || wanted(d, "caret-blink"):
+        start(d)
+        []const char8 body = "Can we staff a second shift next week at East Yard"
+        for r in 0..<d^.rounds:
+            _ = click(d, ts, b, "#c-body", false)
+            settle(d, ts, b, 1)
+            type_text(d, ts, b, body[0..<30], r > 0)
+            if r + 1 < d^.rounds:
+                clear_field(d, ts, b)
+        if wanted(d, "body-type"):
+            report(d, "body-type")
+        if wanted(d, "caret-blink"):
+            start(d)
+            for r in 0..<d^.rounds:
+                for k in 0..<10:
+                    time.Instant t0 = begin_sample()
+                    end_frame(d, ts, b, t0, live.CARET_BLINK_MS, r > 0)
+            report(d, "caret-blink")
+        clear_field(d, ts, b)
+    // Leave the composer without a draft.
+    live.set_focus(&d^.app.page, dom.Node(0), false)
+    settle(d, ts, b, 1)
+    go_view(d, ts, b, V_SETTINGS)
+    if wanted(d, "switch-toggle"):
+        go_view(d, ts, b, "[data-tab=notifications]")
+        start(d)
+        for r in 0..<d^.rounds:
+            for k in 0..<10:
+                _ = click(d, ts, b, "#s-n-cap + .switch", r > 0)
+                settle(d, ts, b, 1)
+        report(d, "switch-toggle")
+
+// Pointer moves over 20 inbox rows (those whose centre is inside the list's
+// box, cycled), one frame each.
+private void bench_hover(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    start(d)
+    base.Rect list
+    dom.Node ln = node_of(d, "#msg-list")
+    if i64(ln) == 0 || !live.border_box(&d^.app.page, ln, &list):
+        fmt.println("hover-rows: no #msg-list box (skipped)")
+        return
+    ref []base.Point pts
+    for k in 1..=50:
+        ref []char8 sel = #format("#msg-list .msg:nth-child(", k, ")")
+        []const char8 s = sel
+        base.Point at
+        if centre_of(d, s, &at) && at.y > list.y && at.y < list.y + list.h && at.y < f32(shared.HEIGHT):
+            pts = #append(pts, at)
+        #delete(sel)
+    if #len(pts) == 0:
+        fmt.println("hover-rows: no visible rows (skipped)")
+        return
+    for r in 0..<d^.rounds:
+        for k in 0..<20:
+            base.Point at = pts[k % #len(pts)]
+            time.Instant t0 = begin_sample()
+            live.pointer_move(&d^.app.page, at)
+            end_frame(d, ts, b, t0, FRAME_MS, r > 0)
+    #delete(pts)
+    report(d, "hover-rows")
+
+// Wheel notches of 120 px over #msg-list: 10 down, 10 up.
+private void bench_wheel(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    start(d)
+    base.Point at
+    if !centre_of(d, "#msg-list", &at):
+        fmt.println("wheel-list: no #msg-list box (skipped)")
+        return
+    ^live.Page p = &d^.app.page
+    live.pointer_move(p, at)
+    settle(d, ts, b, 1)
+    for r in 0..<d^.rounds:
+        for k in 0..<20:
+            f32 dy = 120.0 if k < 10 else -120.0
+            time.Instant t0 = begin_sample()
+            live.wheel(p, at, 0.0, dy)
+            end_frame(d, ts, b, t0, FRAME_MS, r > 0)
+    _ = live.set_scroll_offset(p, node_of(d, "#msg-list"), base.Point(0.0, 0.0))
+    settle(d, ts, b, 2)
+    report(d, "wheel-list")
+
+// The climbs of the frame that just fell back to a full layout.
+private void explain(^Bench d):
+    ^live.Page p = &d^.app.page
+    []layout.ExplainStep steps = layout.explain_steps()
+    fmt.println("  why full (frame ", d^.frames, "): ", live.stats_last_fallback(), "; ", #len(steps), " boxes considered")
+    i32 last_start = -2
+    for st in steps:
+        if st.start != last_start:
+            last_start = st.start
+            fmt.println("    climb from box ", st.start, ":")
+        ref []char8 who = node_text(p, st.node)
+        []const char8 ws = who
+        []const char8 what = st.what
+        []const char8 why = st.why
+        fmt.println("      ", what, " ", ws)
+        fmt.println("        -> ", why)
+        #delete(who)
+
+// `#id.class` of styletree node `n` of the page's current tree ("" none).
+private ref []char8 node_text(^live.Page p, i32 n):
+    if n < 0 || n >= #len(p^.doc.styled.tree.nodes):
+        return #format("")
+    lexbor.Node dn = p^.doc.styled.tree.nodes[n].dom
+    if dn == nil:
+        return #format("")
+    lexbor.Node el = lexbor.Node(dn)
+    if !lexbor.is_element(el):
+        return #format("(text)")
+    ([]const char8 id, bool hid) = lexbor.get_attr(el, "id")
+    ([]const char8 cls, bool hcl) = lexbor.get_attr(el, "class")
+    return #format("#" if hid else "", id if hid else "", " ." if hcl else "", cls if hcl else "")
+
+// ── output ──────────────────────────────────────────────────────────────────
+
+private const i32 NAME_W = 14
+
+private void print_columns():
+    strings.Builder sb = strings.builder(200)
+    put(&sb, "scenario", NAME_W, false)
+    put(&sb, "n", 5, true)
+    put(&sb, "total_us", 10, true)
+    put(&sb, "p95_us", 9, true)
+    put(&sb, "style", 8, true)
+    put(&sb, "layout", 8, true)
+    put(&sb, "walk", 8, true)
+    put(&sb, "script", 8, true)
+    put(&sb, "recomp", 8, true)
+    put(&sb, "dmg_kpx", 9, true)
+    put(&sb, "p95_kpx", 9, true)
+    put(&sb, "prims", 7, true)
+    put(&sb, "isl", 5, true)
+    put(&sb, "style n/i/f", 13, true)
+    put(&sb, "layout u/p/i/f", 17, true)
+    ref []char8 line = strings.finish(&sb)
+    []const char8 ls = line
+    fmt.println(ls)
+    fmt.println(strings.repeat("-", i64(#len(ls))))
+    #delete(line)
+
+// `s` padded with spaces to `w` (on the left when `right`).
+private void put(^strings.Builder sb, []const char8 s, i32 w, bool right):
+    i64 pad = i64(w) - #len(s)
+    if !right:
+        strings.append(sb, s)
+    for k in 0..<pad:
+        strings.append_char(sb, ' ')
+    if right:
+        strings.append(sb, s)
+
+private void put_num(^strings.Builder sb, i64 v, i32 w):
+    ref []char8 t = #format(v)
+    []const char8 s = t
+    put(sb, s, w, true)
+    #delete(t)
+
+// The value at quantile q/100 of sorted `xs` (nearest rank).
+private i64 quantile([]i64 xs, i64 q):
+    i64 n = #len(xs)
+    if n == 0:
+        return 0
+    i64 rank = (n * q + 99) / 100
+    if rank < 1:
+        rank = 1
+    if rank > n:
+        rank = n
+    return xs[rank - 1]
+
+// A sorted copy of one field of every sample.
+private ref []i64 column(^Bench d, i32 which):
+    ref []i64 xs = #make([]i64, #len(d^.samples))
+    for k in 0..<#len(d^.samples):
+        Sample s = d^.samples[k]
+        i64 v = s.total_ns
+        if which == 1:
+            v = s.style_ns
+        else if which == 2:
+            v = s.layout_ns
+        else if which == 3:
+            v = s.walk_ns
+        else if which == 4:
+            v = s.script_ns
+        else if which == 5:
+            v = s.recomputed
+        else if which == 6:
+            v = s.damage
+        else if which == 7:
+            v = s.prims
+        xs[k] = v
+    slices.sort_ascending(xs[:])
+    return xs
+
+private i64 med(^Bench d, i32 which, i64 q = 50):
+    ref []i64 xs = column(d, which)
+    i64 v = quantile(xs[:], q)
+    #delete(xs)
+    return v
+
+private void report(^Bench d, []const char8 name):
+    i64 n = #len(d^.samples)
+    if n == 0:
+        fmt.println(name, ": no samples")
+        return
+    i64 isl = 0
+    for s in d^.samples:
+        isl += s.islands
+    strings.Builder sb = strings.builder(200)
+    put(&sb, name, NAME_W, false)
+    put_num(&sb, n, 5)
+    put_num(&sb, med(d, 0) / 1000, 10)
+    put_num(&sb, med(d, 0, 95) / 1000, 9)
+    put_num(&sb, med(d, 1) / 1000, 8)
+    put_num(&sb, med(d, 2) / 1000, 8)
+    put_num(&sb, med(d, 3) / 1000, 8)
+    put_num(&sb, med(d, 4) / 1000, 8)
+    put_num(&sb, med(d, 5), 8)
+    put_num(&sb, med(d, 6) / 1000, 9)
+    put_num(&sb, med(d, 6, 95) / 1000, 9)
+    put_num(&sb, med(d, 7), 7)
+    put_num(&sb, isl, 5)
+    ref []char8 sk = #format(d^.kinds[0], "/", d^.kinds[1], "/", d^.kinds[2])
+    []const char8 sks = sk
+    put(&sb, sks, 13, true)
+    ref []char8 lm = #format(d^.modes[0], "/", d^.modes[1], "/", d^.modes[2], "/", d^.modes[3])
+    []const char8 lms = lm
+    put(&sb, lms, 17, true)
+    ref []char8 line = strings.finish(&sb)
+    []const char8 ls = line
+    fmt.println(ls)
+    if d^.modes[3] > 0:
+        fmt.println("    last full layout: ", live.stats_last_fallback())
+    if d^.mismatches > 0:
+        []const char8 mm = d^.mismatch
+        fmt.println("    MISMATCH in ", name, " (", d^.mismatches, " frames; first: ", mm, ")")
+    #delete(sk)
+    #delete(lm)
+    #delete(line)

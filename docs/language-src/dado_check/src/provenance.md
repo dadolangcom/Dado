@@ -233,6 +233,39 @@
 //@ records made to share a block by assignment after they are declared (`f = e`,
 //@ or `f.pool = e.pool`) and handed to a function that relies on its
 //@ parameters reaching distinct blocks (`use2(&e, &f)`) are not warned of.
+//@
+//@ **A record read from a map is a copy that shares the map's blocks.**
+//@ `(Npc d, _) = defs[1]`, an accessor that answers the entry, a list's
+//@ element and any other whole-record copy hold the `ref` buffers the
+//@ original holds, not buffers of their own, so `#delete(d.anims)` frees
+//@ the block the map's entry still points at, and a later read through the
+//@ map is a use after free. The paragraph above names the copies it does
+//@ not follow; a read out of a map is not among the ones it does, and a
+//@ free through such a copy, whether written in place or by a callee that
+//@ takes the record, is neither warned of nor refused, so only C's
+//@ AddressSanitizer (`--sanitize`) finds it. The bare handle is followed,
+//@ `ref []i32 b = a` then `#delete(b)` and a read of `a`, which is why the
+//@ same free through a record looks safe and is not. Treat such a copy as
+//@ read-only: read it, never free it or grow its `ref` slots. To own a
+//@ buffer, `#copy` the slot into a `ref` of its own, and free that:
+//@
+//@ ```dado
+//@ package doc_sample
+//@
+//@ public type Npc:
+//@     ref []i32 anims
+//@     i32 id
+//@
+//@ // `#copy` makes a block nobody else holds, so freeing it leaves the
+//@ // entry's own `anims` alone.
+//@ public i32 first_anim({i32: Npc} defs, i32 id):
+//@     (Npc d, _) = defs[id]
+//@     ref []i32 mine = #copy(d.anims)
+//@     i32 v = mine[0]
+//@     #delete(mine)
+//@     return v
+//@ ```
+//@
 //@ An answer out of a handle inside a slot's block
 //@ (`&e.polys[i].pts[0]`) is not stale when that inner handle is freed or
 //@ grown. A `ref` handed into a container is followed as one copy in one

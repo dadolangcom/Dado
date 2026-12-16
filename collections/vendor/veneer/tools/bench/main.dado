@@ -1,0 +1,652 @@
+// bench: times Veneer's live pipeline on one page, scenario by scenario.
+//
+//     bench page.html [--iters N] [--width W --height H] [--only name] [--diag]
+//
+// The page is opened as a live page (package live) with the JavaScript
+// runtime, so its scripts run, and painted with the raylib backend headless
+// (no window is presented), as tools/snap and examples/todo do. Each
+// scenario runs one untimed warm-up round, then N timed rounds; a round is
+// one sample, except for the per-frame interaction scenarios (hover, keys,
+// wheel), whose rounds give one sample per frame. Times are wall-clock
+// (core:time), printed in microseconds: median, 95th percentile and minimum
+// of the samples' totals, then the median of each phase as live's phase
+// timers (live/stats.dado) and the bench's own paint timer measured it.
+//
+// Scenarios (--only takes a name or a prefix of one):
+//
+//   load            open_file (parse, scripts, style, layout) + close
+//   idle-frame      live.frame with nothing to do
+//   restyle         frame after marking the user-action state dirty: a full
+//                   restyle + relayout of an unchanged document
+//   class-leaf      frame after toggling a colour-only class on one leaf
+//                   element (`#m5 .date`, class `c-danger`)
+//   text-change     frame after changing one text node (`#sync`)
+//   resize          live.resize between W×H and (W-160)×H
+//   paint-raylib    one full frame painted into the raylib backend
+//   paint-count     one full frame painted into a counting no-op Backend
+//                   (paint's own walk; primitive counts printed below)
+//   hover           pointer_move across 10 inbox rows + frame + paint (per move)
+//   click-row       pointer_down/up on a row + frame + paint (the page's
+//                   JavaScript click listener runs)
+//   keys            20 keystrokes (key_down/key_up + frame + paint, per
+//                   keystroke) into the focused `#composer`
+//   wheel           wheel + frame + host scroll + paint (per notch)
+//
+// Columns: total = what the host spent for the sample (input queueing,
+// live.frame, and paint when the scenario paints); style/layout = live's
+// cascade and layout passes; paint = the bench's paint call (raylib unless
+// the scenario says otherwise); script = input delivery + runtimes' turn in
+// live.frame (event dispatch, listeners, timers); styles/layouts = how many
+// passes ran in all samples together.
+package main
+
+import "core:fmt"
+import "vendor:veneer/resources"
+import "core:os"
+import "core:time"
+import "core:slices"
+import "core:strings"
+import "core:strings/parse"
+import "core:mem/arena"
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/diag"
+import "vendor:veneer"
+import "vendor:veneer/script"
+import "vendor:veneer/live"
+import "vendor:veneer/dom"
+import js_runtime "vendor:veneer/script/js"
+import raylib_backend "vendor:veneer/backends/raylib"
+import textsys_linux "vendor:veneer/textsys/linux"
+import textsys_coretext "vendor:veneer/textsys/coretext"
+import textsys_directwrite "vendor:veneer/textsys/directwrite"
+
+private const []const char8 USAGE = "usage: bench page.html [--iters N] [--width W --height H] [--only name] [--diag]"
+private const f64 FRAME_MS = 16.0
+
+i32 main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    when #OS == #DARWIN:
+        textsys_coretext.CoreText ts = textsys_coretext.create()
+        i32 r = run(&ts, args)
+        textsys_coretext.destroy(&ts)
+        return r
+    else when #OS == #WINDOWS:
+        textsys_directwrite.DirectWrite ts = textsys_directwrite.create()
+        i32 r = run(&ts, args)
+        textsys_directwrite.destroy(&ts)
+        return r
+    else:
+        textsys_linux.LinuxText ts = textsys_linux.create()
+        i32 r = run(&ts, args)
+        textsys_linux.destroy(&ts)
+        return r
+
+// One timed sample.
+private type Sample:
+    i64 total_ns
+    i64 style_ns
+    i64 layout_ns
+    i64 paint_ns
+    i64 script_ns
+    i32 styles
+    i32 layouts
+
+// The bench's state. Made in place in `run` and never moved: the page must
+// not move once open, and the runtimes list refers to `js`.
+private type Bench:
+    // Layout pass modes counted for the scenario being measured (live.PhaseStats.layout_modes).
+    [4]i32 modes
+    live.Page page
+    bool has_page
+    veneer.Options opts
+    js_runtime.JsRuntime js
+    ref []script.Runtime runtimes
+    arena.Arena paint_mem
+    Counter cnt
+    f64 now
+    []const char8 path
+    base.Size vp
+    i32 iters
+    []const char8 only
+    bool diag
+    f32 scroll_y
+    // The samples of the scenario being run.
+    ref []Sample samples
+
+private i32 run(^text.TextSystem ts, []const []const char8 args):
+    ref Bench d = #new(Bench)
+    defer #delete(d)
+    d^.iters = 10
+    d^.vp = base.Size(1280.0, 800.0)
+    []const char8 page_path = ""
+    i64 i = 1
+    for i < #len(args):
+        []const char8 s = args[i]
+        bool has_value = i + 1 < #len(args)
+        if s == "--iters" && has_value:
+            d^.iters = i32(number_arg(args[i + 1], 10))
+            i += 2
+        else if s == "--width" && has_value:
+            d^.vp.w = f32(number_arg(args[i + 1], 1280))
+            i += 2
+        else if s == "--height" && has_value:
+            d^.vp.h = f32(number_arg(args[i + 1], 800))
+            i += 2
+        else if s == "--only" && has_value:
+            d^.only = args[i + 1]
+            i += 2
+        else if s == "--diag":
+            d^.diag = true
+            i += 1
+        else if #len(s) > 0 && s[0] != '-' && #len(page_path) == 0:
+            page_path = s
+            i += 1
+        else:
+            fmt.println(USAGE)
+            return 2
+    if #len(page_path) == 0:
+        fmt.println(USAGE)
+        return 2
+    if d^.iters < 1:
+        d^.iters = 1
+    d^.path = page_path
+    d^.opts = veneer.default_options()
+    d^.opts.loader = resources.file_loader_ref()
+    d^.paint_mem = arena.over(#default)
+    d^.js = js_runtime.JsRuntime()
+    d^.runtimes = #append(d^.runtimes, d^.js)
+    raylib_backend.Options bo = raylib_backend.default_options()
+    bo.present = false
+    raylib_backend.RaylibBackend b = raylib_backend.create(bo, ts)
+    b.init_window(i32(d^.vp.w), i32(d^.vp.h), "bench")
+    live.stats_enable(true)
+    i32 status = 0
+    if open_page(d, ts):
+        print_header(d)
+        run_all(d, ts, &b)
+    else:
+        status = 1
+    live.stats_enable(false)
+    if d^.has_page:
+        live.close(&d^.page)
+    b.shutdown()
+    arena.destroy(&d^.paint_mem)
+    #delete(d^.runtimes)
+    #delete(d^.samples)
+    return status
+
+private i64 number_arg([]const char8 s, i64 fallback):
+    try i64 v = parse.to_i64(s) else:
+        return fallback
+    return v
+
+// ── the page ────────────────────────────────────────────────────────────────
+
+private bool open_page(^Bench d, ^text.TextSystem ts):
+    d^.opts.style.env.viewport_width = d^.vp.w
+    d^.opts.style.env.viewport_height = d^.vp.h
+    try live.open_file(&d^.page, d^.path, &d^.opts, ts, d^.runtimes[:], d^.vp) else code:
+        fmt.println("bench: cannot open ", d^.path, " (", code, ")")
+        return false
+    d^.has_page = true
+    d^.scroll_y = 0.0
+    live.set_scroll(&d^.page, base.Point(0.0, 0.0))
+    ref []char8 seen = live.take_new_diagnostics(&d^.page, false)
+    #delete(seen)
+    return true
+
+private void print_header(^Bench d):
+    _ = dom.select(d^.page.dom_id)
+    i64 elements = 0
+    ref []dom.Node all
+    try all = dom.query_all("*") else:
+        all = nil
+    elements = #len(all)
+    #delete(all)
+    fmt.println("bench: ", d^.path, " at ", i64(d^.vp.w), "x", i64(d^.vp.h), ", ", d^.iters, " iterations per scenario (+1 warm-up)")
+    fmt.println("page: ", elements, " elements, ", #len(d^.page.doc.styled.tree.nodes), " styled nodes, ", #len(d^.page.doc.styled.store.styles), " computed styles, ", #len(d^.page.doc.frags.fragments), " box fragments, ", #len(d^.page.doc.frags.texts), " text fragments, ", #len(d^.page.doc.frags.lines), " line boxes")
+    base.Size range = veneer.scroll_range(&d^.page.doc)
+    fmt.println("page: document height ", i64(d^.vp.h + range.h), " px, scroll range ", i64(range.h), " px")
+    fmt.println("diagnostics: ", #len(d^.page.doc.diags.items), " style/layout, ", #len(d^.page.doc.script_diags.items), " script", "" if d^.diag else " (--diag prints warnings and errors)")
+    if d^.diag:
+        ref []char8 report = veneer.diagnostics_text(&d^.page.doc, false, diag.Severity.Warning)
+        []const char8 rs = report
+        if #len(rs) > 0:
+            fmt.println(strings.trim_right(rs))
+        #delete(report)
+    fmt.println("")
+
+// ── timing helpers ──────────────────────────────────────────────────────────
+
+private i64 ns_since(time.Instant t0):
+    return time.as_nanoseconds(time.elapsed(t0))
+
+// Starts a sample: phase timers cleared, the clock read.
+private time.Instant begin_sample():
+    live.stats_reset()
+    return time.instant()
+
+// Ends a sample started at `t0`, with `paint_ns` spent painting in it.
+private void end_sample(^Bench d, time.Instant t0, i64 paint_ns):
+    i64 total = ns_since(t0)
+    live.PhaseStats ps = live.stats_read()
+    Sample s
+    s.total_ns = total
+    s.style_ns = ps.style_ns
+    s.layout_ns = ps.layout_ns
+    s.script_ns = ps.input_ns + ps.scripts_ns
+    s.paint_ns = paint_ns
+    s.styles = ps.styles
+    s.layouts = ps.layouts
+    for k in 0..<4:
+        d^.modes[k] += ps.layout_modes[k]
+    d^.samples = #append(d^.samples, s)
+
+// One live.frame at the next simulated frame time.
+private bool step(^Bench d, ^text.TextSystem ts):
+    d^.now += FRAME_MS
+    return live.frame(&d^.page, ts, d^.now)
+
+// Paints a full frame into the raylib backend at the current scroll;
+// answers the nanoseconds it took.
+private i64 paint_raylib(^Bench d, ^raylib_backend.RaylibBackend b):
+    time.Instant t0 = time.instant()
+    b.begin_frame(base.WHITE)
+    using arena.allocator(&d^.paint_mem):
+        veneer.paint_scrolled(&d^.page.doc, b, base.Point(0.0, d^.scroll_y))
+    b.end_frame()
+    i64 ns = ns_since(t0)
+    arena.reset(&d^.paint_mem)
+    d^.page.needs_paint = false
+    return ns
+
+// Paints a full frame into the counting backend; answers the nanoseconds.
+private i64 paint_counting(^Bench d):
+    counter_reset(&d^.cnt)
+    time.Instant t0 = time.instant()
+    using arena.allocator(&d^.paint_mem):
+        veneer.paint_scrolled(&d^.page.doc, &d^.cnt, base.Point(0.0, d^.scroll_y))
+    i64 ns = ns_since(t0)
+    arena.reset(&d^.paint_mem)
+    return ns
+
+// A host frame: live.frame, then a paint when the page asks for one.
+// Answers the paint's nanoseconds (0 when nothing was painted).
+private i64 host_frame(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    _ = step(d, ts)
+    if d^.page.needs_paint:
+        return paint_raylib(d, b)
+    return 0
+
+// Runs frames until the page is idle (bounded), painting as a host would.
+private void settle(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    for k in 0..<4:
+        _ = host_frame(d, ts, b)
+
+// The node matching `selector` (Node(0) when none).
+private dom.Node node_of(^Bench d, []const char8 selector):
+    _ = dom.select(d^.page.dom_id)
+    try dom.Node n = dom.query(selector) else:
+        return dom.Node(0)
+    return n
+
+// The centre of `selector`'s border box in viewport coordinates.
+private bool centre_of(^Bench d, []const char8 selector, ^base.Point at):
+    dom.Node n = node_of(d, selector)
+    if i64(n) == 0:
+        return false
+    base.Rect r
+    if !live.border_box(&d^.page, n, &r):
+        return false
+    at^ = base.Point(r.x + r.w * 0.5, r.y + r.h * 0.5 - d^.scroll_y)
+    return true
+
+// ── scenarios ───────────────────────────────────────────────────────────────
+
+private bool wanted(^Bench d, []const char8 name):
+    if #len(d^.only) == 0:
+        return true
+    return strings.starts_with(name, d^.only)
+
+private void run_all(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    print_columns()
+    if wanted(d, "load"):
+        bench_load(d, ts, b)
+    settle(d, ts, b)
+    if wanted(d, "idle-frame"):
+        bench_idle(d, ts)
+    if wanted(d, "restyle"):
+        bench_restyle(d, ts)
+    if wanted(d, "class-leaf"):
+        bench_class_leaf(d, ts)
+    if wanted(d, "text-change"):
+        bench_text_change(d, ts)
+    if wanted(d, "resize"):
+        bench_resize(d, ts)
+    settle(d, ts, b)
+    if wanted(d, "paint-raylib"):
+        bench_paint_raylib(d, b)
+    if wanted(d, "paint-count"):
+        bench_paint_count(d)
+    if wanted(d, "hover"):
+        bench_hover(d, ts, b)
+    if wanted(d, "click-row"):
+        bench_click(d, ts, b)
+    if wanted(d, "keys"):
+        bench_keys(d, ts, b)
+    if wanted(d, "wheel"):
+        bench_wheel(d, ts, b)
+    if wanted(d, "paint-count"):
+        print_counts(d)
+
+private void bench_load(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    #truncate(d^.samples, 0)
+    for it in 0..<d^.iters + 1:
+        live.close(&d^.page)
+        d^.has_page = false
+        time.Instant t0 = begin_sample()
+        bool ok = open_page(d, ts)
+        if it > 0:
+            end_sample(d, t0, 0)
+        if !ok:
+            fmt.println("bench: load failed")
+            return
+    report(d, "load")
+
+private void bench_idle(^Bench d, ^text.TextSystem ts):
+    #truncate(d^.samples, 0)
+    for it in 0..<d^.iters + 1:
+        time.Instant t0 = begin_sample()
+        _ = step(d, ts)
+        if it > 0:
+            end_sample(d, t0, 0)
+    report(d, "idle-frame")
+
+private void bench_restyle(^Bench d, ^text.TextSystem ts):
+    #truncate(d^.samples, 0)
+    for it in 0..<d^.iters + 1:
+        time.Instant t0 = begin_sample()
+        d^.page.force_restyle = true
+        _ = step(d, ts)
+        if it > 0:
+            end_sample(d, t0, 0)
+    report(d, "restyle")
+
+private void bench_class_leaf(^Bench d, ^text.TextSystem ts):
+    #truncate(d^.samples, 0)
+    dom.Node n = node_of(d, "#m5 .date")
+    if i64(n) == 0:
+        fmt.println("class-leaf: no `#m5 .date` on this page (skipped)")
+        return
+    for it in 0..<d^.iters + 1:
+        time.Instant t0 = begin_sample()
+        _ = dom.select(d^.page.dom_id)
+        try _ = dom.toggle_class(n, "c-danger") else:
+            pass
+        _ = step(d, ts)
+        if it > 0:
+            end_sample(d, t0, 0)
+    report(d, "class-leaf")
+
+private void bench_text_change(^Bench d, ^text.TextSystem ts):
+    #truncate(d^.samples, 0)
+    dom.Node n = node_of(d, "#sync")
+    if i64(n) == 0:
+        fmt.println("text-change: no `#sync` on this page (skipped)")
+        return
+    for it in 0..<d^.iters + 1:
+        time.Instant t0 = begin_sample()
+        _ = dom.select(d^.page.dom_id)
+        ref []char8 t = #format("Synced ", it, " s ago")
+        []const char8 ts_ = t
+        try dom.set_text(n, ts_) else:
+            pass
+        #delete(t)
+        _ = step(d, ts)
+        if it > 0:
+            end_sample(d, t0, 0)
+    report(d, "text-change")
+
+private void bench_resize(^Bench d, ^text.TextSystem ts):
+    #truncate(d^.samples, 0)
+    base.Size small = base.Size(d^.vp.w - 160.0, d^.vp.h)
+    for it in 0..<d^.iters + 1:
+        base.Size to = small if it % 2 == 0 else d^.vp
+        time.Instant t0 = begin_sample()
+        live.resize(&d^.page, ts, to)
+        if it > 0:
+            end_sample(d, t0, 0)
+    live.resize(&d^.page, ts, d^.vp)
+    report(d, "resize")
+
+private void bench_paint_raylib(^Bench d, ^raylib_backend.RaylibBackend b):
+    #truncate(d^.samples, 0)
+    for it in 0..<d^.iters + 1:
+        time.Instant t0 = begin_sample()
+        i64 p = paint_raylib(d, b)
+        if it > 0:
+            end_sample(d, t0, p)
+    report(d, "paint-raylib")
+
+private void bench_paint_count(^Bench d):
+    #truncate(d^.samples, 0)
+    for it in 0..<d^.iters + 1:
+        time.Instant t0 = begin_sample()
+        i64 p = paint_counting(d)
+        if it > 0:
+            end_sample(d, t0, p)
+    report(d, "paint-count")
+
+// pointer_move to the centres of rows #m1…#m10, one host frame each.
+private void bench_hover(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    #truncate(d^.samples, 0)
+    ref []base.Point pts
+    for k in 1..=10:
+        ref []char8 sel = #format("#m", k)
+        []const char8 s = sel
+        base.Point at
+        if centre_of(d, s, &at):
+            pts = #append(pts, at)
+        #delete(sel)
+    if #len(pts) == 0:
+        fmt.println("hover: no rows #m1…#m10 on this page (skipped)")
+        return
+    for it in 0..<d^.iters + 1:
+        for at in pts:
+            time.Instant t0 = begin_sample()
+            live.pointer_move(&d^.page, at)
+            i64 p = host_frame(d, ts, b)
+            if it > 0:
+                end_sample(d, t0, p)
+    #delete(pts)
+    report(d, "hover")
+
+// A click on row #m2 or #m3 (alternately, so the selection changes).
+private void bench_click(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    #truncate(d^.samples, 0)
+    base.Point a
+    base.Point c
+    if !centre_of(d, "#m2 .sender", &a) || !centre_of(d, "#m3 .sender", &c):
+        fmt.println("click-row: no rows #m2, #m3 on this page (skipped)")
+        return
+    for it in 0..<d^.iters + 1:
+        base.Point at = a if it % 2 == 0 else c
+        time.Instant t0 = begin_sample()
+        live.pointer_down(&d^.page, at, live.BUTTON_PRIMARY)
+        live.pointer_up(&d^.page, at, live.BUTTON_PRIMARY)
+        i64 p = host_frame(d, ts, b)
+        if it > 0:
+            end_sample(d, t0, p)
+    report(d, "click-row")
+
+// 20 keystrokes into the focused #composer, one host frame each.
+private void bench_keys(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    #truncate(d^.samples, 0)
+    dom.Node n = node_of(d, "#composer")
+    if i64(n) == 0:
+        fmt.println("keys: no `#composer` on this page (skipped)")
+        return
+    live.set_focus(&d^.page, n, true)
+    settle(d, ts, b)
+    []const char8 letters = "the quick brown foxj"
+    for it in 0..<d^.iters + 1:
+        for k in 0..<20:
+            []const char8 ch = letters[k..<k + 1]
+            time.Instant t0 = begin_sample()
+            live.key_down(&d^.page, ch, ch)
+            live.key_up(&d^.page, ch)
+            i64 p = host_frame(d, ts, b)
+            if it > 0:
+                end_sample(d, t0, p)
+    live.set_focus(&d^.page, dom.Node(0), false)
+    settle(d, ts, b)
+    report(d, "keys")
+
+// Wheel notches of 120 px down the document (wrapping to the top), each
+// a host frame that scrolls and repaints.
+private void bench_wheel(^Bench d, ^text.TextSystem ts, ^raylib_backend.RaylibBackend b):
+    #truncate(d^.samples, 0)
+    base.Point at = base.Point(d^.vp.w * 0.5, d^.vp.h * 0.5)
+    f32 range = veneer.scroll_range(&d^.page.doc).h
+    for it in 0..<d^.iters + 1:
+        for k in 0..<10:
+            time.Instant t0 = begin_sample()
+            live.wheel(&d^.page, at, 0.0, 120.0)
+            _ = step(d, ts)
+            // The host scrolls (wheel events are passive) and repaints.
+            d^.scroll_y += 120.0
+            if d^.scroll_y > range:
+                d^.scroll_y = 0.0
+            live.set_scroll(&d^.page, base.Point(0.0, d^.scroll_y))
+            i64 p = paint_raylib(d, b)
+            if it > 0:
+                end_sample(d, t0, p)
+    d^.scroll_y = 0.0
+    live.set_scroll(&d^.page, base.Point(0.0, 0.0))
+    report(d, "wheel")
+
+// ── output ──────────────────────────────────────────────────────────────────
+
+private const i32 NAME_W = 13
+
+private void print_columns():
+    fmt.println(row_text("scenario", "samples", "median_us", "p95_us", "min_us", "style_us", "layout_us", "paint_us", "script_us", "styles", "layouts"))
+    fmt.println(strings.repeat("-", 125))
+
+private ref []char8 row_text([]const char8 a, []const char8 b, []const char8 c, []const char8 d, []const char8 e, []const char8 f, []const char8 g, []const char8 h, []const char8 i, []const char8 j, []const char8 k):
+    strings.Builder sb = strings.builder(160)
+    put(&sb, a, NAME_W, false)
+    put(&sb, b, 8, true)
+    put(&sb, c, 11, true)
+    put(&sb, d, 11, true)
+    put(&sb, e, 11, true)
+    strings.append(&sb, "  |")
+    put(&sb, f, 11, true)
+    put(&sb, g, 11, true)
+    put(&sb, h, 11, true)
+    put(&sb, i, 11, true)
+    strings.append(&sb, "  |")
+    put(&sb, j, 8, true)
+    put(&sb, k, 8, true)
+    return strings.finish(&sb)
+
+// `s` padded with spaces to `w` (on the left when `right`).
+private void put(^strings.Builder sb, []const char8 s, i32 w, bool right):
+    i64 pad = i64(w) - #len(s)
+    if !right:
+        strings.append(sb, s)
+    for k in 0..<pad:
+        strings.append_char(sb, ' ')
+    if right:
+        strings.append(sb, s)
+
+// Microseconds, as text.
+private ref []char8 us_text(i64 ns):
+    return #format(ns / 1000)
+
+// The value at quantile q/100 of sorted `xs` (nearest rank).
+private i64 quantile(^ref []i64 xs, i64 q):
+    i64 n = #len(xs^)
+    if n == 0:
+        return 0
+    i64 rank = (n * q + 99) / 100
+    if rank < 1:
+        rank = 1
+    if rank > n:
+        rank = n
+    return xs^[rank - 1]
+
+// Sorted copies of one field of every sample.
+private ref []i64 column(^Bench d, i32 which):
+    ref []i64 xs = #make([]i64, #len(d^.samples))
+    for k in 0..<#len(d^.samples):
+        Sample s = d^.samples[k]
+        i64 v = s.total_ns
+        if which == 1:
+            v = s.style_ns
+        else if which == 2:
+            v = s.layout_ns
+        else if which == 3:
+            v = s.paint_ns
+        else if which == 4:
+            v = s.script_ns
+        xs[k] = v
+    slices.sort_ascending(xs[:])
+    return xs
+
+private void report(^Bench d, []const char8 name):
+    i64 n = #len(d^.samples)
+    if n == 0:
+        return
+    ref []i64 tot = column(d, 0)
+    ref []i64 sty = column(d, 1)
+    ref []i64 lay = column(d, 2)
+    ref []i64 pai = column(d, 3)
+    ref []i64 scr = column(d, 4)
+    i64 styles = 0
+    i64 layouts = 0
+    for s in d^.samples:
+        styles += s.styles
+        layouts += s.layouts
+    ref []char8 c_n = #format(n)
+    ref []char8 c_med = us_text(quantile(&tot, 50))
+    ref []char8 c_p95 = us_text(quantile(&tot, 95))
+    ref []char8 c_min = us_text(tot[0])
+    ref []char8 c_sty = us_text(quantile(&sty, 50))
+    ref []char8 c_lay = us_text(quantile(&lay, 50))
+    ref []char8 c_pai = us_text(quantile(&pai, 50))
+    ref []char8 c_scr = us_text(quantile(&scr, 50))
+    ref []char8 c_ss = #format(styles)
+    ref []char8 c_ll = #format(layouts)
+    ref []char8 line = row_text(name, c_n, c_med, c_p95, c_min, c_sty, c_lay, c_pai, c_scr, c_ss, c_ll)
+    []const char8 ls = line
+    fmt.println(ls)
+    if d^.modes[0] + d^.modes[1] + d^.modes[2] + d^.modes[3] > 0:
+        fmt.println("    layout modes: unchanged ", d^.modes[0], ", paint-only ", d^.modes[1], ", incremental ", d^.modes[2], ", full ", d^.modes[3], "; last full: ", live.stats_last_fallback())
+    for k in 0..<4:
+        d^.modes[k] = 0
+    #delete(line)
+    #delete(c_n)
+    #delete(c_med)
+    #delete(c_p95)
+    #delete(c_min)
+    #delete(c_sty)
+    #delete(c_lay)
+    #delete(c_pai)
+    #delete(c_scr)
+    #delete(c_ss)
+    #delete(c_ll)
+    #delete(tot)
+    #delete(sty)
+    #delete(lay)
+    #delete(pai)
+    #delete(scr)
+
+// The primitive counts of one full frame at scroll 0.
+private void print_counts(^Bench d):
+    d^.scroll_y = 0.0
+    _ = paint_counting(d)
+    fmt.println("")
+    fmt.println("paint primitives, one full frame at scroll 0 (counting backend):")
+    fmt.println("  fill_rect ", d^.cnt.rects, ", fill_quad ", d^.cnt.quads, ", fill_ellipse ", d^.cnt.ellipses, ", fill_mask ", d^.cnt.mask_fills, ", draw_glyphs ", d^.cnt.glyph_runs, " (", d^.cnt.glyphs, " glyphs), draw_image ", d^.cnt.images, ", push_clip ", d^.cnt.clips, ", push_layer ", d^.cnt.layers)

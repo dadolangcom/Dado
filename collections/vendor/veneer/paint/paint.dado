@@ -1,0 +1,783 @@
+// package paint — stacking contexts and the CSS 2.1 Appendix E painting
+// order, turning a `layout.Layout` into `backend.Backend` calls.
+//
+// # Stacking (CSS 2.1 §9.9.1, Appendix E; Position 3 §6; Flexbox 1 §5.4; Color 4 opacity)
+//
+// A *layer* is an element (styletree node) whose fragments carry
+// FRAG_POSITIONED or FRAG_STACKING_CONTEXT (layout sets the latter for the
+// root, positioned boxes with z-index ≠ auto, fixed and sticky boxes, flex
+// items with z-index ≠ auto and opacity < 1). A layer that is a stacking
+// context is *real*; a positioned box with z-index: auto is a *pseudo*
+// stacking context (Appendix E: "painted as if it created a new stacking
+// context, but any positioned descendants and descendants which actually
+// create a new stacking context are part of the parent stacking context").
+//
+// Every node, fragment and text fragment has an *owner*: the nearest layer
+// at or above it in the element tree. A layer paints only what it owns;
+// every layer is painted, at its stack level (z-index, `auto` = 0), by the
+// nearest real stacking context above it. Inline-blocks and flex items are
+// painted atomically ("as if they created a stacking context") where they
+// occur, with the same owner. See `paint_layer` for the step order.
+//
+// # Clipping
+//
+// Overflow clips follow the containing-block chain, not the element tree:
+// each fragment's clip is the nearest clipping fragment on its containing
+// block chain (an absolutely positioned box's containing block is its
+// nearest positioned ancestor, a fixed one's the viewport), so a positioned
+// descendant whose containing block is outside a clipping box escapes it
+// (CSS 2.1 §11.1.1, Overflow 3 §3). Before each draw the backend's clip
+// stack is brought to that fragment's clip chain (`clip.dado`).
+//
+// # Culling
+//
+// `paint_placed_in` paints only what can reach an area (the viewport, or a
+// damage rect): layout's ink bounds (layout/ink.dado: per fragment subtree,
+// per line, per text, each in its own scroll frame), moved by the
+// Placement's translation, let it skip a layer, a block subtree, a line, a
+// text or a box whose ink misses the area. It only *skips*: what it draws is
+// the full paint's call list without the skipped calls, in the same order
+// (clip pushes follow the draws that need them). Content of a scroll
+// container is tested at its scrolled position; a subtree's ink leaves out
+// what scrolls inside it (that is clipped to the scrollport, inside the
+// container's own border box).
+package paint
+
+import "vendor:veneer/base"
+import "vendor:veneer/backend"
+import "vendor:veneer/text"
+import "vendor:veneer/layout"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/svg"
+import "vendor:veneer/images"
+
+// One layer: an element painted as a (real or pseudo) stacking context.
+type Layer:
+    // Its styletree node and its first fragment.
+    i32 node
+    i32 frag
+    // A real stacking context (else a positioned box with z-index: auto).
+    bool sc
+    // Its root is an inline box (its pieces sit on lines of `walk`).
+    bool inline
+    // Stack level: z-index, `auto` (and boxes z-index does not apply to) = 0.
+    i32 z
+    // The real stacking context that paints it (-1 for the root's).
+    i32 parent
+    // The fragment whose subtree holds everything it owns.
+    i32 walk
+    // < 1: composited through push_layer.
+    f32 opacity
+    // Transformed (layout.FRAG_TRANSFORM): painted inside push_transform.
+    bool transformed
+
+// The painter's state for one `paint` call.
+type Painter:
+    ^layout.Layout l
+    ^computed.StyleStore ss
+    ^styletree.Tree t
+    backend.Backend be
+    // The host's caret blink phase (`paint`'s `caret_on`).
+    bool caret_on
+    // Per styletree node: its layer (-1 when it is none) and the layer that owns it.
+    ref []i32 node_layer
+    ref []i32 node_owner
+    // Per BoxFragment: owner layer, line it sits on (-1), outside marker (-1), own clip (-2 = unknown).
+    ref []i32 frag_owner
+    ref []i32 frag_line
+    ref []i32 frag_marker
+    ref []i32 frag_clip
+    // Per TextFragment: owner layer.
+    ref []i32 text_owner
+    ref []Layer layers
+    // The backend's clip stack, as clipping fragments (outermost first).
+    ref []i32 clips
+    // Fragments whose outlines are still to paint (see `paint_layer`).
+    ref []i32 outlines
+    // Per style index: a Layout.fonts entry text in that style uses (-1).
+    ref []i32 style_font
+    // The node whose background is the canvas's (root or body), or -1.
+    i32 canvas_node
+    // Scratch: decorating nodes of the text being painted.
+    ref []i32 decos
+    // Scratch: a clip chain.
+    ref []i32 chain
+    // Scratch: the glyphs of the text being drawn.
+    ref []text.PlacedGlyph placed
+    // Scrolling (scroll.dado): the scroll offsets, and the translating
+    // adapter `be` draws through (nil when nothing is drawn: hit-testing).
+    ^Placement pl
+    ^Shift shift
+    // Culling (see the package comment): paint only what meets `cull`.
+    bool culling
+    base.Rect cull
+    // Inline <svg> rasterization (svg.dado; nil: not drawn).
+    ^svg.Host svgs
+    ^images.Store svg_store
+    // Clips below this depth of `clips` belong outside the innermost open
+    // transform: they are never popped inside it (paint_layer).
+    i32 clip_floor
+
+// Paints a laid-out document through backend `b`: the canvas background
+// over `viewport_rect` (and the document's bounds), then the root stacking
+// context. Rects are absolute CSS px, as layout made them.
+// `caret_on` is the host's caret blink phase: a focused text control's caret
+// is drawn only when true (FORMS.md; controls.dado).
+void paint(^layout.Layout l, ^computed.StyleStore ss, ^styletree.Tree t, ^backend.Backend b, base.Rect viewport_rect, bool caret_on = true):
+    Placement pl = new_placement(l)
+    paint_placed(l, ss, t, b, viewport_rect, &pl, caret_on)
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+computed.ComputedStyle style_at(^Painter p, i32 i):
+    return p.ss^.styles[i]
+
+computed.ComputedStyle frag_style(^Painter p, i32 f):
+    return p.ss^.styles[p.l^.fragments[f].style]
+
+f32 maxf(f32 a, f32 b):
+    return a if a > b else b
+
+f32 minf(f32 a, f32 b):
+    return a if a < b else b
+
+f32 floorf(f32 x):
+    i32 i = i32(x)
+    if f32(i) > x:
+        i -= 1
+    return f32(i)
+
+// Box rect `r` (layout coordinates) with each edge on the nearest whole
+// pixel of what the backend receives (the Shift's translation included),
+// half up: Blink paints box decorations (backgrounds, borders, box-shadows,
+// native frames) on the PixelSnappedIntRect of the border box, so x = round(x),
+// right = round(x + w), and the same vertically. A fractional bottom edge is
+// then a whole row or none, never a blended one. (CSS px: a backend at
+// another device scale scales the snapped rect.)
+base.Rect snap_box(^Painter p, base.Rect r):
+    f32 dx = 0.0
+    f32 dy = 0.0
+    if p.shift != nil:
+        dx = p.shift^.dx
+        dy = p.shift^.dy
+    f32 x0 = floorf(r.x + dx + 0.5) - dx
+    f32 y0 = floorf(r.y + dy + 0.5) - dy
+    f32 x1 = floorf(r.x + r.w + dx + 0.5) - dx
+    f32 y1 = floorf(r.y + r.h + dy + 0.5) - dy
+    return base.Rect(x0, y0, maxf(x1 - x0, 0.0), maxf(y1 - y0, 0.0))
+
+// Rounds half away from zero (for positive x: half up).
+f32 roundf(f32 x):
+    if x < 0.0:
+        return -floorf(-x + 0.5)
+    return floorf(x + 0.5)
+
+// Whether `ink` (layout coordinates) moved by `o` (the Placement's
+// translation of what it belongs to) can draw in the culling area.
+private bool meets(^Painter p, base.Rect ink, base.Point o):
+    return layout.ink_meets(base.translate(ink, o.x, o.y), p.cull)
+
+// Whether fragment `f`'s subtree can draw in the culling area.
+bool frag_visible(^Painter p, i32 f):
+    if !p.culling:
+        return true
+    return meets(p, p.l^.ink[f], box_offset(p.pl, f))
+
+// Whether fragment `f`'s own box decorations and outline can.
+bool own_visible(^Painter p, i32 f):
+    if !p.culling:
+        return true
+    return meets(p, layout.own_ink(p.l, p.ss, f), box_offset(p.pl, f))
+
+// Whether text fragment `t` can.
+bool text_visible(^Painter p, i32 t):
+    if !p.culling:
+        return true
+    return meets(p, p.l^.text_ink[t], text_offset(p.pl, t))
+
+// Whether anything on line box `li` can.
+bool line_visible(^Painter p, i32 li):
+    if !p.culling:
+        return true
+    return meets(p, p.l^.line_ink[li], content_offset(p.pl, p.l^.lines[li].parent))
+
+bool is_atomic(^Painter p, i32 f):
+    return p.l^.boxes[p.l^.fragments[f].box].kind == layout.BoxKind.Atomic
+
+bool is_flex_item(^Painter p, i32 f):
+    return (p.l^.boxes[p.l^.fragments[f].box].flags & (layout.BOX_FLEX_ITEM | layout.BOX_GRID_ITEM)) != 0
+
+// The node of `f`, or of its nearest box ancestor with one (anonymous boxes).
+i32 frag_node(^Painter p, i32 f):
+    i32 n = p.l^.fragments[f].node
+    i32 bx = p.l^.fragments[f].box
+    for n < 0 && bx >= 0:
+        bx = p.l^.boxes[bx].parent
+        if bx >= 0:
+            n = p.l^.boxes[bx].node
+    return n
+
+// ---------------------------------------------------------------------------
+// Preparation: owners, layers, lines, markers, fonts
+
+private void prepare(^Painter p):
+    i32 nn = i32(#len(p.t^.nodes))
+    i32 nf = i32(#len(p.l^.fragments))
+    i32 nt = i32(#len(p.l^.texts))
+    p.node_layer = #make([]i32, nn)
+    p.node_owner = #make([]i32, nn)
+    ref []u16 node_flags = #make([]u16, nn)
+    ref []i32 node_first = #make([]i32, nn)
+    for i in 0..<nn:
+        p.node_layer[i] = -1
+        p.node_owner[i] = -1
+        node_first[i] = -1
+    for i in 0..<nf:
+        layout.BoxFragment f = p.l^.fragments[i]
+        if f.node >= 0 && f.node < nn:
+            node_flags[f.node] |= f.flags
+            if node_first[f.node] < 0:
+                node_first[f.node] = i32(i)
+    p.frag_line = #make([]i32, nf)
+    p.frag_marker = #make([]i32, nf)
+    p.frag_clip = #make([]i32, nf)
+    p.frag_owner = #make([]i32, nf)
+    for i in 0..<nf:
+        p.frag_line[i] = -1
+        p.frag_marker[i] = -1
+        p.frag_clip[i] = -2
+    for li in 0..<#len(p.l^.lines):
+        layout.LineFragment ln = p.l^.lines[li]
+        for k in ln.item_begin..<ln.item_begin + ln.item_count:
+            layout.LineItem it = p.l^.line_items[k]
+            if it.kind == layout.LineItemKind.Box:
+                p.frag_line[it.index] = i32(li)
+    for mi in 0..<#len(p.l^.markers):
+        i32 par = p.l^.markers[mi].parent
+        if par >= 0:
+            p.frag_marker[par] = i32(mi)
+    // Layers, in tree order (node order is document order).
+    u16 lflags = layout.FRAG_POSITIONED | layout.FRAG_STACKING_CONTEXT
+    i32 root_node = -1
+    if p.l^.root_fragment >= 0:
+        root_node = p.l^.fragments[p.l^.root_fragment].node
+    for n in 0..<nn:
+        bool is_root = i32(n) == root_node
+        if node_first[n] >= 0 && ((node_flags[n] & lflags) != 0 || is_root):
+            Layer ly
+            ly.node = i32(n)
+            ly.frag = node_first[n]
+            if is_root:
+                ly.frag = p.l^.root_fragment
+            ly.sc = (node_flags[n] & layout.FRAG_STACKING_CONTEXT) != 0 || is_root
+            ly.parent = -1
+            ly.walk = ly.frag
+            layout.BoxFragment f = p.l^.fragments[ly.frag]
+            computed.ComputedStyle s = style_at(p, f.style)
+            ly.opacity = s.paint.opacity
+            ly.z = 0
+            bool z_applies = (f.flags & layout.FRAG_POSITIONED) != 0 || is_flex_item(p, ly.frag)
+            if z_applies && !f.z_index.auto:
+                ly.z = f.z_index.value
+            ly.inline = (f.flags & layout.FRAG_ON_LINE) != 0 && p.l^.boxes[f.box].kind == layout.BoxKind.Inline
+            ly.transformed = (f.flags & layout.FRAG_TRANSFORM) != 0 && !ly.inline
+            p.node_layer[n] = i32(#len(p.layers))
+            p.layers = #append(p.layers, ly)
+    // Owners: a node is owned by its own layer, else by its parent's owner
+    // (parents come before children in a styletree).
+    for n in 0..<nn:
+        if p.node_layer[n] >= 0:
+            p.node_owner[n] = p.node_layer[n]
+        else:
+            i32 par = p.t^.nodes[n].parent
+            if par >= 0:
+                p.node_owner[n] = p.node_owner[par]
+    for i in 0..<nf:
+        i32 n = frag_node(p, i32(i))
+        p.frag_owner[i] = p.node_owner[n] if n >= 0 else 0
+    p.text_owner = #make([]i32, nt)
+    for i in 0..<nt:
+        layout.TextFragment tf = p.l^.texts[i]
+        i32 o = -1
+        if tf.box >= 0 && p.l^.boxes[tf.box].node >= 0:
+            o = p.node_owner[p.l^.boxes[tf.box].node]
+        else if tf.parent >= 0:
+            o = p.frag_owner[tf.parent]
+        p.text_owner[i] = o if o >= 0 else 0
+    // Each layer's painting stacking context and walk root.
+    for li in 0..<#len(p.layers):
+        Layer ly = p.layers[li]
+        i32 par = p.t^.nodes[ly.node].parent
+        i32 o = -1
+        for par >= 0:
+            o = p.node_owner[par]
+            if o < 0 || p.layers[o].sc:
+                break
+            par = p.t^.nodes[p.layers[o].node].parent
+            o = -1
+        p.layers[li].parent = o
+        if ly.inline:
+            p.layers[li].walk = inline_walk_root(p, ly.node)
+    // A font per style, for decorations drawn with a decorating box's metrics.
+    p.style_font = #make([]i32, #len(p.ss^.styles))
+    for i in 0..<#len(p.style_font):
+        p.style_font[i] = -1
+    for i in 0..<nt:
+        i32 st = p.l^.texts[i].style
+        if st >= 0 && st < i32(#len(p.style_font)) && p.style_font[st] < 0 && !p.l^.texts[i].small_caps:
+            p.style_font[st] = p.l^.texts[i].font
+    p.canvas_node = canvas_source(p)
+
+// The lowest fragment holding every line an inline layer's pieces sit on.
+private i32 inline_walk_root(^Painter p, i32 node):
+    i32 w = -1
+    for i in 0..<#len(p.l^.fragments):
+        if p.l^.fragments[i].node == node:
+            i32 c = p.l^.fragments[i].parent
+            if p.frag_line[i] >= 0:
+                c = p.l^.lines[p.frag_line[i]].parent
+            w = lca(p, w, c)
+    return w
+
+private bool is_ancestor_or_self(^Painter p, i32 a, i32 b):
+    i32 y = b
+    for y >= 0:
+        if y == a:
+            return true
+        y = p.l^.fragments[y].parent
+    return false
+
+// The lowest common ancestor of fragments a and b (either may be -1).
+private i32 lca(^Painter p, i32 a, i32 b):
+    if a < 0:
+        return b
+    if b < 0:
+        return a
+    i32 x = a
+    for x >= 0:
+        if is_ancestor_or_self(p, x, b):
+            return x
+        x = p.l^.fragments[x].parent
+    return a
+
+// ---------------------------------------------------------------------------
+// The canvas (Backgrounds 3 §2.11.2)
+
+// The node whose background paints the canvas: the root's, or, when the
+// root is `html` with a transparent background, the body's.
+private i32 canvas_source(^Painter p):
+    i32 r = p.l^.root_node
+    if r < 0 || p.l^.root_fragment < 0:
+        return -1
+    computed.ComputedStyle rs = style_at(p, p.t^.nodes[r].style)
+    if !base.is_transparent(computed.used_color(rs.paint.background_color, rs.text.color)) || rs.paint.bg_images.count > 0:
+        return r
+    []const char8 tag = styletree.tag_of(p.t, r)
+    bool html = #len(tag) == 0 || tag == "html"
+    i32 b = p.l^.body_node
+    if html && b >= 0:
+        return b
+    return r
+
+private void paint_canvas(^Painter p, base.Rect viewport):
+    if p.canvas_node < 0:
+        return
+    computed.ComputedStyle s = style_at(p, p.t^.nodes[p.canvas_node].style)
+    base.Color c = computed.used_color(s.paint.background_color, s.text.color)
+    if base.is_transparent(c) && s.paint.bg_images.count == 0:
+        return
+    base.Rect area = union_rect(viewport, p.l^.icb)
+    area = union_rect(area, p.l^.bounds)
+    if !base.is_transparent(c):
+        p.be.fill_rect(area, c)
+    // The canvas's image layers, positioned against the root box.
+    if p.l^.root_fragment >= 0:
+        paint_canvas_images(p, p.canvas_node, &s, area, p.l^.fragments[p.l^.root_fragment].rect)
+
+base.Rect union_rect(base.Rect a, base.Rect b):
+    if base.is_empty(a):
+        return b
+    if base.is_empty(b):
+        return a
+    f32 x0 = minf(a.x, b.x)
+    f32 y0 = minf(a.y, b.y)
+    f32 x1 = maxf(a.x + a.w, b.x + b.w)
+    f32 y1 = maxf(a.y + a.h, b.y + b.h)
+    return base.Rect(x0, y0, x1 - x0, y1 - y0)
+
+// ---------------------------------------------------------------------------
+// Painting order (CSS 2.1 Appendix E.2)
+
+// Paints layer `li`:
+// 1. (real stacking context with opacity < 1) push_layer;
+// 2. the root's background and borders (block-level and atomic roots; an
+//    inline root's pieces are painted with the inline content, step 6);
+// 3. child stacking contexts with negative z-index (most negative first, then tree order);
+// 4. backgrounds and borders of in-flow, non-positioned block-level descendants, in tree order;
+// 5. (floats: out of the subset);
+// 6. inline content, block by block in tree order: outside markers, then each
+//    line's items (inline box backgrounds/borders, decorations and text, and
+//    inline-blocks and flex items painted atomically);
+// 7. positioned descendants with z-index auto or 0 and z-index 0 stacking
+//    contexts, in tree order (each atomically: pseudo stacking contexts);
+// 8. child stacking contexts with positive z-index;
+// 9. the outlines of everything this layer painted itself (CSS 2.1 E.2
+//    step 10 / UI 4 §5: outlines may be drawn last in the stacking context,
+//    the choice taken here, per layer and per atomic inline);
+// 10. pop_layer.
+void paint_layer(^Painter p, i32 li):
+    Layer ly = p.layers[li]
+    if ly.transformed:
+        paint_transformed(p, li)
+        return
+    paint_layer_body(p, li, true)
+
+// A transformed layer (transform.dado): its clip chain and translation,
+// then push_transform with its matrix and its subtree ink as bounds; inside,
+// culling works in local space and clips never pop below the floor; then
+// back.
+private void paint_transformed(^Painter p, i32 li):
+    Layer ly = p.layers[li]
+    i32 f = ly.frag
+    if p.culling:
+        base.Point o = box_offset(p.pl, f)
+        if !layout.ink_meets(base.translate(layout.outer_ink(p.l, p.ss, f), o.x, o.y), p.cull):
+            return
+    base.Affine m = layout.frag_matrix(p.l, p.ss, f)
+    if !base.invertible(m):
+        // Flattened to nothing: nothing to paint.
+        return
+    // An animated transform's layer may be kept by the backend (its key:
+    // the fragment; its content: the placement's serial). Its opacity group
+    // goes outside the transform, so a fading layer is kept too.
+    computed.ComputedStyle fs = frag_style(p, f)
+    bool animated = (fs.fx.anim & computed.ANIM_TRANSFORM) != 0 && p.pl != nil && p.pl^.serial != 0
+    bool group = ly.sc && ly.opacity < 1.0
+    if group:
+        begin_group(p, ly.opacity)
+    enter_box(p, f)
+    base.Point o = base.Point(0.0, 0.0)
+    if p.shift != nil:
+        o = base.Point(p.shift^.dx, p.shift^.dy)
+    base.Affine dm = base.conjugate(m, o.x, o.y)
+    bool saved_culling = p.culling
+    base.Rect saved_cull = p.cull
+    i32 saved_floor = p.clip_floor
+    u64 key = u64(f + 1) if animated else u64(0)
+    if animated:
+        // A kept layer holds the whole subtree: nothing inside is culled.
+        p.culling = false
+    else if p.culling:
+        p.cull = base.bounds(base.invert(dm), p.cull)
+    i64 serial = p.pl^.serial if p.pl != nil else i64(0)
+    if animated && layout.ink_meets(device_rect(p.pl, p.ss, f, p.l^.ink[f]), p.pl^.content_rect):
+        // Something inside changed since the last paint: drawn again (a
+        // serial no kept layer has; the next clean frame keeps it again).
+        serial = -1
+    bool draw = p.be.push_transform(m, p.l^.ink[f], key, serial)
+    p.clip_floor = i32(#len(p.clips))
+    if draw:
+        paint_layer_body(p, li, false)
+    unwind_clips(p)
+    p.clip_floor = saved_floor
+    p.be.pop_transform()
+    p.culling = saved_culling
+    p.cull = saved_cull
+    if group:
+        end_group(p)
+
+private void paint_layer_body(^Painter p, i32 li, bool with_group):
+    Layer ly = p.layers[li]
+    if ly.walk >= 0 && !ly.transformed && !frag_visible(p, ly.walk):
+        return
+    bool group = with_group && ly.sc && ly.opacity < 1.0
+    if group:
+        begin_group(p, ly.opacity)
+    i32 outline_start = i32(#len(p.outlines))
+    if !ly.inline:
+        paint_box(p, ly.walk)
+    ref []i32 kids = child_layers(p, li)
+    for k in kids:
+        if p.layers[k].z < 0:
+            paint_layer(p, k)
+    walk_blocks(p, ly.walk, li)
+    if !ly.inline:
+        // A table's collapsed borders, over its cells' backgrounds (table.dado).
+        paint_table_after_blocks(p, ly.walk)
+    walk_inline(p, ly.walk, li)
+    for k in kids:
+        if p.layers[k].z == 0:
+            paint_layer(p, k)
+    for k in kids:
+        if p.layers[k].z > 0:
+            paint_layer(p, k)
+    flush_outlines(p, outline_start)
+    if group:
+        end_group(p)
+
+// The layers painted by real stacking context `li`, by stack level then tree order.
+ref []i32 child_layers(^Painter p, i32 li):
+    ref []i32 out = #make([]i32, 0)
+    if !p.layers[li].sc:
+        return out
+    for k in 0..<#len(p.layers):
+        if p.layers[k].parent == li && i32(k) != li:
+            out = #append(out, i32(k))
+    // Insertion sort: stable, by z (tree order is the index order already).
+    for i in 1..<#len(out):
+        i32 v = out[i]
+        i32 j = i32(i) - 1
+        for j >= 0 && p.layers[out[j]].z > p.layers[v].z:
+            out[j + 1] = out[j]
+            j -= 1
+        out[j + 1] = v
+    return out
+
+// A layer root other than the one being painted: painted by its own layer.
+private bool is_layer_root(^Painter p, i32 f):
+    i32 n = p.l^.fragments[f].node
+    return n >= 0 && p.node_layer[n] >= 0
+
+// The block-level children of `f`, in paint order: box tree order, except
+// that a flex container's items go in order-modified document order (Flexbox 1 §5.4).
+ref []i32 children_of(^Painter p, i32 f):
+    ref []i32 out = #make([]i32, 0)
+    i32 c = p.l^.fragments[f].first_child
+    for c >= 0:
+        out = #append(out, c)
+        c = p.l^.fragments[c].next_sibling
+    if (p.l^.boxes[p.l^.fragments[f].box].flags & (layout.BOX_FLEX | layout.BOX_GRID)) != 0:
+        for i in 1..<#len(out):
+            i32 v = out[i]
+            i32 ov = frag_style(p, v).flex.order
+            i32 j = i32(i) - 1
+            for j >= 0 && frag_style(p, out[j]).flex.order > ov:
+                out[j + 1] = out[j]
+                j -= 1
+            out[j + 1] = v
+    return out
+
+// Step 4: block-level descendants' backgrounds and borders.
+void walk_blocks(^Painter p, i32 f, i32 owner):
+    ref []i32 kids = children_of(p, f)
+    for c in kids:
+        if is_layer_root(p, c) || is_flex_item(p, c) || !frag_visible(p, c):
+            continue
+        if p.frag_owner[c] == owner:
+            paint_box(p, c)
+        walk_blocks(p, c, owner)
+        if p.frag_owner[c] == owner:
+            paint_table_after_blocks(p, c)
+
+// Step 6: inline content of `f` and its block-level descendants.
+void walk_inline(^Painter p, i32 f, i32 owner):
+    if !frag_visible(p, f):
+        return
+    paint_lines(p, f, owner)
+    ref []i32 kids = children_of(p, f)
+    for c in kids:
+        if is_layer_root(p, c):
+            continue
+        if is_flex_item(p, c):
+            if p.frag_owner[c] == owner:
+                paint_atomic(p, c, owner)
+            continue
+        walk_inline(p, c, owner)
+
+// The outside marker and line boxes of block container `f`: what `owner` owns.
+void paint_lines(^Painter p, i32 f, i32 owner):
+    i32 mi = p.frag_marker[f]
+    if mi >= 0:
+        i32 tx = p.l^.markers[mi].text
+        if tx >= 0 && p.text_owner[tx] == owner && text_visible(p, tx):
+            paint_text(p, tx, true)
+    layout.BoxFragment bf = p.l^.fragments[f]
+    for li in bf.line_begin..<bf.line_begin + bf.line_count:
+        if !line_visible(p, li):
+            continue
+        layout.LineFragment ln = p.l^.lines[li]
+        for k in ln.item_begin..<ln.item_begin + ln.item_count:
+            layout.LineItem it = p.l^.line_items[k]
+            if it.kind == layout.LineItemKind.Text:
+                if p.text_owner[it.index] == owner && text_visible(p, it.index):
+                    paint_text(p, it.index, false)
+            else if p.frag_owner[it.index] == owner && frag_visible(p, it.index):
+                if is_atomic(p, it.index):
+                    paint_atomic(p, it.index, owner)
+                else:
+                    paint_box(p, it.index)
+
+// An inline-block or flex item, painted as if it created a stacking context
+// (its positioned descendants still belong to the enclosing one).
+void paint_atomic(^Painter p, i32 f, i32 owner):
+    if !frag_visible(p, f):
+        return
+    i32 outline_start = i32(#len(p.outlines))
+    paint_box(p, f)
+    walk_blocks(p, f, owner)
+    paint_table_after_blocks(p, f)
+    walk_inline(p, f, owner)
+    flush_outlines(p, outline_start)
+
+// A fragment's own box decorations, in the order of CSS 2.1 Appendix E as
+// Backgrounds 3 refines it: outer box-shadows, the background, inset
+// box-shadows, the borders; and its outline queued. With rounded corners and
+// a border of one opaque solid colour over an opaque background, the border
+// is drawn as the filled outer rounded rect and the background over the
+// padding box (`frame_uniform_solid`): same pixels, both edges anti-aliased.
+void paint_box(^Painter p, i32 f):
+    computed.ComputedStyle s = frag_style(p, f)
+    if s.text.visibility != computed.Visibility.Visible || !own_visible(p, f):
+        return
+    layout.BoxFragment bf = p.l^.fragments[f]
+    // Tables (table.dado): parts draw nothing of their own; a table draws around its grid.
+    i32 trole = table_role(p, f)
+    if trole == TROLE_PART:
+        return
+    (bool own_bg, bool own_border) = table_own_decorations(p, f, trole)
+    if trole == TROLE_TABLE:
+        p.l^.fragments[f].rect = table_grid_rect(p, f)
+    enter_box(p, f)
+    // Form controls and rendered legends (controls.dado).
+    i32 tc = tree_control(p, f)
+    i32 lg = rendered_legend(p, f)
+    if lg >= 0:
+        f32 top = legend_top(p, f, lg)
+        p.l^.fragments[f].rect = base.Rect(bf.rect.x, top, bf.rect.w, bf.rect.h - (top - bf.rect.y))
+    // Box decorations are drawn on the border box snapped to whole pixels
+    // (restored before the control's own content and the children).
+    p.l^.fragments[f].rect = snap_box(p, p.l^.fragments[f].rect)
+    bool propagated = f == p.l^.root_fragment || (bf.node >= 0 && bf.node == p.canvas_node)
+    Radii q = box_radii(p, f, &s)
+    paint_shadows(p, f, &s, q, false, propagated)
+    bool native = tc >= 0 && paint_native_frame(p, f, tc)
+    bool fused = native
+    if trole == TROLE_CELL:
+        paint_part_backgrounds(p, f, p.l^.fragments[f].rect)
+    if !fused && !propagated && !is_square(q) && lg < 0 && own_bg && own_border:
+        Frame fr
+        border_frame(p, f, &s, &fr)
+        base.Color bg = computed.used_color(s.paint.background_color, s.text.color)
+        if frame_uniform_solid(&fr) && bg.a >= 1.0 && s.paint.background_clip != computed.BgBox.ContentBox && rounded_clip(p, f) < 0:
+            fused = true
+            fill_rounded_rect(p, bf.rect, q, fr.color[0])
+            base.Rect pr = base.inset(bf.rect, bf.border)
+            fill_rounded_rect(p, pr, inner_radii(q, bf.border), bg)
+    if !propagated && !fused && own_bg:
+        paint_background(p, f, &s)
+    if !propagated && !native && own_bg:
+        // Image layers over the colour (background.dado).
+        paint_bg_images(p, f, &s)
+    paint_shadows(p, f, &s, q, true, propagated)
+    if !fused && own_border:
+        if lg >= 0:
+            paint_borders_with_gap(p, f, &s, lg)
+        else:
+            paint_borders(p, f, &s)
+    p.l^.fragments[f].rect = bf.rect
+    if is_replaced_frag(p, f):
+        // An `<img>`'s image (background.dado).
+        paint_replaced(p, f, &s)
+    if tc >= 0:
+        paint_control(p, f, tc, &s)
+    paint_svg(p, f, &s)
+    if s.border.outline_style != computed.BorderStyle.None && s.border.outline_width > 0.0:
+        p.outlines = #append(p.outlines, f)
+
+// The nearest clipping fragment on `f`'s clip chain whose clip is its own
+// rounded padding box (overflow clipping in both axes, no clip margin), or
+// -1. Backgrounds inside it are clipped to its rounded corners in paint
+// (`paint_background`); the backend's clip stack only clips to rects.
+i32 rounded_clip(^Painter p, i32 f):
+    i32 x = own_clip(p, f)
+    for x >= 0:
+        layout.BoxFragment cf = p.l^.fragments[x]
+        computed.ComputedStyle cs = frag_style(p, x)
+        if !is_square(box_radii(p, x, &cs)):
+            base.Rect pr = base.inset(cf.rect, cf.border)
+            f32 e = 0.01
+            base.Rect c = cf.clip
+            if absf(c.x - pr.x) < e && absf(c.y - pr.y) < e && absf(c.w - pr.w) < e && absf(c.h - pr.h) < e:
+                return x
+        x = own_clip(p, x)
+    return -1
+
+f32 absf(f32 x):
+    return x if x >= 0.0 else -x
+
+// Fragment `f`'s outer (`inset` false) or inset box-shadows, last listed
+// first (the first shadow is on top). An outer shadow is cut out of the
+// border box (`fill_shadow`), so it never shows through a translucent
+// background. (`propagated`: the root's or the canvas body's box, whose
+// background is the canvas's: its shadows are drawn the same.)
+void paint_shadows(^Painter p, i32 f, ^computed.ComputedStyle s, Radii q, bool inset, bool propagated):
+    computed.ListRef lr = s^.paint.box_shadow
+    if lr.count == 0:
+        return
+    layout.BoxFragment bf = p.l^.fragments[f]
+    base.Rect r = bf.rect
+    for k in 0..<lr.count:
+        computed.Shadow sh = p.ss^.shadows[lr.begin + lr.count - 1 - k]
+        if sh.inset != inset:
+            continue
+        base.Color c = computed.used_color(sh.color, s^.text.color)
+        if base.is_transparent(c):
+            continue
+        if !inset:
+            f32 sp = sh.spread
+            base.Rect sr = base.Rect(r.x - sp + sh.x, r.y - sp + sh.y, r.w + 2.0 * sp, r.h + 2.0 * sp)
+            if sr.w <= 0.0 || sr.h <= 0.0:
+                continue
+            Radii sq = fit_radii(sr, spread_radii(q, sp))
+            fill_shadow(p, sr, sq, sh.blur, c, r, q)
+        else:
+            base.Rect pr = base.inset(r, bf.border)
+            Radii pq = inner_radii(q, bf.border)
+            f32 sp = sh.spread
+            base.Rect hr = base.Rect(pr.x + sp + sh.x, pr.y + sp + sh.y, pr.w - 2.0 * sp, pr.h - 2.0 * sp)
+            Radii hq = spread_radii(pq, -sp)
+            fill_inset_shadow(p, pr, pq, hr, hq, sh.blur, c)
+
+void flush_outlines(^Painter p, i32 start):
+    i32 n = i32(#len(p.outlines))
+    for i in start..<n:
+        i32 f = p.outlines[i]
+        enter_box(p, f)
+        paint_outline(p, f)
+    #truncate(p.outlines, start)
+
+// background-color over the background painting area (Backgrounds 3 §3.7
+// `background-clip`: border-box, padding-box or content-box; `text` is
+// Backgrounds 4 and not in the subset's grammar), with the border radii of
+// that box (§5.3). Inside an ancestor that clips to its rounded padding box
+// (`rounded_clip`), the area is intersected with that rounded box (an
+// intersection mask, `fill_rounded_rect_in`).
+void paint_background(^Painter p, i32 f, ^computed.ComputedStyle s):
+    base.Color c = computed.used_color(s^.paint.background_color, s^.text.color)
+    if base.is_transparent(c):
+        return
+    layout.BoxFragment bf = p.l^.fragments[f]
+    base.Rect r = bf.rect
+    Radii q = box_radii(p, f, s)
+    if s^.paint.background_clip == computed.BgBox.PaddingBox:
+        r = base.inset(r, bf.border)
+        q = inner_radii(q, bf.border)
+    else if s^.paint.background_clip == computed.BgBox.ContentBox:
+        r = base.inset(base.inset(r, bf.border), bf.padding)
+        q = inner_radii(inner_radii(q, bf.border), bf.padding)
+    if base.is_empty(r):
+        return
+    i32 rc = rounded_clip(p, f)
+    if rc >= 0:
+        layout.BoxFragment cf = p.l^.fragments[rc]
+        computed.ComputedStyle cs = frag_style(p, rc)
+        base.Rect cr = base.inset(cf.rect, cf.border)
+        Radii cq = fit_radii(cr, inner_radii(box_radii(p, rc, &cs), cf.border))
+        Poly bp
+        rrect_polygon(r, fit_radii(r, q), 0, false, &bp)
+        if !poly_inside(&bp, cr, cq):
+            fill_rounded_rect_in(p, r, q, cr, cq, c)
+            return
+    fill_rounded_rect(p, r, q, c)

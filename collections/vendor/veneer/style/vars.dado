@@ -1,0 +1,448 @@
+package style
+
+import "core:strings"
+import "vendor:veneer/diag"
+import "vendor:veneer/css/syntax"
+import "vendor:veneer/css/props"
+import "vendor:veneer/css/values"
+
+// Custom properties and var() (CSS Variables 1).
+//
+// Each element gets a VarScope: the custom properties it declares (after
+// its own cascade), on top of its parent's scope (custom properties are
+// inherited). A custom property's computed value is its token text with
+// every var() in it substituted; values live in `Engine.vtext`. Cycles
+// (§2.3) make every property in them the guaranteed-invalid value (CSS0701).
+//
+// A longhand whose value contains var() is Pending until computed-value
+// time: `resolve_pending` substitutes it in the element's scope, tokenizes
+// the text as a Generated source, and re-parses it with css/values
+// (`ctx.substituted`). Failures make the declaration invalid at
+// computed-value time (the property behaves as `unset`), and are reported
+// at the ORIGINAL declaration's span (CSS0702, CSS0703, CSS0704, CSS0705):
+// the generated text has no position the author could edit.
+
+// The substitution limit (CSS0705), in bytes of substituted text.
+const i32 SUBST_LIMIT = 65536
+
+// One custom property value bound in a scope.
+type VarBinding:
+    i32 custom
+    // Text in `Engine.vtext`; `invalid` for the guaranteed-invalid value.
+    i32 begin
+    i32 len
+    bool invalid
+
+// An element's custom properties: its own bindings, then its parent's scope.
+type VarScope:
+    i32 parent
+    i32 begin
+    i32 count
+
+// A cached re-parse of substituted text: a run of `vals.out` (count -1: failed).
+type SubstResult:
+    i32 begin
+    i32 count
+
+// The custom id of a custom property name (registered on first use).
+i32 custom_id(^Engine e, []const char8 name):
+    u64 h = hash_text(name)
+    i32 id = -1
+    try id = e^.custom_lookup[h] else:
+        id = -1
+    if id >= 0:
+        []const char8 all = e^.names
+        CustomName hit = e^.customs[id]
+        if all[hit.begin..<hit.begin + hit.len] == name:
+            return id
+        // A hash collision: find it the slow way.
+        for k in 0..<#len(e^.customs):
+            CustomName c = e^.customs[k]
+            if all[c.begin..<c.begin + c.len] == name:
+                return i32(k)
+    CustomName cn = CustomName(i32(#len(e^.names)), i32(#len(name)))
+    for c in name:
+        e^.names = #append(e^.names, c)
+    e^.customs = #append(e^.customs, cn)
+    i32 nid = i32(#len(e^.customs) - 1)
+    if id < 0:
+        e^.custom_lookup[h] = nid
+    return nid
+
+// The custom id of custom-property Specified `si`.
+i32 custom_of_spec(^Engine e, i32 si):
+    for #len(e^.spec_custom) <= i64(si):
+        e^.spec_custom = #append(e^.spec_custom, -2)
+    if e^.spec_custom[si] != -2:
+        return e^.spec_custom[si]
+    values.Specified sp = e^.vals.out[si]
+    ref []char8 name = strings.clone(e^.vals.pool_text(sp.name, sp.name_len))
+    i32 id = custom_id(e, name)
+    #delete(name)
+    e^.spec_custom[si] = id
+    return id
+
+// The name of custom id `id`, copied.
+ref []char8 custom_name(^Engine e, i32 id):
+    []const char8 all = e^.names
+    CustomName cn = e^.customs[id]
+    return strings.clone(all[cn.begin..<cn.begin + cn.len])
+
+// The binding of `custom` visible in scope `scope` (or -1 when none).
+i32 lookup_binding(^Engine e, []VarScope scopes, []VarBinding binds, i32 scope, i32 custom):
+    i32 s = scope
+    for s >= 0:
+        VarScope vs = scopes[s]
+        for k in 0..<vs.count:
+            if binds[vs.begin + k].custom == custom:
+                return vs.begin + k
+        s = vs.parent
+    return -1
+
+// The state of computing one element's custom properties.
+type VarCtx:
+    ^Engine e
+    ^Cascade c
+    // The element's scope stack (Pipeline-owned arrays).
+    ^ref []VarScope scopes
+    ^ref []VarBinding binds
+    i32 parent_scope
+    // Declared on this element: custom id, winning entry, state (0 todo,
+    // 1 resolving, 2 done), result.
+    ref []i32 ids
+    ref []i32 entries
+    ref []i32 state
+    ref []bool cyclic
+    ref []i32 res_begin
+    ref []i32 res_len
+    ref []bool res_invalid
+    ref []i32 stack
+    // The element's description for messages ("`<p id=x>`").
+    []const char8 who
+
+// A substitution in progress: the output text and whether it failed.
+type Subst:
+    ref []char8 out
+    bool failed
+    bool too_long
+    // The first undefined custom property hit with no fallback, for CSS0702.
+    ref []char8 missing
+    bool sep
+
+// Whether `c` could join with a neighbour into one token (an ident,
+// number, dimension, hash or at-keyword character), so two substituted
+// pieces must be kept apart with an empty comment.
+private bool joins(char8 c):
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
+        return true
+    return c == '-' || c == '_' || c == '.' || c == '%' || c == '#' || c == '@' || c == '+' || c == '\\' || u8(c) >= 0x80
+
+private void put_text(^Subst s, []const char8 t):
+    if #len(t) == 0:
+        return
+    if s^.sep && #len(s^.out) > 0:
+        char8 last = s^.out[#len(s^.out) - 1]
+        if joins(last) && joins(t[0]):
+            for c in "/**/":
+                s^.out = #append(s^.out, c)
+    s^.sep = false
+    for c in t:
+        s^.out = #append(s^.out, c)
+    if #len(s^.out) > i64(SUBST_LIMIT):
+        s^.failed = true
+        s^.too_long = true
+
+// Appends the source text of tokens [b, e) of sheet `sheet`, with var()
+// substituted through `lookup`. Comments between tokens become `/**/`, so
+// token boundaries survive re-tokenizing.
+private void subst_tokens(^VarCtx v, i32 sheet, i32 b, i32 end, ^Subst s):
+    ^syntax.Stylesheet sh = &v^.e^.sheets[sheet].sheet
+    i32 i = b
+    i32 prev_end = -1
+    for i < end && !s^.failed:
+        syntax.Token t = sh.at(i)
+        if prev_end >= 0 && t.span.begin > prev_end:
+            put_text(s, "/**/")
+        if sh.is_function(i, "var"):
+            subst_var(v, sheet, i, s)
+            sh = &v^.e^.sheets[sheet].sheet
+            i32 close = sh.at(i).match
+            if close < 0 || close > end:
+                i = end
+                prev_end = -1
+                continue
+            prev_end = sh.at(close).span.end
+            i = close + 1
+            continue
+        if t.kind == syntax.TokenKind.Eof:
+            break
+        put_text(s, v^.e^.sources^.slice(t.span))
+        prev_end = t.span.end
+        i += 1
+
+// Substitutes the var() whose function token is `i` of sheet `sheet`.
+private void subst_var(^VarCtx v, i32 sheet, i32 i, ^Subst s):
+    ^syntax.Stylesheet sh = &v^.e^.sheets[sheet].sheet
+    syntax.Range r = sh.contents(i)
+    i32 f = sh.skip_ws(r.begin, r.end)
+    if f >= r.end || sh.kind(f) != syntax.TokenKind.Ident:
+        s^.failed = true
+        return
+    ref []char8 name = strings.clone(sh.text(f))
+    i32 id = custom_id(v^.e, name)
+    i32 comma = -1
+    i32 j = sh.skip_ws(f + 1, r.end)
+    if j < r.end && sh.kind(j) == syntax.TokenKind.Comma:
+        comma = j
+    (bool ok, i32 vb, i32 vl) = var_value(v, id)
+    if ok:
+        s^.sep = true
+        []const char8 all = v^.e^.vtext
+        ref []char8 copy = strings.clone(all[vb..<vb + vl])
+        put_text(s, copy)
+        #delete(copy)
+        s^.sep = true
+        #delete(name)
+        return
+    if comma >= 0:
+        s^.sep = true
+        sh = &v^.e^.sheets[sheet].sheet
+        syntax.Range fb = sh.trim(syntax.Range(comma + 1, r.end))
+        subst_tokens(v, sheet, fb.begin, fb.end, s)
+        s^.sep = true
+        #delete(name)
+        return
+    if #len(s^.missing) == 0:
+        s^.missing = strings.clone(name)
+    s^.failed = true
+    #delete(name)
+
+// The value of custom property `id` for the element being computed:
+// resolving one it declares (cycle detection), else its parent scope's.
+private (bool, i32, i32) var_value(^VarCtx v, i32 id):
+    for k in 0..<#len(v^.ids):
+        if v^.ids[k] == id:
+            resolve_custom(v, i32(k))
+            // Still resolving (a cycle), cyclic, or invalid.
+            if v^.state[k] != 2 || v^.cyclic[k] || v^.res_invalid[k]:
+                return (false, 0, 0)
+            return (true, v^.res_begin[k], v^.res_len[k])
+    i32 b = lookup_binding(v^.e, v^.scopes^, v^.binds^, v^.parent_scope, id)
+    if b < 0:
+        return (false, 0, 0)
+    VarBinding vb = v^.binds^[b]
+    if vb.invalid:
+        return (false, 0, 0)
+    return (true, vb.begin, vb.len)
+
+// Resolves the `k`th custom property declared on the element.
+private void resolve_custom(^VarCtx v, i32 k):
+    if v^.state[k] == 2:
+        return
+    if v^.state[k] == 1:
+        // A cycle: every property on the stack from k up is in it.
+        i64 at = #len(v^.stack) - 1
+        for at >= 0:
+            i32 m = v^.stack[at]
+            v^.cyclic[m] = true
+            if m == k:
+                break
+            at -= 1
+        return
+    v^.state[k] = 1
+    v^.stack = #append(v^.stack, k)
+    i32 ei = v^.entries[k]
+    ^Engine e = v^.e
+    i32 node = e^.vals.out[v^.c^.entries[ei].spec].value
+    values.Node n = e^.vals.nodes[node]
+    bool invalid = false
+    i32 rb = 0
+    i32 rl = 0
+    // A custom property whose whole value is a CSS-wide keyword takes it
+    // as one (Variables 1 §2): css/values keeps it as Raw tokens.
+    i32 wide = -1
+    if n.kind == values.NodeKind.WideKeyword:
+        wide = n.a
+    else if n.kind == values.NodeKind.Raw:
+        ^syntax.Stylesheet sh = &e^.sheets[n.a].sheet
+        syntax.Range t = sh.trim(syntax.Range(n.b, n.c))
+        if t.end == t.begin + 1 && sh.kind(t.begin) == syntax.TokenKind.Ident:
+            wide = values.wide_find(sh.text(t.begin))
+    if wide >= 0:
+        if wide == i32(values.Wide.Initial):
+            invalid = true
+        else:
+            // inherit, unset (custom properties inherit), revert past everything.
+            i32 b = lookup_binding(e, v^.scopes^, v^.binds^, v^.parent_scope, v^.ids[k])
+            if b < 0 || v^.binds^[b].invalid:
+                invalid = true
+            else:
+                rb = v^.binds^[b].begin
+                rl = v^.binds^[b].len
+    else if n.kind == values.NodeKind.Raw:
+        Subst s
+        subst_tokens(v, n.a, n.b, n.c, &s)
+        if s.failed:
+            invalid = true
+            if s.too_long:
+                ref []char8 nm = custom_name(e, v^.ids[k])
+                ref []char8 m = #format("`", nm, "` grew past ", SUBST_LIMIT, " bytes while substituting `var()`")
+                report_once(e, "CSS0705", e^.vals.out[v^.c^.entries[ei].spec].span, m)
+                #delete(m)
+                #delete(nm)
+            else if #len(s.missing) > 0 && !v^.cyclic[k]:
+                ref []char8 nm = custom_name(e, v^.ids[k])
+                []const char8 miss = s.missing
+                ref []char8 m = #format("`", nm, "` uses `var(", miss, ")`, and `", miss, "` is not defined on ", v^.who)
+                report_once(e, "CSS0702", e^.vals.out[v^.c^.entries[ei].spec].span, m)
+                #delete(m)
+                #delete(nm)
+        else:
+            rb = i32(#len(e^.vtext))
+            for ch in s.out:
+                e^.vtext = #append(e^.vtext, ch)
+            rl = i32(#len(s.out))
+        #delete(s.out)
+        #delete(s.missing)
+    else:
+        invalid = true
+    #truncate(v^.stack, #len(v^.stack) - 1)
+    if v^.cyclic[k]:
+        invalid = true
+        ref []char8 nm = custom_name(e, v^.ids[k])
+        ref []char8 m = #format("`", nm, "` depends on itself through `var()`")
+        report_once(e, "CSS0701", e^.vals.out[v^.c^.entries[ei].spec].span, m)
+        #delete(m)
+        #delete(nm)
+    v^.state[k] = 2
+    v^.res_invalid[k] = invalid
+    v^.res_begin[k] = rb
+    v^.res_len[k] = rl
+
+// Computes the custom properties of an element whose cascade is `c`, on top
+// of `parent_scope`; answers the element's scope (appended to `scopes`).
+i32 compute_customs(^Engine e, ^Cascade c, ^ref []VarScope scopes, ^ref []VarBinding binds, i32 parent_scope, []const char8 who):
+    if #len(c^.custom_ids) == 0:
+        return parent_scope
+    VarCtx v
+    v.e = e
+    v.c = c
+    v.scopes = scopes
+    v.binds = binds
+    v.parent_scope = parent_scope
+    v.who = who
+    for k in 0..<#len(c^.custom_ids):
+        i32 w = winner(e, c, c^.custom_heads[k])
+        v.ids = #append(v.ids, c^.custom_ids[k])
+        v.entries = #append(v.entries, w)
+        v.state = #append(v.state, 0 if w >= 0 else 2)
+        v.cyclic = #append(v.cyclic, false)
+        v.res_begin = #append(v.res_begin, 0)
+        v.res_len = #append(v.res_len, 0)
+        v.res_invalid = #append(v.res_invalid, false)
+    for k in 0..<#len(v.ids):
+        if v.entries[k] < 0:
+            // Reverted past every declaration: inherited.
+            i32 b = lookup_binding(e, scopes^, binds^, parent_scope, v.ids[k])
+            if b < 0 || binds^[b].invalid:
+                v.res_invalid[k] = true
+            else:
+                v.res_begin[k] = binds^[b].begin
+                v.res_len[k] = binds^[b].len
+    for k in 0..<#len(v.ids):
+        resolve_custom(&v, i32(k))
+    i32 begin = i32(#len(binds^))
+    for k in 0..<#len(v.ids):
+        binds^ = #append(binds^, VarBinding(v.ids[k], v.res_begin[k], v.res_len[k], v.res_invalid[k]))
+    scopes^ = #append(scopes^, VarScope(parent_scope, begin, i32(#len(v.ids))))
+    #delete(v.ids)
+    #delete(v.entries)
+    #delete(v.state)
+    #delete(v.cyclic)
+    #delete(v.res_begin)
+    #delete(v.res_len)
+    #delete(v.res_invalid)
+    #delete(v.stack)
+    return i32(#len(scopes^) - 1)
+
+// The value node for physical longhand `prop` from the Pending entry `ei`
+// of cascade `c`, substituted in `scope` and re-parsed; -1 when the
+// declaration is invalid at computed-value time (reported).
+i32 resolve_pending(^Engine e, ^Cascade c, i32 ei, i32 prop, ^ref []VarScope scopes, ^ref []VarBinding binds, i32 scope, []const char8 who):
+    values.Specified sp = e^.vals.out[c^.entries[ei].spec]
+    values.Node n = e^.vals.nodes[sp.value]
+    VarCtx v
+    v.e = e
+    v.c = c
+    v.scopes = scopes
+    v.binds = binds
+    v.parent_scope = scope
+    v.who = who
+    Subst s
+    subst_tokens(&v, n.a, n.b, n.c, &s)
+    props.PropId parse_prop = sp.prop
+    if n.d >= 0:
+        parse_prop = props.PropId(n.d)
+    []const char8 pname = props.name_of(parse_prop)
+    if s.failed:
+        if s.too_long:
+            ref []char8 m = #format("`", pname, "` grew past ", SUBST_LIMIT, " bytes while substituting `var()`")
+            report_once(e, "CSS0705", sp.span, m)
+            #delete(m)
+        else if #len(s.missing) > 0:
+            []const char8 miss = s.missing
+            ref []char8 m = #format("`var(", miss, ")` in `", pname, "`: `", miss, "` is not defined on ", who, ", and there is no fallback")
+            report_once(e, "CSS0702", sp.span, m)
+            #delete(m)
+        #delete(s.out)
+        #delete(s.missing)
+        return -1
+    []const char8 text = s.out
+    u64 key = hash_text(text) * 31 + u64(i64(sp.value))
+    i32 cached = -1
+    try cached = e^.subst_cache[key] else:
+        cached = -1
+    SubstResult res
+    if cached >= 0:
+        res = e^.subst_results[cached]
+    else:
+        res = reparse(e, parse_prop, text, sp)
+        e^.subst_results = #append(e^.subst_results, res)
+        e^.subst_cache[key] = i32(#len(e^.subst_results) - 1)
+    #delete(s.out)
+    #delete(s.missing)
+    if res.count < 0:
+        return -1
+    for k in 0..<res.count:
+        values.Specified r = e^.vals.out[res.begin + k]
+        if r.prop == sp.prop || i32(props.physical_of(r.prop)) == prop:
+            return r.value
+    return -1
+
+// Parses substituted `text` as a value of `prop`: a run of `vals.out`
+// (count -1 when invalid, reported at the declaration's span).
+private SubstResult reparse(^Engine e, props.PropId prop, []const char8 text, values.Specified sp):
+    []const char8 pname = props.name_of(prop)
+    ref []char8 sname = #format("var() substitution in `", pname, "`")
+    i32 src = e^.sources^.add(sname, text, diag.SourceKind.Generated, -1, 0)
+    #delete(sname)
+    syntax.Stylesheet sheet = syntax.tokenize(e^.sources, src, nil)
+    diag.List scratch
+    values.Ctx ctx = values_ctx(e, -1)
+    ctx.substituted = true
+    values.DeclResult r = values.parse_value(&sheet, prop, sheet.values, sp.span, sp.important, &e^.vals, &scratch, ctx)
+    if r.count == 0:
+        []const char8 code = "CSS0703"
+        ref []char8 why
+        if #len(scratch.items) > 0:
+            code = scratch.items[0].code
+            []const char8 wm = scratch.items[0].message
+            why = strings.clone(wm)
+        ref []char8 snip = syntax.snippet(text, 60)
+        ref []char8 m = #format("after `var()` substitution, `", pname, ": ", snip, "` is invalid: ", why)
+        report_once(e, code, sp.span, m)
+        #delete(m)
+        #delete(snip)
+        #delete(why)
+        return SubstResult(0, -1)
+    return SubstResult(r.begin, r.count)

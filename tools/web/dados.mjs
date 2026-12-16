@@ -235,18 +235,7 @@ export class Session {
             settle: () => this.settle(),
             channels: () => this.channels(),
             fail: (label, code) => this.fail(label, code),
-            decode: (bytes) => decodeUtf8(bytes),
         });
-    }
-
-    // STOP: the running context; a script on a worker reads its VM's word.
-    get current() {
-        return this.running;
-    }
-
-    set current(c) {
-        this.running = c;
-        this.stop?.enter(c);
     }
 
     attach(instance, memory) {
@@ -265,13 +254,15 @@ export class Session {
     }
 
     /** The context whose VM is running: what a script's `print` and its
-     * calls of Dado reach, and whose counters an inline site raises. */
+     * calls of Dado reach, whose counters an inline site raises, and whose
+     * word a script on a worker reads (STOP). */
     get current() {
         return this.running;
     }
 
     set current(c) {
         this.running = c;
+        this.stop?.enter(c);
         if (typeof this.registry.__dados_vm === "function") {
             const cx = c === 0 ? undefined : this.contexts.get(c);
             this.registry.__dados_vm(cx === undefined ? null : cx.counters);

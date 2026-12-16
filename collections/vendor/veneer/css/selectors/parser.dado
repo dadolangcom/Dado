@@ -1,0 +1,1253 @@
+// The selector parser: Selectors 4 §16 (grammar) over css/syntax's tokens,
+// with the subset gate (SUBSET.md rule 6) and diagnostics CSS0501..CSS0512.
+//
+// A selector list with any invalid or out-of-subset selector is invalid as
+// a whole (rule 6, and Selectors 4 §3.4 "invalid selector"), and nothing of
+// it is kept, except inside the forgiving lists of `:is()` and `:where()`
+// (§4.2, §4.4), where a bad argument is dropped alone. Every complex
+// selector of a rejected list gets its own diagnostic for its first problem.
+//
+// Notes (CSS0509 `:visited`, CSS0510 user action, CSS0511 never matches,
+// CSS0512 `:dir(rtl)`) are held until the whole list is accepted, and
+// CSS0510 is reported once per `Parser`, so one `Parser` per stylesheet
+// dedupes it.
+package selectors
+
+import "core:strings"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import syntax "vendor:veneer/css/syntax"
+
+// A namespace prefix declared by `@namespace` (`prefix` "" for the default
+// namespace). Later declarations of a prefix win (Namespaces 3 §3).
+type NamespaceDecl:
+    []const char8 prefix
+    []const char8 uri
+
+// What a list being parsed is.
+enum i32 ListMode:
+    // A style rule's prelude: `<selector-list>`; pseudo-elements allowed.
+    Top,
+    // `:is()`, `:where()`: `<forgiving-selector-list>`.
+    Forgiving,
+    // `:not()`, `:nth-child(… of S)`, `:host()`: `<complex-real-selector-list>`.
+    Plain,
+    // `:has()`: `<relative-selector-list>`.
+    Relative
+
+// The "why:" sentence of a problem inside `:is()`/`:where()`.
+const []const char8 FORGIVING_REASON = "`:is()` and `:where()` take a forgiving selector list: an argument that is invalid or out of the subset is dropped on its own, and the rest of the rule is kept"
+
+// A note held until its selector list is accepted.
+private type PendingNote:
+    []const char8 code
+    base.Span span
+    ref []char8 message
+    []const char8 key
+
+// Settings and per-stylesheet state for parsing selectors out of one
+// stylesheet's tokens. Make one with `parser(…)` per stylesheet.
+type Parser:
+    ^Selectors store
+    ^syntax.Stylesheet sheet
+    ^diag.Sources sources
+    ^diag.List diags
+    // The stylesheet's `@namespace` declarations (may be empty). Must stay
+    // valid while the parser is used.
+    []NamespaceDecl namespaces
+    // Report nothing (e.g. for `@supports selector()`).
+    bool quiet
+    // CSS0510 has been reported for this stylesheet.
+    bool user_action_noted
+    // The user-agent stylesheet is being parsed: UA-only pseudo-classes
+    // (`:-internal-list-box`) are accepted. Authors get CSS0507 for them.
+    bool ua
+    // ---- state of the list being parsed ----
+    ref []PendingNote notes
+    i32 forgiving_depth
+    i32 nest_depth
+    i32 has_depth
+
+    // Parses the selector list in tokens `r` (a style rule's prelude):
+    // answers its index in the store, or -1 when the list is invalid or
+    // uses a family out of the subset (each problem reported). Notes are
+    // reported only for an accepted list.
+    i32 parse_list(^self, syntax.Range r):
+        self.clear_notes()
+        self.forgiving_depth = 0
+        self.nest_depth = 0
+        self.has_depth = 0
+        i32 l = self.list(r, ListMode.Top)
+        if l >= 0:
+            self.flush_notes()
+        else:
+            self.clear_notes()
+        return l
+
+    // Whether the tokens `r` are one complex selector that parses and is in
+    // the subset: `@supports selector(…)` (Conditional 4 §2.2). Reports
+    // nothing and keeps nothing in the store.
+    bool supports_selector(^self, syntax.Range r):
+        bool was_quiet = self.quiet
+        Marks m = self.marks()
+        self.quiet = true
+        i32 l = self.parse_list(r)
+        self.quiet = was_quiet
+        bool ok = l >= 0 && self.store^.lists[l].count == 1
+        self.rollback(m)
+        return ok
+
+    // ---- notes ----
+
+    private void clear_notes(^self):
+        for i in 0..<#len(self.notes):
+            #delete(self.notes[i].message)
+        #truncate(self.notes, 0)
+
+    private void truncate_notes(^self, i32 n):
+        for i in n..<i32(#len(self.notes)):
+            #delete(self.notes[i].message)
+        #truncate(self.notes, n)
+
+    private void flush_notes(^self):
+        for i in 0..<#len(self.notes):
+            PendingNote pn = self.notes[i]
+            []const char8 m = pn.message
+            if !self.quiet && self.diags != nil:
+                diag.report_code(self.diags, pn.code, pn.span, m, "", pn.key, "")
+            if !self.quiet && strings.compare(pn.code, "CSS0510") == 0:
+                self.user_action_noted = true
+        self.clear_notes()
+
+    private void note(^self, []const char8 code, base.Span span, ref []char8 message, []const char8 key = ""):
+        PendingNote pn
+        pn.code = code
+        pn.span = span
+        pn.message = message
+        pn.key = key
+        self.notes = #append(self.notes, pn)
+
+    private bool user_action_pending(^self):
+        if self.user_action_noted:
+            return true
+        for i in 0..<#len(self.notes):
+            if strings.compare(self.notes[i].code, "CSS0510") == 0:
+                return true
+        return false
+
+    // ---- reporting ----
+
+    // Reports a problem that makes the selector invalid or out.
+    private void problem(^self, []const char8 code, base.Span span, []const char8 message, []const char8 key = "", []const char8 extra = ""):
+        if self.quiet || self.diags == nil:
+            return
+        []const char8 reason = FORGIVING_REASON if self.forgiving_depth > 0 else ""
+        diag.report_code(self.diags, code, span, message, reason, key, extra)
+
+    // CSS0501 with a message.
+    private void invalid(^self, base.Span span, ref []char8 message):
+        []const char8 m = message
+        self.problem("CSS0501", span, m)
+        #delete(message)
+
+    // ---- tokens ----
+
+    private syntax.TokenKind kd(^self, i32 i, i32 end):
+        if i >= end:
+            return syntax.TokenKind.Eof
+        return self.sheet^.tokens[i].kind
+
+    private bool delim(^self, i32 i, i32 end, char8 c):
+        return i < end && self.sheet^.is_delim(i, i32(c))
+
+    private base.Span tspan(^self, i32 i):
+        return self.sheet^.at(i).span
+
+    private base.Span tspans(^self, i32 a, i32 b):
+        if b <= a:
+            return self.tspan(a)
+        return base.join(self.tspan(a), self.tspan(b - 1))
+
+    // The source text of span `sp`.
+    private []const char8 raw(^self, base.Span sp):
+        []const char8 t = self.sources^.text(sp.source)
+        if sp.begin < 0 || sp.end > i32(#len(t)) || sp.end < sp.begin:
+            return t[0..<0]
+        return t[sp.begin..<sp.end]
+
+    // The source text of the component value at token `i`, shortened.
+    private ref []char8 show(^self, i32 i, i32 end):
+        if i >= end:
+            return strings.clone("the end of the selector")
+        i32 j = self.sheet^.next_cv(i, end)
+        ref []char8 s = syntax.snippet(self.raw(self.tspans(i, j)), 30)
+        []const char8 v = s
+        ref []char8 out = #format("`", v, "`")
+        #delete(s)
+        return out
+
+    private []const char8 ttext(^self, i32 i):
+        return self.sheet^.text(i)
+
+    // ---- store marks ----
+
+    private Marks marks(^self):
+        ^Selectors s = self.store
+        return Marks(i32(#len(s^.lists)), i32(#len(s^.complexes)), i32(#len(s^.compounds)), i32(#len(s^.simples)), i32(#len(s^.ranges)), i32(#len(s^.pool)))
+
+    private void rollback(^self, Marks m):
+        #truncate(self.store^.lists, m.lists)
+        #truncate(self.store^.complexes, m.complexes)
+        #truncate(self.store^.compounds, m.compounds)
+        #truncate(self.store^.simples, m.simples)
+        #truncate(self.store^.ranges, m.ranges)
+        #truncate(self.store^.pool, m.pool)
+
+    // ---- lists ----
+
+    // Parses a selector list in mode `mode`; answers the list index or -1.
+    private i32 list(^self, syntax.Range r, ListMode mode):
+        Marks start = self.marks()
+        ref []syntax.Range groups = self.sheet^.split_commas(r)
+        defer #delete(groups)
+        ref []Complex kept
+        defer #delete(kept)
+        bool bad = false
+        i32 n = i32(#len(groups))
+        for gi in 0..<n:
+            syntax.Range g = self.sheet^.trim(groups[gi])
+            if g.end <= g.begin:
+                if mode == ListMode.Forgiving:
+                    continue
+                bad = true
+                self.empty_item(r, groups, gi, mode)
+                continue
+            Marks m = self.marks()
+            i32 nm = i32(#len(self.notes))
+            if mode == ListMode.Forgiving:
+                self.forgiving_depth += 1
+            ComplexResult c = self.complex(g, mode)
+            if mode == ListMode.Forgiving:
+                self.forgiving_depth -= 1
+            if c.ok:
+                kept = #append(kept, c.complex)
+            else:
+                self.truncate_notes(nm)
+                self.rollback(m)
+                if mode != ListMode.Forgiving:
+                    bad = true
+        if bad:
+            self.rollback(start)
+            return -1
+        SelectorList sl
+        sl.first = i32(#len(self.store^.complexes))
+        sl.count = i32(#len(kept))
+        sl.span = self.sheet^.span_of(self.sheet^.trim(r))
+        for c in kept:
+            self.store^.complexes = #append(self.store^.complexes, c)
+        self.store^.lists = #append(self.store^.lists, sl)
+        return i32(#len(self.store^.lists)) - 1
+
+    // Reports an empty item of a list.
+    private void empty_item(^self, syntax.Range r, []syntax.Range groups, i32 gi, ListMode mode):
+        i32 n = i32(#len(groups))
+        if n == 1:
+            base.Span sp = self.sheet^.span_of(r)
+            if mode == ListMode.Top:
+                self.invalid(sp, strings.clone("a style rule needs a selector before its `{`"))
+            else:
+                self.invalid(sp, strings.clone("this pseudo-class needs at least one selector inside its parentheses"))
+            return
+        // The comma after (or, for the last item, before) the empty item.
+        i32 comma = groups[gi].end if gi + 1 < n else groups[gi].begin - 1
+        if comma < 0:
+            comma = groups[gi].begin
+        base.Span sp = self.tspan(comma)
+        if gi + 1 == n:
+            self.invalid(sp, strings.clone("a selector list cannot end with `,`: remove the last comma"))
+        else:
+            self.invalid(sp, strings.clone("empty item in the selector list: remove the extra `,`"))
+
+    // ---- complex selectors ----
+
+    // Reads a combinator at `j` (no whitespace skipping): answers the
+    // combinator, the index past it, and whether one was there. `||` is
+    // answered as `found` with `column` set.
+    private CombinatorRead combinator_at(^self, i32 j, i32 end):
+        if self.delim(j, end, '>'):
+            return CombinatorRead(Combinator.Child, j + 1, true, false)
+        if self.delim(j, end, '+'):
+            return CombinatorRead(Combinator.NextSibling, j + 1, true, false)
+        if self.delim(j, end, '~'):
+            return CombinatorRead(Combinator.SubsequentSibling, j + 1, true, false)
+        if self.delim(j, end, '|') && self.delim(j + 1, end, '|'):
+            return CombinatorRead(Combinator.Descendant, j + 2, true, true)
+        return CombinatorRead(Combinator.Descendant, j, false, false)
+
+    private ComplexResult complex(^self, syntax.Range r, ListMode mode):
+        ComplexResult res
+        res.ok = false
+        i32 end = r.end
+        i32 i = self.sheet^.skip_ws(r.begin, end)
+        ref []Compound comps
+        defer #delete(comps)
+        ref []Simple sims
+        defer #delete(sims)
+        Combinator comb = Combinator.None
+        i32 comb_at = -1
+        Specificity spec = Specificity(0)
+        PseudoElement pe = PseudoElement.None
+        bool never = false
+        if mode == ListMode.Relative:
+            comb = Combinator.Descendant
+            CombinatorRead cr = self.combinator_at(i, end)
+            if cr.found:
+                if cr.column:
+                    self.problem("CSS0505", self.tspans(i, cr.next), "the column combinator `||` is not in the subset")
+                    return res
+                comb = cr.comb
+                comb_at = i
+                i = self.sheet^.skip_ws(cr.next, end)
+        for true:
+            CompoundResult cp = self.compound(i, end, mode, comb_at, &sims)
+            if !cp.ok:
+                return res
+            Compound c
+            c.combinator = comb
+            c.first_simple = cp.first
+            c.simple_count = cp.count
+            c.span = self.tspans(i, cp.next)
+            comps = #append(comps, c)
+            spec = spec_add(spec, cp.spec)
+            never = never || cp.never
+            if cp.element != PseudoElement.None:
+                pe = cp.element
+            i = cp.next
+            i32 j = self.sheet^.skip_ws(i, end)
+            if j >= end:
+                break
+            CombinatorRead cr = self.combinator_at(j, end)
+            if cr.column:
+                self.problem("CSS0505", self.tspans(j, cr.next), "the column combinator `||` is not in the subset")
+                return res
+            if !cr.found && j == i:
+                ref []char8 what = self.show(j, end)
+                []const char8 w = what
+                self.invalid(self.tspan(j), #format("unexpected ", w, " in the selector"))
+                #delete(what)
+                return res
+            if pe != PseudoElement.None:
+                ref []char8 pname = strings.clone(self.raw(self.store_simple_span(&sims, PseudoElement.None)))
+                []const char8 pn = pname
+                self.invalid(self.tspan(j), #format("a pseudo-element ends its selector: nothing can follow `", pn, "` but user-action pseudo-classes (`:hover`, …)"))
+                #delete(pname)
+                return res
+            comb = cr.comb if cr.found else Combinator.Descendant
+            comb_at = j if cr.found else -1
+            i = self.sheet^.skip_ws(cr.next, end)
+            if i >= end:
+                ref []char8 cs = strings.clone(self.raw(self.tspan(j)))
+                []const char8 cv = cs
+                self.invalid(self.tspan(j), #format("`", cv, "` must be followed by a compound selector"))
+                #delete(cs)
+                return res
+        // Commit: simples (already contiguous per compound in `sims`), then compounds.
+        i32 base_simple = i32(#len(self.store^.simples))
+        for s in sims:
+            self.store^.simples = #append(self.store^.simples, s)
+        res.complex.first_compound = i32(#len(self.store^.compounds))
+        for c in comps:
+            Compound cc = c
+            cc.first_simple += base_simple
+            self.store^.compounds = #append(self.store^.compounds, cc)
+        res.complex.compound_count = i32(#len(comps))
+        res.complex.span = self.sheet^.span_of(r)
+        res.complex.specificity = spec
+        res.complex.element = pe
+        res.complex.relative = mode == ListMode.Relative
+        res.complex.never = never
+        res.ok = true
+        return res
+
+    // The span of the last pseudo-element simple in `sims` (for messages).
+    private base.Span store_simple_span(^self, ^ref []Simple sims, PseudoElement unused):
+        _ = unused
+        i32 n = i32(#len(sims^))
+        for k in 0..<n:
+            Simple s = sims^[n - 1 - k]
+            if s.kind == SimpleKind.PseudoElement:
+                return s.span
+        return base.NO_SPAN
+
+    // ---- compound selectors ----
+
+    // Parses the compound selector at `i`. Its simples are appended to
+    // `sims` (the complex's local buffer); `first` is relative to it.
+    private CompoundResult compound(^self, i32 start, i32 end, ListMode mode, i32 comb_at, ^ref []Simple sims):
+        CompoundResult res
+        res.ok = false
+        res.first = i32(#len(sims^))
+        i32 i = start
+        bool has_type = false
+        bool after_pe = false
+        PseudoElement pe = PseudoElement.None
+        Specificity spec = Specificity(0)
+        // A type or universal selector, with its namespace prefix.
+        TypeRead tr = self.type_selector(i, end)
+        if tr.failed:
+            return res
+        if tr.found:
+            sims^ = #append(sims^, tr.simple)
+            has_type = true
+            if tr.simple.kind == SimpleKind.Type:
+                spec = spec_add(spec, specificity(0, 0, 1))
+            i = tr.next
+        for i < end:
+            syntax.TokenKind k = self.kd(i, end)
+            if k == syntax.TokenKind.Whitespace:
+                break
+            if self.delim(i, end, '>') || self.delim(i, end, '+') || self.delim(i, end, '~'):
+                break
+            if self.delim(i, end, '|') && self.delim(i + 1, end, '|'):
+                break
+            if after_pe && k != syntax.TokenKind.Colon:
+                if true:
+                    ref []char8 what = self.show(i, end)
+                    []const char8 w = what
+                    self.invalid(self.tspan(i), #format("only user-action pseudo-classes (`:hover`, `:focus`, …) may follow a pseudo-element in its compound, not ", w))
+                    #delete(what)
+                    return res
+            SimpleRead sr
+            if k == syntax.TokenKind.Hash:
+                sr = self.id_selector(i, end)
+            else if self.delim(i, end, '.'):
+                sr = self.class_selector(i, end)
+            else if k == syntax.TokenKind.LBracket:
+                sr = self.attribute_selector(i, end)
+            else if k == syntax.TokenKind.Colon && self.kd(i + 1, end) == syntax.TokenKind.Colon:
+                sr = self.pseudo_element(i, end, pe)
+            else if k == syntax.TokenKind.Colon:
+                sr = self.pseudo_class(i, end, after_pe)
+            else if self.delim(i, end, '&'):
+                self.problem("CSS0506", self.tspan(i), "the nesting selector `&` is not in the subset (CSS Nesting is out for now)")
+                return res
+            else if k == syntax.TokenKind.Ident || self.delim(i, end, '*') || self.delim(i, end, '|'):
+                ref []char8 what = self.show(i, end)
+                []const char8 w = what
+                self.invalid(self.tspan(i), #format("a type selector must come first in its compound selector: ", w, " comes after other simple selectors (write it first, e.g. `div.note` and not `.note div` without the space)"))
+                #delete(what)
+                return res
+            else:
+                self.unexpected(i, end, comb_at)
+                return res
+            if !sr.ok:
+                return res
+            sims^ = #append(sims^, sr.simple)
+            spec = spec_add(spec, sr.spec)
+            if sr.simple.never:
+                res.never = true
+            if sr.simple.kind == SimpleKind.PseudoElement:
+                after_pe = true
+                pe = sr.simple.element
+            i = sr.next
+        if i == start:
+            self.unexpected(i, end, comb_at)
+            return res
+        // A default namespace constrains a compound without a type selector
+        // (Selectors 4 §6.1); not inside logical pseudo-classes.
+        if !has_type && self.nest_depth == 0:
+            DefaultNs d = self.default_namespace()
+            if d.declared:
+                Simple u
+                u.kind = SimpleKind.Universal
+                u.span = base.Span(self.sheet^.source, self.tspan(start).begin, self.tspan(start).begin)
+                u.ns = d.ns
+                u.list = -1
+                sims^ = #append(sims^, u)
+        res.ok = true
+        res.count = i32(#len(sims^)) - res.first
+        res.next = i
+        res.spec = spec
+        res.element = pe
+        return res
+
+    // Reports what was found where a compound selector should start.
+    private void unexpected(^self, i32 i, i32 end, i32 comb_at):
+        ref []char8 what = self.show(i, end)
+        []const char8 w = what
+        if comb_at >= 0:
+            ref []char8 cs = strings.clone(self.raw(self.tspan(comb_at)))
+            []const char8 c = cs
+            self.invalid(self.tspan(i if i < end else comb_at), #format("`", c, "` must be followed by a compound selector, not ", w))
+            #delete(cs)
+        else if self.delim(i, end, '>') || self.delim(i, end, '+') || self.delim(i, end, '~'):
+            self.invalid(self.tspan(i), #format("a selector cannot start with the combinator ", w, " (only the arguments of `:has()` are relative)"))
+        else:
+            self.invalid(self.tspan(i), #format("unexpected ", w, " in the selector"))
+        #delete(what)
+
+    // ---- namespaces ----
+
+    // The namespace declared for `prefix` (the last declaration wins).
+    private NsLookup lookup_namespace(^self, []const char8 prefix):
+        NsLookup r
+        r.found = false
+        for d in self.namespaces:
+            if d.prefix == prefix:
+                r.found = true
+                r.ns = ns_of_uri(d.uri)
+        return r
+
+    private DefaultNs default_namespace(^self):
+        NsLookup l = self.lookup_namespace("")
+        return DefaultNs(l.found, l.ns)
+
+    // Reports CSS0508 for the prefix token `p`.
+    private void undeclared(^self, i32 p):
+        []const char8 name = self.ttext(p)
+        []const char8 uri = well_known_uri(name)
+        ref []char8 help
+        if #len(uri) > 0:
+            help = #format("declare it at the top of the stylesheet: `@namespace ", name, " url(", uri, ");`")
+        else:
+            help = #format("declare it at the top of the stylesheet: `@namespace ", name, " url(…);` with the namespace's URI")
+        ref []char8 msg = #format("the namespace prefix `", name, "` is not declared by an `@namespace` rule")
+        []const char8 m = msg
+        []const char8 h = help
+        self.problem("CSS0508", self.tspan(p), m, "", h)
+        #delete(msg)
+        #delete(help)
+
+    // ---- type and universal selectors ----
+
+    // `[ident|*]? '|'`-prefixed or bare `ident` / `*` at `i`.
+    private TypeRead type_selector(^self, i32 i, i32 end):
+        TypeRead r
+        r.found = false
+        r.failed = false
+        r.next = i
+        // The namespace prefix: `p|`, `*|` or `|`, where `|` is followed
+        // directly by an ident or `*` (else it is not a prefix).
+        i32 name_at = i
+        bool prefixed = false
+        NsMatch ns = NsMatch.Any
+        bool name_follows_bar = false
+        if self.kd(i, end) == syntax.TokenKind.Ident || self.delim(i, end, '*'):
+            if self.delim(i + 1, end, '|') && (self.kd(i + 2, end) == syntax.TokenKind.Ident || self.delim(i + 2, end, '*')):
+                name_follows_bar = true
+            if name_follows_bar:
+                prefixed = true
+                name_at = i + 2
+                if self.delim(i, end, '*'):
+                    ns = NsMatch.Any
+                else:
+                    NsLookup l = self.lookup_namespace(self.ttext(i))
+                    if !l.found:
+                        self.undeclared(i)
+                        r.failed = true
+                        return r
+                    ns = l.ns
+        else if self.delim(i, end, '|') && (self.kd(i + 1, end) == syntax.TokenKind.Ident || self.delim(i + 1, end, '*')):
+            prefixed = true
+            name_at = i + 1
+            ns = NsMatch.NoNamespace
+        if !prefixed:
+            if self.kd(i, end) != syntax.TokenKind.Ident && !self.delim(i, end, '*'):
+                return r
+            DefaultNs d = self.default_namespace()
+            ns = d.ns if d.declared else NsMatch.Any
+        Simple s
+        s.list = -1
+        s.ns = ns
+        s.span = self.tspans(i, name_at + 1)
+        if self.delim(name_at, end, '*'):
+            s.kind = SimpleKind.Universal
+        else:
+            s.kind = SimpleKind.Type
+            []const char8 name = self.ttext(name_at)
+            s.text = self.store^.intern(name)
+            s.text_len = i32(#len(name))
+            s.lower = self.store^.intern_lower(name)
+            s.lower_len = s.text_len
+        if ns == NsMatch.Never:
+            s.never = true
+        r.simple = s
+        r.found = true
+        r.next = name_at + 1
+        return r
+
+    // ---- id, class ----
+
+    private SimpleRead id_selector(^self, i32 i, i32 end):
+        SimpleRead r
+        r.ok = false
+        syntax.Token t = self.sheet^.tokens[i]
+        if !t.id:
+            ref []char8 what = self.show(i, end)
+            []const char8 w = what
+            self.invalid(t.span, #format(w, " is not an id selector: after `#` comes an identifier, which cannot start with a digit (escape it: `#\\31 23` for id \"123\")"))
+            #delete(what)
+            return r
+        []const char8 name = self.ttext(i)
+        r.simple.kind = SimpleKind.Id
+        r.simple.span = t.span
+        r.simple.text = self.store^.intern(name)
+        r.simple.text_len = i32(#len(name))
+        r.simple.list = -1
+        r.spec = specificity(1, 0, 0)
+        r.next = i + 1
+        r.ok = true
+        return r
+
+    private SimpleRead class_selector(^self, i32 i, i32 end):
+        SimpleRead r
+        r.ok = false
+        if self.kd(i + 1, end) != syntax.TokenKind.Ident:
+            ref []char8 what = self.show(i + 1, end)
+            []const char8 w = what
+            self.invalid(self.tspan(i), #format("`.` must be followed directly by a class name (an identifier), not ", w))
+            #delete(what)
+            return r
+        []const char8 name = self.ttext(i + 1)
+        r.simple.kind = SimpleKind.Class
+        r.simple.span = self.tspans(i, i + 2)
+        r.simple.text = self.store^.intern(name)
+        r.simple.text_len = i32(#len(name))
+        r.simple.list = -1
+        r.spec = specificity(0, 1, 0)
+        r.next = i + 2
+        r.ok = true
+        return r
+
+    // ---- attribute selectors ----
+
+    private SimpleRead attribute_selector(^self, i32 i, i32 end):
+        SimpleRead r
+        r.ok = false
+        syntax.Token open = self.sheet^.tokens[i]
+        if open.match < 0 || open.match >= end:
+            self.invalid(open.span, strings.clone("this `[` is never closed"))
+            return r
+        i32 close = open.match
+        base.Span whole = self.tspans(i, close + 1)
+        i32 j = self.sheet^.skip_ws(i + 1, close)
+        Simple s
+        s.kind = SimpleKind.Attribute
+        s.span = whole
+        s.list = -1
+        s.ns = NsMatch.NoNamespace
+        // The name, with its namespace prefix.
+        i32 name_at = -1
+        if self.kd(j, close) == syntax.TokenKind.Ident && self.delim(j + 1, close, '|') && self.kd(j + 2, close) == syntax.TokenKind.Ident:
+            NsLookup l = self.lookup_namespace(self.ttext(j))
+            if !l.found:
+                self.undeclared(j)
+                return r
+            s.ns = l.ns
+            name_at = j + 2
+        else if self.delim(j, close, '*') && self.delim(j + 1, close, '|') && self.kd(j + 2, close) == syntax.TokenKind.Ident:
+            s.ns = NsMatch.Any
+            name_at = j + 2
+        else if self.delim(j, close, '|') && self.kd(j + 1, close) == syntax.TokenKind.Ident:
+            s.ns = NsMatch.NoNamespace
+            name_at = j + 1
+        else if self.kd(j, close) == syntax.TokenKind.Ident:
+            name_at = j
+        else:
+            ref []char8 what = self.show(j, close)
+            []const char8 w = what
+            self.invalid(whole, #format("`[` must be followed by an attribute name, not ", w))
+            #delete(what)
+            return r
+        []const char8 name = self.ttext(name_at)
+        s.text = self.store^.intern(name)
+        s.text_len = i32(#len(name))
+        s.lower = self.store^.intern_lower(name)
+        s.lower_len = s.text_len
+        if s.ns == NsMatch.Never:
+            s.never = true
+        j = self.sheet^.skip_ws(name_at + 1, close)
+        if j >= close:
+            s.op = AttrOp.Exists
+        else:
+            // The matcher.
+            i32 after = -1
+            if self.delim(j, close, '='):
+                s.op = AttrOp.Equals
+                after = j + 1
+            else if self.delim(j + 1, close, '='):
+                after = j + 2
+                if self.delim(j, close, '~'):
+                    s.op = AttrOp.Includes
+                else if self.delim(j, close, '|'):
+                    s.op = AttrOp.DashMatch
+                else if self.delim(j, close, '^'):
+                    s.op = AttrOp.Prefix
+                else if self.delim(j, close, '$'):
+                    s.op = AttrOp.Suffix
+                else if self.delim(j, close, '*'):
+                    s.op = AttrOp.Substring
+                else:
+                    after = -1
+            if after < 0:
+                ref []char8 what = self.show(j, close)
+                []const char8 w = what
+                self.invalid(self.tspan(j), #format("expected `=`, `~=`, `|=`, `^=`, `$=`, `*=` or `]` after the attribute name, found ", w))
+                #delete(what)
+                return r
+            j = self.sheet^.skip_ws(after, close)
+            syntax.TokenKind vk = self.kd(j, close)
+            if vk != syntax.TokenKind.Ident && vk != syntax.TokenKind.String:
+                ref []char8 what = self.show(j, close)
+                []const char8 w = what
+                base.Span at = self.tspan(j) if j < close else self.tspan(after - 1)
+                self.invalid(at, #format("the attribute value must be an identifier or a quoted string, not ", w, " (quote it: `[a=\"…\"]`)"))
+                #delete(what)
+                return r
+            []const char8 value = self.ttext(j)
+            s.value = self.store^.intern(value)
+            s.value_len = i32(#len(value))
+            j = self.sheet^.skip_ws(j + 1, close)
+            if j < close:
+                if self.kd(j, close) == syntax.TokenKind.Ident && (self.sheet^.is_ident(j, "i") || self.sheet^.is_ident(j, "s")):
+                    s.flag = AttrCase.Insensitive if self.sheet^.is_ident(j, "i") else AttrCase.Sensitive
+                    j = self.sheet^.skip_ws(j + 1, close)
+                if j < close:
+                    ref []char8 what = self.show(j, close)
+                    []const char8 w = what
+                    self.invalid(self.tspan(j), #format("unexpected ", w, " in the attribute selector: only the flag `i` or `s` may follow the value"))
+                    #delete(what)
+                    return r
+        r.simple = s
+        r.spec = specificity(0, 1, 0)
+        r.next = close + 1
+        r.ok = true
+        return r
+
+    // ---- pseudo-elements ----
+
+    // `::name` or `::name(…)` at `i` (the first colon). `prev` is the
+    // pseudo-element already in this compound, if any.
+    private SimpleRead pseudo_element(^self, i32 i, i32 end, PseudoElement prev):
+        SimpleRead r
+        r.ok = false
+        i32 n = i + 2
+        syntax.TokenKind k = self.kd(n, end)
+        if k != syntax.TokenKind.Ident && k != syntax.TokenKind.Function:
+            ref []char8 what = self.show(n, end)
+            []const char8 w = what
+            self.invalid(self.tspans(i, i + 2), #format("`::` must be followed directly by a pseudo-element name, not ", w))
+            #delete(what)
+            return r
+        bool functional = k == syntax.TokenKind.Function
+        i32 next = self.sheet^.next_cv(n, end)
+        if functional && (self.sheet^.tokens[n].match < 0 || self.sheet^.tokens[n].match >= end):
+            self.invalid(self.tspan(n), strings.clone("this `(` is never closed"))
+            return r
+        base.Span sp = self.tspans(i, next)
+        []const char8 name = self.ttext(n)
+        return self.pseudo_element_named(sp, name, functional, false, prev, next)
+
+    // The common path of `::name` and the legacy `:before` forms.
+    private SimpleRead pseudo_element_named(^self, base.Span sp, []const char8 name, bool functional, bool legacy, PseudoElement prev, i32 next):
+        SimpleRead r
+        r.ok = false
+        []const char8 written = self.raw(sp)
+        if is_vendor_name(name):
+            ref []char8 m = #format("`", written, "` is a vendor-prefixed pseudo-element")
+            []const char8 ms = m
+            self.problem("CSS0507", sp, ms)
+            #delete(m)
+            return r
+        i32 idx = find_pseudo_element(name, functional)
+        if idx < 0:
+            i32 other = find_pseudo_element(name, !functional)
+            if other >= 0:
+                if functional:
+                    self.invalid(sp, #format("`::", PSEUDO_ELEMENTS[other].name, "` takes no argument: remove the parentheses"))
+                else:
+                    self.invalid(sp, #format("`::", PSEUDO_ELEMENTS[other].name, "` needs an argument: `::", PSEUDO_ELEMENTS[other].name, "(…)`"))
+                return r
+            ref []char8 help
+            i32 pc = find_pseudo_class(name, functional, true)
+            if pc >= 0:
+                help = #format("`", PSEUDO_CLASSES[pc].name, "` is a pseudo-class: write it with one colon, `:", PSEUDO_CLASSES[pc].name, "`")
+            else:
+                ref [][]const char8 cands = pseudo_element_names()
+                []const char8 best = diag.suggest(name, cands)
+                if #len(best) > 0:
+                    help = #format("did you mean `::", best, "`?")
+                #delete(cands)
+            ref []char8 m = #format("`", written, "` is not a pseudo-element any specification defines")
+            []const char8 ms = m
+            []const char8 hs = help
+            self.problem("CSS0503", sp, ms, "", hs)
+            #delete(m)
+            #delete(help)
+            return r
+        PseudoElementInfo info = PSEUDO_ELEMENTS[idx]
+        if self.nest_depth > 0:
+            self.invalid(sp, #format("pseudo-elements are not allowed inside `:is()`, `:where()`, `:not()`, `:has()` or `:nth-child(… of S)`: `", written, "`"))
+            return r
+        if prev != PseudoElement.None:
+            if info.element == PseudoElement.Marker && (prev == PseudoElement.Before || prev == PseudoElement.After):
+                self.problem("CSS0504", sp, "`::marker` of a `::before` or `::after` (a nested pseudo-element, CSS Pseudo 4) is not in the subset", "pseudo-element")
+            else:
+                self.invalid(sp, #format("`", written, "` cannot follow another pseudo-element"))
+            return r
+        if info.element == PseudoElement.None:
+            ref []char8 m = #format("`", written, "` is not in the subset: only `::before`, `::after`, `::marker` and `::placeholder` are")
+            []const char8 ms = m
+            self.problem("CSS0504", sp, ms, info.workaround)
+            #delete(m)
+            return r
+        _ = legacy
+        r.simple.kind = SimpleKind.PseudoElement
+        r.simple.span = sp
+        r.simple.element = info.element
+        r.simple.list = -1
+        r.spec = specificity(0, 0, 1)
+        r.next = next
+        r.ok = true
+        return r
+
+    // ---- pseudo-classes ----
+
+    // `:name` or `:name(…)` at `i` (the colon). `after_pe`: a pseudo-element
+    // precedes it in the compound (only user-action pseudo-classes may).
+    private SimpleRead pseudo_class(^self, i32 i, i32 end, bool after_pe):
+        SimpleRead r
+        r.ok = false
+        i32 n = i + 1
+        syntax.TokenKind k = self.kd(n, end)
+        if k != syntax.TokenKind.Ident && k != syntax.TokenKind.Function:
+            ref []char8 what = self.show(n, end)
+            []const char8 w = what
+            self.invalid(self.tspan(i), #format("`:` must be followed directly by a pseudo-class name, not ", w))
+            #delete(what)
+            return r
+        bool functional = k == syntax.TokenKind.Function
+        if functional && (self.sheet^.tokens[n].match < 0 || self.sheet^.tokens[n].match >= end):
+            self.invalid(self.tspan(n), strings.clone("this `(` is never closed"))
+            return r
+        i32 next = self.sheet^.next_cv(n, end)
+        base.Span sp = self.tspans(i, next)
+        []const char8 name = self.ttext(n)
+        []const char8 written = self.raw(sp)
+        if self.ua && !functional && equal_ci(name, "-internal-list-box"):
+            if after_pe:
+                self.invalid(sp, #format("only user-action pseudo-classes (`:hover`, `:focus`, …) may follow a pseudo-element, not `", written, "`"))
+                return r
+            r.simple.kind = SimpleKind.PseudoClass
+            r.simple.span = sp
+            r.simple.pseudo = Pseudo.InternalListBox
+            r.simple.list = -1
+            r.spec = specificity(0, 1, 0)
+            r.next = next
+            r.ok = true
+            return r
+        if is_vendor_name(name):
+            ref []char8 m = #format("`", written, "` is a vendor-prefixed pseudo-class")
+            []const char8 ms = m
+            self.problem("CSS0507", sp, ms)
+            #delete(m)
+            return r
+        // CSS 2's one-colon pseudo-elements (Selectors 4 §16.1).
+        if !functional && (equal_ci(name, "before") || equal_ci(name, "after") || equal_ci(name, "first-line") || equal_ci(name, "first-letter")):
+            if after_pe:
+                self.invalid(sp, #format("`", written, "` cannot follow another pseudo-element"))
+                return r
+            return self.pseudo_element_named(sp, name, false, true, PseudoElement.None, next)
+        i32 idx = find_pseudo_class(name, functional)
+        if idx < 0:
+            i32 other = find_pseudo_class(name, !functional)
+            if other >= 0:
+                if functional:
+                    self.invalid(sp, #format("`:", PSEUDO_CLASSES[other].name, "` takes no argument: remove the parentheses"))
+                else:
+                    self.invalid(sp, #format("`:", PSEUDO_CLASSES[other].name, "` needs an argument: `:", PSEUDO_CLASSES[other].name, "(…)`"))
+                return r
+            ref []char8 help
+            i32 pe = find_pseudo_element(name, functional, true)
+            if pe >= 0:
+                help = #format("`", PSEUDO_ELEMENTS[pe].name, "` is a pseudo-element: write it with two colons, `::", PSEUDO_ELEMENTS[pe].name, "`")
+            else:
+                ref [][]const char8 cands = pseudo_class_names()
+                []const char8 best = diag.suggest(name, cands)
+                if #len(best) > 0:
+                    help = #format("did you mean `:", best, "`?")
+                #delete(cands)
+            ref []char8 m = #format("`", written, "` is not a pseudo-class any specification defines")
+            []const char8 ms = m
+            []const char8 hs = help
+            self.problem("CSS0502", sp, ms, "", hs)
+            #delete(m)
+            #delete(help)
+            return r
+        PseudoClassInfo info = PSEUDO_CLASSES[idx]
+        if after_pe && info.family != Family.UserAction:
+            self.invalid(sp, #format("only user-action pseudo-classes (`:hover`, `:focus`, …) may follow a pseudo-element, not `", written, "`"))
+            return r
+        if info.family == Family.Column:
+            ref []char8 m = #format("`", written, "` selects table or grid columns, which are not in the subset")
+            []const char8 ms = m
+            self.problem("CSS0505", sp, ms)
+            #delete(m)
+            return r
+        Simple s
+        s.kind = SimpleKind.PseudoClass
+        s.span = sp
+        s.pseudo = info.id
+        s.list = -1
+        Specificity spec = specificity(0, 1, 0)
+        if functional:
+            syntax.Range args = self.sheet^.contents(n)
+            ArgRead ar = self.pseudo_args(info, args, sp, written, &s)
+            if !ar.ok:
+                return r
+            spec = ar.spec
+            written = self.raw(sp)
+        // Notes.
+        if info.family == Family.Visited:
+            s.never = true
+            self.note("CSS0509", sp, #format("`", written, "` never matches: there is no browsing history"))
+        else if info.family == Family.Never:
+            s.never = true
+            self.note("CSS0511", sp, #format("`", written, "` never matches here"), never_key(info.id))
+        else if info.family == Family.UserAction:
+            if !self.user_action_pending():
+                self.note("CSS0510", sp, #format("`", written, "` matches only the state the host supplies (by default nothing is hovered, active or focused); reported once per stylesheet"))
+        if info.id == Pseudo.Dir && !s.ltr:
+            s.never = true
+        r.simple = s
+        r.spec = spec
+        r.next = next
+        r.ok = true
+        return r
+
+    // Parses the argument of a functional pseudo-class into `s`; answers
+    // the simple's specificity.
+    private ArgRead pseudo_args(^self, PseudoClassInfo info, syntax.Range args, base.Span sp, []const char8 written, ^Simple s):
+        ArgRead res
+        res.ok = false
+        res.spec = specificity(0, 1, 0)
+        syntax.Range t = self.sheet^.trim(args)
+        if info.arg == ArgKind.AnB || info.arg == ArgKind.AnBOf:
+            AnB ab = self.parse_anb(t.begin, t.end)
+            if !ab.ok:
+                ref []char8 m = #format("`", written, "`: the argument is not a valid An+B (e.g. `odd`, `even`, `3`, `2n+1`, `-n+3`)")
+                base.Span at = self.sheet^.span_of(t) if t.end > t.begin else sp
+                self.invalid(at, m)
+                return res
+            s^.a = ab.a
+            s^.b = ab.b
+            i32 j = self.sheet^.skip_ws(ab.next, t.end)
+            if j < t.end:
+                if info.arg == ArgKind.AnBOf && self.sheet^.is_ident(j, "of") && ab.next < j:
+                    syntax.Range rest = syntax.Range(j + 1, t.end)
+                    if self.sheet^.trim(rest).end <= self.sheet^.trim(rest).begin:
+                        self.invalid(self.tspan(j), strings.clone("`of` must be followed by a selector list"))
+                        return res
+                    i32 l = self.nested_list(rest, ListMode.Plain)
+                    if l < 0:
+                        return res
+                    s^.list = l
+                    res.spec = spec_add(res.spec, self.store^.list_max_specificity(l))
+                else:
+                    ref []char8 what = self.show(j, t.end)
+                    []const char8 w = what
+                    if info.arg == ArgKind.AnBOf:
+                        self.invalid(self.tspan(j), #format("unexpected ", w, " after the An+B: only `of <selector list>` may follow it"))
+                    else:
+                        self.invalid(self.tspan(j), #format("unexpected ", w, " after the An+B"))
+                    #delete(what)
+                    return res
+            res.ok = true
+            return res
+        if info.arg == ArgKind.Forgiving || info.arg == ArgKind.List || info.arg == ArgKind.Relative || info.arg == ArgKind.Compounds:
+            ListMode mode = ListMode.Plain
+            if info.arg == ArgKind.Forgiving:
+                mode = ListMode.Forgiving
+            else if info.arg == ArgKind.Relative:
+                mode = ListMode.Relative
+                if self.has_depth > 0:
+                    self.invalid(sp, strings.clone("`:has()` cannot be nested inside another `:has()`"))
+                    return res
+            if mode != ListMode.Forgiving && t.end <= t.begin:
+                self.invalid(sp, #format("`", written, "` needs at least one selector inside its parentheses"))
+                return res
+            if mode == ListMode.Relative:
+                self.has_depth += 1
+            i32 l = self.nested_list(t, mode)
+            if mode == ListMode.Relative:
+                self.has_depth -= 1
+            if l < 0:
+                return res
+            s^.list = l
+            Specificity m = self.store^.list_max_specificity(l)
+            if info.id == Pseudo.Where:
+                res.spec = Specificity(0)
+            else if info.id == Pseudo.Is || info.id == Pseudo.Not || info.id == Pseudo.Has || info.id == Pseudo.CurrentOf:
+                res.spec = m
+            else:
+                res.spec = spec_add(specificity(0, 1, 0), m)
+            res.ok = true
+            return res
+        if info.arg == ArgKind.Lang:
+            return self.lang_args(t, sp, written, s)
+        if info.arg == ArgKind.Dir:
+            if self.kd(t.begin, t.end) != syntax.TokenKind.Ident || t.end != t.begin + 1:
+                self.invalid(sp, #format("`", written, "`: `:dir()` takes one identifier, `ltr` or `rtl`"))
+                return res
+            s^.ltr = self.sheet^.is_ident(t.begin, "ltr")
+            if self.sheet^.is_ident(t.begin, "rtl"):
+                self.note("CSS0512", sp, #format("`", written, "` never matches: the writing mode is left to right"))
+            res.ok = true
+            return res
+        if info.arg == ArgKind.Idents:
+            i32 j = t.begin
+            bool any = false
+            for j < t.end:
+                syntax.TokenKind k = self.kd(j, t.end)
+                if k == syntax.TokenKind.Whitespace || k == syntax.TokenKind.Comma:
+                    j += 1
+                    continue
+                if k != syntax.TokenKind.Ident:
+                    self.invalid(sp, #format("`", written, "` takes identifiers"))
+                    return res
+                any = true
+                j += 1
+            if !any:
+                self.invalid(sp, #format("`", written, "` needs an identifier inside its parentheses"))
+                return res
+            res.ok = true
+            return res
+        self.invalid(sp, #format("`", written, "` takes no argument"))
+        return res
+
+    // A nested selector list (an argument): pseudo-elements are refused in it.
+    private i32 nested_list(^self, syntax.Range r, ListMode mode):
+        self.nest_depth += 1
+        i32 l = self.list(r, mode)
+        self.nest_depth -= 1
+        return l
+
+    // `:lang()`: one or more language ranges (idents or strings), separated
+    // by commas (Selectors 4 §7.2).
+    private ArgRead lang_args(^self, syntax.Range t, base.Span sp, []const char8 written, ^Simple s):
+        ArgRead res
+        res.ok = false
+        res.spec = specificity(0, 1, 0)
+        ref []syntax.Range groups = self.sheet^.split_commas(t)
+        defer #delete(groups)
+        ref []TextRef found
+        defer #delete(found)
+        for g in groups:
+            syntax.Range gt = self.sheet^.trim(g)
+            syntax.TokenKind k = self.kd(gt.begin, gt.end)
+            if gt.end != gt.begin + 1 || (k != syntax.TokenKind.Ident && k != syntax.TokenKind.String):
+                base.Span at = self.sheet^.span_of(gt) if gt.end > gt.begin else sp
+                self.invalid(at, #format("`", written, "`: `:lang()` takes language ranges, each an identifier or a string (`en`, `\"*-CH\"`), separated by commas"))
+                return res
+            []const char8 range = self.ttext(gt.begin)
+            found = #append(found, TextRef(self.store^.intern(range), i32(#len(range))))
+        s^.first_range = i32(#len(self.store^.ranges))
+        s^.range_count = i32(#len(found))
+        for f in found:
+            self.store^.ranges = #append(self.store^.ranges, f)
+        res.ok = true
+        return res
+
+    // ---- An+B (CSS Syntax 3 §6) ----
+
+    // Parses `<an+b>` starting at `start` (whitespace skipped): answers a,
+    // b and the index just past its last token.
+    AnB parse_anb(^self, i32 start, i32 end):
+        AnB bad = AnB(false, 0, 0, start)
+        i32 i = self.sheet^.skip_ws(start, end)
+        if i >= end:
+            return bad
+        syntax.Token t = self.sheet^.tokens[i]
+        if t.kind == syntax.TokenKind.Ident:
+            []const char8 v = self.ttext(i)
+            if equal_ci(v, "odd"):
+                return AnB(true, 2, 1, i + 1)
+            if equal_ci(v, "even"):
+                return AnB(true, 2, 0, i + 1)
+            if #len(v) > 0 && v[0] == '-':
+                return self.anb_n(v[1..<#len(v)], -1, i, end)
+            return self.anb_n(v, 1, i, end)
+        if t.kind == syntax.TokenKind.Delim && t.delim == i32('+'):
+            // `+n…`: no whitespace between `+` and the ident.
+            if self.kd(i + 1, end) != syntax.TokenKind.Ident:
+                return bad
+            []const char8 v = self.ttext(i + 1)
+            if #len(v) > 0 && v[0] == '-':
+                return bad
+            return self.anb_n(v, 1, i + 1, end)
+        if t.kind == syntax.TokenKind.Number:
+            if !t.integer:
+                return bad
+            return AnB(true, 0, to_i32(t.value), i + 1)
+        if t.kind == syntax.TokenKind.Dimension:
+            if !t.integer:
+                return bad
+            return self.anb_n(self.ttext(i), to_i32(t.value), i, end)
+        return bad
+
+    // After the coefficient `a`: `rest` is the `n…` text of the token at `i`
+    // (an ident without its `-`, or a dimension's unit).
+    private AnB anb_n(^self, []const char8 rest, i32 a, i32 i, i32 end):
+        AnB bad = AnB(false, 0, 0, i)
+        i32 n = i32(#len(rest))
+        if n == 0 || (rest[0] != 'n' && rest[0] != 'N'):
+            return bad
+        if n == 1:
+            // `n`, then an optional `<signed-integer>` or `['+'|'-'] <signless-integer>`.
+            i32 k = self.sheet^.skip_ws(i + 1, end)
+            if k < end:
+                syntax.Token t = self.sheet^.tokens[k]
+                if t.kind == syntax.TokenKind.Number && t.integer && t.sign != 0:
+                    return AnB(true, a, to_i32(t.value), k + 1)
+                if t.kind == syntax.TokenKind.Delim && (t.delim == i32('+') || t.delim == i32('-')):
+                    i32 m = self.sheet^.skip_ws(k + 1, end)
+                    if m < end:
+                        syntax.Token u = self.sheet^.tokens[m]
+                        if u.kind == syntax.TokenKind.Number && u.integer && u.sign == 0:
+                            i32 v = to_i32(u.value)
+                            return AnB(true, a, v if t.delim == i32('+') else -v, m + 1)
+                    return bad
+            return AnB(true, a, 0, i + 1)
+        if rest[1] != '-':
+            return bad
+        if n == 2:
+            // `n-`, then a `<signless-integer>`.
+            i32 k = self.sheet^.skip_ws(i + 1, end)
+            if k < end:
+                syntax.Token t = self.sheet^.tokens[k]
+                if t.kind == syntax.TokenKind.Number && t.integer && t.sign == 0:
+                    return AnB(true, a, -to_i32(t.value), k + 1)
+            return bad
+        // `n-<digits>`.
+        i64 v = 0
+        for j in 2..<n:
+            char8 c = rest[j]
+            if c < '0' || c > '9':
+                return bad
+            if v < 10000000000:
+                v = v * 10 + i64(i32(c) - 48)
+        return AnB(true, a, -to_i32(f64(v)), i + 1)
+
+// A number as an i32, saturating.
+private i32 to_i32(f64 v):
+    if v > 2147483647.0:
+        return 2147483647
+    if v < -2147483648.0:
+        return -2147483647 - 1
+    return i32(v)
+
+// A parser for one stylesheet's selectors. `namespaces` are its
+// `@namespace` declarations (nil when none); `diags` may be nil.
+Parser parser(^Selectors store, ^syntax.Stylesheet sheet, ^diag.Sources sources, ^diag.List diags, []NamespaceDecl namespaces = nil):
+    Parser p
+    p.store = store
+    p.sheet = sheet
+    p.sources = sources
+    p.diags = diags
+    p.namespaces = namespaces
+    return p
+
+// The namespace constraint of a namespace URI.
+NsMatch ns_of_uri([]const char8 uri):
+    if #len(uri) == 0:
+        return NsMatch.NoNamespace
+    if uri == "http://www.w3.org/1999/xhtml":
+        return NsMatch.Html
+    if uri == "http://www.w3.org/2000/svg":
+        return NsMatch.Svg
+    if uri == "http://www.w3.org/1998/Math/MathML":
+        return NsMatch.MathMl
+    if uri == "http://www.w3.org/1999/xlink":
+        return NsMatch.XLink
+    if uri == "http://www.w3.org/XML/1998/namespace":
+        return NsMatch.Xml
+    if uri == "http://www.w3.org/2000/xmlns/":
+        return NsMatch.Xmlns
+    return NsMatch.Never
+
+// The URI conventionally bound to a prefix (for the CSS0508 help), or "".
+private []const char8 well_known_uri([]const char8 prefix):
+    if prefix == "svg":
+        return "http://www.w3.org/2000/svg"
+    if prefix == "html" || prefix == "xhtml":
+        return "http://www.w3.org/1999/xhtml"
+    if prefix == "math" || prefix == "mathml":
+        return "http://www.w3.org/1998/Math/MathML"
+    if prefix == "xlink":
+        return "http://www.w3.org/1999/xlink"
+    return ""
+
+// The workaround key of a never-matching pseudo-class's note.
+private []const char8 never_key(Pseudo p):
+    _ = p
+    return ""
+
+// ---- small result records ----
+
+private type Marks:
+    i32 lists
+    i32 complexes
+    i32 compounds
+    i32 simples
+    i32 ranges
+    i32 pool
+
+private type CombinatorRead:
+    Combinator comb
+    i32 next
+    bool found
+    bool column
+
+private type ComplexResult:
+    bool ok
+    Complex complex
+
+private type CompoundResult:
+    bool ok
+    i32 first
+    i32 count
+    i32 next
+    Specificity spec
+    PseudoElement element
+    bool never
+
+private type TypeRead:
+    bool found
+    bool failed
+    Simple simple
+    i32 next
+
+private type SimpleRead:
+    bool ok
+    Simple simple
+    Specificity spec
+    i32 next
+
+private type ArgRead:
+    bool ok
+    Specificity spec
+
+private type NsLookup:
+    bool found
+    NsMatch ns
+
+private type DefaultNs:
+    bool declared
+    NsMatch ns
+
+// The result of parsing An+B: `next` is the index past its last token.
+type AnB:
+    bool ok
+    i32 a
+    i32 b
+    i32 next

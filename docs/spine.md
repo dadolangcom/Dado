@@ -239,6 +239,22 @@ caller wants is a separate program that reads it.
 
 <!--@ build/manifest -->
 
+## C beside Dado
+
+A program that uses a C library names it where the program is written, and the
+compiler writes the C around it; so the places a header, a `.c` file and a
+macro meet are the compiler's rules and nothing a C build file would say.
+
+<!--@ build/c -->
+
+## What `dado` decides before the compiler runs
+
+What the driver defaults, where it keeps its caches and which compiler it
+takes a name to be change whether a program builds, and what a check means,
+without a word of any of it in the source.
+
+<!--@ build/driver -->
+
 ## Shaders: DadoGL, reserved
 
 DadoGL is the shader language a later increment builds. Its spellings are

@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-dev+1eb4a2567aaf.dirty -->
-<!-- commit 1eb4a2567aaf (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:display
 
 app:display — the display server.
@@ -47,7 +47,7 @@ public surface a program may call from `ready`/`process`.
 * `(i32, i32) window_get_size()`
 * `f32 window_get_dpi_scale()`
 * `bool window_is_high_dpi()`
-* `void window_set_title(string8 title)`
+* `void window_set_title([]const char8 title)`
 * `WindowMode window_get_mode()`
 * `void window_set_mode(WindowMode mode)`
 * `void mouse_set_mode(MouseMode mode)`
@@ -62,8 +62,8 @@ public surface a program may call from `ready`/`process`.
 * `void set_cursor(i32 cursor)` — Show `cursor` (a `CURSOR_*`) over the window. **A no-op with no window…
 * `i32 clipboard_capacity()` — How many bytes `clipboard_set` will accept, not counting the terminator.
 * `@const i32 CLIPBOARD_BYTES = 1048576` — The clipboard buffer sokol is asked for, in bytes.
-* `bool clipboard_accepts(string8 text)` — Whether `clipboard_set` would take `text` whole, the window aside: it is…
-* `bool clipboard_set(string8 text)` — Put `text` on the system clipboard. **Answers whether it landed.**
+* `bool clipboard_accepts([]const char8 text)` — Whether `clipboard_set` would take `text` whole, the window aside: it is…
+* `bool clipboard_set([]const char8 text)` — Put `text` on the system clipboard. **Answers whether it landed.**
 * `cstring clipboard_get()` — Returns a `cstring`, not a `string`, matching core:os.env: a C string cannot…
 * `void request_close()` — Ask the window to close; the loop finishes the frame, runs cleanup, `run`
 * `void cancel_close()` — Cancel a close that a quit-requested event began.

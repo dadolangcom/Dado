@@ -1,0 +1,1606 @@
+package layout
+
+// Form controls (FORMS.md): control boxes are atomic
+// (`BOX_CONTROL`) and carry an island: the control's inside, laid out apart
+// from `Layout.texts`/`lines` (editor text, placeholder, button and select
+// labels, list-box and popup rows), with caret, selection and native parts.
+// Layout sees controls only through `styletree.Control` (static facts) and
+// `ControlState` (dynamic facts from the caller's `ControlSource`), so it
+// stays DOM-free.
+//
+// # Boxes and sizes
+//
+// An element with a Control record (kind other than None) generates one box
+// with `BOX_CONTROL | BOX_BFC_ROOT`: an Atomic box when it is inline-level
+// (whatever its inner display: Chrome lays `display: inline` inputs out as
+// inline-blocks), a Block box when block-level. Its children are not
+// generated, except for `<button>` (PushButton), whose content is ordinary
+// flow (or flex) content, centred in the block axis. An `auto` width is
+// always the control's intrinsic width (a block-level control does not
+// stretch, as in Chrome; auto margins still centre it). Intrinsic content
+// sizes (`control_content_width`, `control_content_height`) match Chrome 158
+// on Linux (measured with tools/oracle):
+//
+// - text field: `ceil((size − 1) × A + M)`, where A is the average character
+//   width (OS/2 xAvgCharWidth, used as Chrome does: rounded up to the next
+//   integer when its fraction is ≥ 0.5, else kept) and M the maximum
+//   character width rounded (`FontMetrics.max_char_width`); a face without a
+//   valid average uses `ceil(size × "0" advance)`. Height: the line height.
+//   A number field is no wider (its spin box takes SPIN_WIDTH of the editor).
+// - textarea: `ceil(cols × A) + TEXTAREA_SCROLLBAR` (Chrome adds a classic
+//   scrollbar's width when overflow-y is auto or scroll); height `rows ×
+//   line height`.
+// - drop-down select: `ceil(widest option label) + MENU_PAD_START +
+//   MENU_PAD_END` (an option in a group is measured with four leading
+//   spaces, as Chrome indents it); height: the font's ascent + descent
+//   + 2 × MENU_PAD_BLOCK (not the line height).
+//   With `appearance: none` the internal padding is 0.
+// - list box: the widest row (label + the option's inline padding); height
+//   display size × the first row's height (padding-block + max(line height,
+//   min-height) of the option's style).
+// - input buttons: the label's advance; height: line height.
+// - checkbox, radio: 13 × 13 (0 × 0 with `appearance: none`); range 129 × 16;
+//   progress 10em × 1em; meter 5em × 1em.
+//
+// Baselines (for `vertical-align: baseline`): text fields, input buttons and
+// drop-down selects use their (block-centred) line's; checkbox, radio,
+// range, progress and meter the bottom of their border box; textarea none
+// (the bottom margin edge); `<button>` its first line's, or the bottom of its
+// content box when it has none.
+//
+// # Islands
+//
+// After `absolutize`, `build_controls` makes one `ControlLayout` per control
+// box (in fragment order) and, for an open drop-down select, one more for
+// its popup (`Layout.popup`), placed below the select (above when the
+// initial containing block has no room below), at most POPUP_MAX_ROWS rows
+// tall. Island storage is on `#heap` (an edit re-lays out one island many
+// times): `release_controls` frees it.
+//
+// Island coordinates are absolute. Text fields and the popup scroll
+// internally (`forms.Entry.scroll_x/y`): their islands have the clamped
+// `scroll` applied (`scroll_applied`). Textarea and list box are CSS scroll
+// containers: their islands are **unscrolled** (paint draws them after
+// `paint.enter_content`, hit-testing adds the element's scroll offset to the
+// point first), and their content size goes to `add_scroll_content`.
+//
+// Island text: `texts`, `glyphs`, `text` and `lines` as in Layout, with two
+// differences: a LineFragment's `item_begin`/`item_count` index the island's
+// `texts` directly (there are no line items), and every line has at least
+// one TextFragment (possibly empty), so a line's byte range is
+// `texts[item_begin].text_begin ..< end of texts[item_begin + item_count - 1]`.
+// The editor's text is laid out first, so its byte offsets in `text` are the
+// display offsets of `ControlState.text`. A TextFragment's `box` is the
+// control's box, `line` its island line, `container` -1.
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/diag"
+import "vendor:veneer/unicode"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import lexbor "vendor:lexbor"
+
+// A control's box (Atomic or Block) carries this flag; `Box.control` is its Tree.controls index.
+const u32 BOX_CONTROL = 131072
+// The rendered legend of a fieldset (HTML §15.3.12): laid out on the fieldset's top border.
+const u32 BOX_RENDERED_LEGEND = 262144
+// A block box (a fieldset) with a rendered legend child.
+const u32 BOX_HAS_LEGEND = 524288
+
+// Chrome's native metrics (Linux, Chrome 158; see the package comment).
+// The spin box of a number field, at the inline end of its content box.
+const f32 SPIN_WIDTH = 15.0
+// What Chrome adds to a textarea's intrinsic width for its (classic) scrollbar.
+const f32 TEXTAREA_SCROLLBAR = 15.0
+// A drop-down select's internal padding: inline start, inline end (the arrow area), block.
+const f32 MENU_PAD_START = 4.0
+const f32 MENU_PAD_END = 16.0
+const f32 MENU_PAD_BLOCK = 1.0
+// Checkbox and radio size.
+const f32 CHECK_SIZE = 13.0
+// Range: default track length and height; thumb size; track thickness.
+const f32 RANGE_WIDTH = 129.0
+const f32 RANGE_HEIGHT = 16.0
+const f32 THUMB_SIZE = 16.0
+const f32 TRACK_THICKNESS = 8.0
+// The most rows a drop-down popup shows before it scrolls.
+const i32 POPUP_MAX_ROWS = 20
+// The textarea resize grip (bottom-right corner of the padding box).
+const f32 RESIZE_GRIP = 13.0
+
+// Dynamic facts of one control at layout time (from the ControlSource).
+const u16 ST_CHECKED = 1
+const u16 ST_INDETERMINATE = 2
+const u16 ST_FOCUSED = 4
+const u16 ST_OPEN = 8
+const u16 ST_HOVER = 16
+const u16 ST_ACTIVE = 32
+const u16 ST_DISABLED = 64
+const u16 ST_READONLY = 128
+// Up half hovered/pressed (with ST_ACTIVE: pressed).
+const u16 ST_SPIN_UP = 256
+const u16 ST_SPIN_DOWN = 512
+// Range thumb hovered/dragged.
+const u16 ST_THUMB = 1024
+
+type ControlState:
+    // What the island shows: display text (password masked), or "" with show_placeholder.
+    ref []char8 text
+    bool show_placeholder
+    // Caret and selection, byte offsets into `text`; caret -1: none.
+    i32 caret
+    i32 sel_begin
+    i32 sel_end
+    u16 flags
+    // Range/progress/meter position 0..1 (-1: indeterminate progress); meter level.
+    f32 position
+    u8 level
+    // Select: the shown option, the highlighted row, list-box selectedness per option.
+    i32 selected
+    i32 highlighted
+    ref []bool option_selected
+    // Internal scroll offset (clamped by layout; the clamped value is in ControlLayout.scroll).
+    base.Point scroll
+
+// Supplies ControlState for the element `dom` (a lexbor node) of control `c`.
+// veneer implements it over a forms.Store (nil store: attribute defaults).
+// Layout sets `caret`, `selected` and `highlighted` to -1 and everything
+// else to zero before the call; the source fills what it knows. `text` and
+// `option_selected` become layout's (it frees them).
+trait ControlSource:
+    void control_state(^self, lexbor.Node dom, styletree.ControlKind kind, ^ControlState out)
+
+// A ControlSource that supplies nothing (every control shows its defaults).
+type NoControlSource using ControlSource:
+    i32 unused
+
+    void control_state(^self, lexbor.Node dom, styletree.ControlKind kind, ^ControlState out):
+        pass
+
+// How a ControlSource is passed to layout: a pointer to this record, so the
+// parameter can default to nil ("attribute defaults") and layout can keep the
+// pointer in its context. (A `^ControlSource` parameter is a binder: it
+// cannot default to nil (ERR0504).) Make the trait value from
+// the implementer itself: `layout.ControlSourceRef r; r.source = my_source`.
+type ControlSourceRef:
+    ControlSource source
+
+// What paint draws natively, one per part.
+enum u8 PartKind: (Frame, CheckBox, Radio, SpinUp, SpinDown, MenuArrow, Track, TrackFill,
+                   Thumb, ProgressBar, MeterBar, PopupFrame, RowHighlight, Separator, ResizeGrip)
+
+// One native part. Rects (absolute):
+// - Frame: the border box (only with CTRL_NATIVE_FRAME); PopupFrame: the popup's box.
+// - CheckBox, Radio: the content box (only with CTRL_NATIVE).
+// - SpinUp, SpinDown: the halves of the SPIN_WIDTH strip at the content box's inline end.
+// - MenuArrow: the MENU_PAD_END strip at the content box's inline end (paint centres the chevron).
+// - Track: range: TRACK_THICKNESS tall, centred, the content box's width; progress,
+//   meter: the content box. TrackFill: the range track's part before the thumb's centre.
+// - Thumb: THUMB_SIZE square centred at the position.
+// - ProgressBar: the value's share of the content box (none when indeterminate:
+//   the Track then has ST_INDETERMINATE). MeterBar: likewise; its `state` is the
+//   meter level (0 optimum, 1 suboptimum, 2 even less good), not ST_* bits.
+// - RowHighlight: a list-box or popup row: ST_CHECKED for a selected option
+//   (with ST_FOCUSED when the control is focused), ST_HOVER for the highlighted one.
+// - Separator: a 1px-tall line across a separator row's middle.
+// - ResizeGrip: RESIZE_GRIP square at the padding box's bottom-right corner.
+type Part:
+    PartKind kind
+    base.Rect rect
+    // ST_* relevant to the part.
+    u16 state
+
+// One control's laid-out inside (an island: not in Layout.texts/lines).
+type ControlLayout:
+    // styletree.Tree.controls index (-1: an unused popup slot).
+    i32 control
+    // Its BoxFragment (border box), or -1 for the popup.
+    i32 fragment
+    // ControlState.flags at layout time.
+    u16 flags
+    // The editor / list viewport (absolute): content is clipped to it. Text
+    // fields: the content box (less the spin box); textarea, list box: the
+    // padding box (the scrollport); select: the label area; range: the content
+    // box; the popup: its box inside the 1px border.
+    base.Rect viewport
+    // Scroll offset (clamped) and the content's full size (scroll range).
+    // For textarea and list box the size is measured from the padding box's
+    // top-left corner, padding included (what add_scroll_content takes).
+    base.Point scroll
+    base.Size content_size
+    // Text: see the package comment.
+    ref []TextFragment texts
+    ref []text.Glyph glyphs
+    ref []char8 text
+    ref []LineFragment lines
+    // Rows (list box, popup): rect and option index (into the Control's options).
+    ref []base.Rect row_rects
+    ref []i32 row_options
+    // Caret rect (absolute, w = 1) when ControlState.caret >= 0; `has_caret`:
+    // the caret is drawn (a caret and no range selection). Selection rects.
+    bool has_caret
+    base.Rect caret
+    ref []base.Rect selection
+    ref []Part parts
+    // The style the island's text uses (the control's, or ::placeholder's).
+    i32 text_style
+    // The control's kind.
+    styletree.ControlKind kind
+    // The control's content box (absolute; the popup: its inner box).
+    base.Rect content
+    // The island shows the placeholder: offsets then refer to an empty value.
+    bool placeholder
+    // Where the caret of an empty value goes (shown while the placeholder is).
+    base.Rect empty_caret
+    // Coordinates have `scroll` applied (text fields, popup); false for the
+    // CSS scroll containers (textarea, list box): unscrolled.
+    bool scroll_applied
+    // Input button: the label's advance at layout time (relayout_control compares).
+    f32 label_width
+
+// ---------------------------------------------------------------------
+// Box generation hooks (boxgen.dado)
+
+// Whether styletree node `node` generates a control box: it has a Control of a kind other than None.
+bool is_control_node(^Ctx c, i32 node):
+    i32 k = c.tree.nodes[node].control
+    if k < 0 || k >= i32(#len(c.tree.controls)):
+        return false
+    return c.tree.controls[k].kind != styletree.ControlKind.None
+
+// Whether styletree node `node` is a rendered legend (CTRL_RENDERED_LEGEND on its Control).
+bool is_rendered_legend_node(^Ctx c, i32 node):
+    i32 k = c.tree.nodes[node].control
+    if k < 0 || k >= i32(#len(c.tree.controls)):
+        return false
+    return (c.tree.controls[k].flags & styletree.CTRL_RENDERED_LEGEND) != 0
+
+// Makes box `b` the control box of `node`; answers whether its children are
+// generated (flow content: `<button>`).
+bool mark_control(^Ctx c, i32 b, i32 node):
+    c.out.boxes[b].flags |= BOX_CONTROL | BOX_BFC_ROOT
+    c.out.boxes[b].control = c.tree.nodes[node].control
+    return control_has_flow(c, b)
+
+// Whether control box `box` lays its children out as flow content
+// (`<button>`) rather than as an island.
+bool control_has_flow(^Ctx c, i32 box):
+    i32 k = c.out.boxes[box].control
+    if k < 0:
+        return false
+    return c.tree.controls[k].kind == styletree.ControlKind.PushButton
+
+// Whether `box` is a control box whose inside is an island (no child boxes).
+bool is_island_box(^Ctx c, i32 box):
+    return (c.out.boxes[box].flags & BOX_CONTROL) != 0 && !control_has_flow(c, box)
+
+// ---------------------------------------------------------------------
+// Intrinsic sizes
+
+// Rounds up to a whole px (with a little slack for float error).
+private f32 ceil_px(f32 v):
+    f32 t = f32(i32(v))
+    if t < v - 0.01:
+        return t + 1.0
+    return t
+
+private f32 round_px(f32 v):
+    if v < 0.0:
+        return -f32(i32(-v + 0.5))
+    return f32(i32(v + 0.5))
+
+private bool is_text_kind(styletree.ControlKind k):
+    return k == styletree.ControlKind.TextField || k == styletree.ControlKind.Password || k == styletree.ControlKind.Number
+
+// floor(v + 0.5): Chrome's pixel snapping of a centring offset (-1.5 -> -1).
+private f32 round_half_up(f32 v):
+    f32 t = v + 0.5
+    f32 f = f32(i32(t))
+    if f > t:
+        f -= 1.0
+    return f
+
+// The line-height of a single-line text field's editor (Chrome's inner
+// editor, TextControlInnerEditorElement::CreateInnerEditorStyle): `normal`
+// (ascent + descent + line gap of `text_style`'s font) when the field's
+// font-size is at least its line-height, or its `height` is a percentage or
+// calc(), or a fixed length (the specified value, whatever box-sizing)
+// greater than the line-height; otherwise the field's line-height.
+private f32 editor_line_height(^Ctx c, i32 field_style, i32 text_style):
+    computed.ComputedStyle s = st(c, field_style)
+    f32 lh = line_height(c, field_style)
+    bool normal = s.font.size >= lh
+    if s.box.height.kind == computed.SizeKind.Lp:
+        computed.LengthPercentage h = s.box.height.lp
+        if h.percent || h.calc >= 0 || h.px > lh:
+            normal = true
+    if !normal:
+        return lh
+    text.FontMetrics m = metrics(c, font_for(c, text_style, false))
+    return m.ascent + m.descent + m.line_gap
+
+// Where a single-line text field's editor line box of height `lh` starts in
+// a content box from `y` of height `h`: centred, the offset snapped half up
+// (Chrome; a 1.5 px offset is 2, -1.5 is -1).
+private f32 editor_top(f32 y, f32 h, f32 lh):
+    return y + round_half_up((h - lh) / 2.0)
+
+// Chrome's average and maximum character widths of `style`'s font
+// (LayoutTextControl::GetAvgCharWidth and the text field's max-char term):
+// (A, M, valid). Without a valid average, A is the advance of "0" and M is 0.
+private (f32 avg, f32 max, bool valid) char_widths(^Ctx c, i32 style):
+    i32 font = font_for(c, style, false)
+    text.FontMetrics m = metrics(c, font)
+    f32 avg = m.avg_char_width
+    f32 zero = m.zero_advance
+    if zero <= 0.0:
+        zero = st(c, style).font.size * 0.5
+    // Some fonts match the average to CJK full-width characters (Chrome's heuristic).
+    if avg <= 0.0 || avg > zero * 1.7:
+        return (zero, 0.0, false)
+    f32 r = round_px(avg)
+    f32 d = avg - r
+    if (d < 0.01 && d > -0.01) || r > avg:
+        avg = r
+    return (avg, round_px(m.max_char_width), true)
+
+// The advance of `s` in `style` (letter-spacing after each code point).
+private f32 text_advance(^Ctx c, i32 style, []const char8 s):
+    if #len(s) == 0:
+        return 0.0
+    i32 font = font_for(c, style, false)
+    f32 w = advance(c, font, s, shape_options(c, style, false))
+    f32 ls = letter_spacing_of(c, style)
+    if ls != 0.0:
+        w += ls * f32(unicode.grapheme_count(s))
+    return w
+
+// The label text of option `o` (a view into the tree's text).
+private []const char8 option_label(^Ctx c, styletree.ControlOption o):
+    []const char8 all = c.tree.text
+    return all[o.label_begin..<o.label_begin + o.label_len]
+
+// The input button label of control `k`: the state's text when the source gave one, else the Control's.
+private []const char8 button_label(^Ctx c, styletree.Control k, ^ControlState s):
+    if #len(s^.text) > 0:
+        []const char8 v = s^.text
+        return v
+    []const char8 all = c.tree.text
+    return all[k.label_begin..<k.label_begin + k.label_len]
+
+private []const char8 static_label(^Ctx c, styletree.Control k):
+    []const char8 all = c.tree.text
+    return all[k.label_begin..<k.label_begin + k.label_len]
+
+private bool native(styletree.Control k):
+    return (k.flags & styletree.CTRL_NATIVE) != 0
+
+// The content-box inline size of island control box `box` (min-content = max-content).
+f32 control_content_width(^Ctx c, i32 box):
+    Box b = c.out.boxes[box]
+    styletree.Control k = c.tree.controls[b.control]
+    computed.ComputedStyle s = st(c, b.style)
+    if is_text_kind(k.kind):
+        i32 n = k.size if k.size > 0 else 20
+        (f32 a, f32 m, bool valid) = char_widths(c, b.style)
+        if valid && m > 0.0:
+            return ceil_px(f32(n - 1) * a + m)
+        return ceil_px(f32(n) * a)
+    if k.kind == styletree.ControlKind.TextArea:
+        i32 n = k.size if k.size > 0 else 20
+        (f32 a, f32 _, bool _) = char_widths(c, b.style)
+        f32 w = ceil_px(f32(n) * a)
+        if s.box.overflow_y == computed.Overflow.Auto || s.box.overflow_y == computed.Overflow.Scroll:
+            w += TEXTAREA_SCROLLBAR
+        return w
+    if k.kind == styletree.ControlKind.Checkbox || k.kind == styletree.ControlKind.Radio:
+        return CHECK_SIZE if native(k) else 0.0
+    if k.kind == styletree.ControlKind.Range:
+        return RANGE_WIDTH
+    if k.kind == styletree.ControlKind.Progress:
+        return 10.0 * s.font.size
+    if k.kind == styletree.ControlKind.Meter:
+        return 5.0 * s.font.size
+    if k.kind == styletree.ControlKind.InputButton:
+        return text_advance(c, b.style, static_label(c, k))
+    if k.kind == styletree.ControlKind.SelectMenu:
+        f32 widest = 0.0
+        for j in 0..<k.option_count:
+            styletree.ControlOption o = c.tree.options[k.option_begin + j]
+            if (o.flags & (styletree.OPT_GROUP_LABEL | styletree.OPT_SEPARATOR)) != 0:
+                continue
+            i32 os = o.style if o.style >= 0 else b.style
+            f32 w = text_advance(c, os, option_label(c, o))
+            if (o.flags & styletree.OPT_IN_GROUP) != 0:
+                // Chrome measures a grouped option's text indented by four spaces.
+                w += text_advance(c, os, "    ")
+            widest = maxf(widest, w)
+        f32 w = ceil_px(widest)
+        if native(k):
+            w += MENU_PAD_START + MENU_PAD_END
+        return w
+    if k.kind == styletree.ControlKind.SelectList:
+        f32 widest = 0.0
+        for j in 0..<k.option_count:
+            styletree.ControlOption o = c.tree.options[k.option_begin + j]
+            widest = maxf(widest, row_width(c, o, b.style))
+        return widest
+    return 0.0
+
+// The content-box block size of island control box `box`.
+f32 control_content_height(^Ctx c, i32 box):
+    Box b = c.out.boxes[box]
+    styletree.Control k = c.tree.controls[b.control]
+    computed.ComputedStyle s = st(c, b.style)
+    if is_text_kind(k.kind):
+        return editor_line_height(c, b.style, b.style)
+    if k.kind == styletree.ControlKind.InputButton:
+        return line_height(c, b.style)
+    if k.kind == styletree.ControlKind.TextArea:
+        i32 rows = k.rows if k.rows > 0 else 2
+        return f32(rows) * line_height(c, b.style)
+    if k.kind == styletree.ControlKind.Checkbox || k.kind == styletree.ControlKind.Radio:
+        return CHECK_SIZE if native(k) else 0.0
+    if k.kind == styletree.ControlKind.Range:
+        return RANGE_HEIGHT
+    if k.kind == styletree.ControlKind.Progress || k.kind == styletree.ControlKind.Meter:
+        return s.font.size
+    if k.kind == styletree.ControlKind.SelectMenu:
+        if native(k):
+            // Chrome sizes a native drop-down by the font's ascent + descent:
+            // its line gap and `line-height` do not count.
+            text.FontMetrics m = metrics(c, font_for(c, b.style, false))
+            return m.ascent + m.descent + 2.0 * MENU_PAD_BLOCK
+        return line_height(c, b.style)
+    if k.kind == styletree.ControlKind.SelectList:
+        i32 rows = k.size if k.size > 1 else 4
+        f32 rh = 0.0
+        if k.option_count > 0:
+            rh = row_height(c, c.tree.options[k.option_begin], b.style)
+        else:
+            rh = default_row_height(c, b.style)
+        return f32(rows) * rh
+    return 0.0
+
+// Paddings of a row: the option's own, or Chrome's (0 2px 1px) for an optgroup label row.
+private base.Edges row_padding(^Ctx c, styletree.ControlOption o, i32 style):
+    if (o.flags & styletree.OPT_GROUP_LABEL) != 0:
+        base.Edges e = padding_of(c, style, -1.0)
+        if e.top == 0.0 && e.right == 0.0 && e.bottom == 0.0 && e.left == 0.0:
+            return base.Edges(0.0, 2.0, 1.0, 2.0)
+        return e
+    return padding_of(c, style, -1.0)
+
+// A list-box / popup row's style: the option's, else the select's.
+private i32 row_style(styletree.ControlOption o, i32 select_style):
+    return o.style if o.style >= 0 else select_style
+
+// A row's height: padding-block + max(line-height, min-height) (separators: half a line).
+private f32 row_height(^Ctx c, styletree.ControlOption o, i32 select_style):
+    i32 rs = row_style(o, select_style)
+    f32 lh = line_height(c, rs)
+    if (o.flags & styletree.OPT_SEPARATOR) != 0:
+        return round_px(lh / 2.0) + 1.0
+    base.Edges p = row_padding(c, o, rs)
+    computed.ComputedStyle s = st(c, rs)
+    f32 mh = resolve_height(c, s.box.min_height, -1.0, 0.0, false)
+    return p.top + maxf(lh, mh) + p.bottom
+
+// Without options: a row of the select's own style (Chrome: 0 2px 1px padding, min 1.2em).
+private f32 default_row_height(^Ctx c, i32 style):
+    computed.ComputedStyle s = st(c, style)
+    return maxf(line_height(c, style), 1.2 * s.font.size) + 1.0
+
+// A row's width: the label's advance plus the inline padding.
+private f32 row_width(^Ctx c, styletree.ControlOption o, i32 select_style):
+    if (o.flags & styletree.OPT_SEPARATOR) != 0:
+        return 0.0
+    i32 rs = row_style(o, select_style)
+    base.Edges p = row_padding(c, o, rs)
+    return p.left + text_advance(c, rs, option_label(c, o)) + p.right
+
+// ---------------------------------------------------------------------
+// Block layout hooks (block.dado)
+
+// The in-flow "content" of an island control box: its intrinsic block size.
+FlowResult control_flow(^Ctx c, i32 box):
+    FlowResult r
+    r.y = control_content_height(c, box)
+    r.at_top = false
+    r.first_baseline = NO_BASELINE
+    r.last_baseline = NO_BASELINE
+    return r
+
+// The first and last baselines of control box `box` (relative to its border
+// box top) once its content height `used` and border-box height `bb_h` are
+// known; `fb` is the first baseline of a `<button>`'s content (or NO_BASELINE).
+(f32 first, f32 last) control_baselines(^Ctx c, i32 box, f32 fb, f32 used, f32 bb_h, f32 oy):
+    Box b = c.out.boxes[box]
+    styletree.Control k = c.tree.controls[b.control]
+    if k.kind == styletree.ControlKind.PushButton:
+        f32 v = fb if fb != NO_BASELINE else oy + used
+        return (v, v)
+    if is_text_kind(k.kind):
+        text.FontMetrics m = metrics(c, font_for(c, b.style, false))
+        f32 elh = editor_line_height(c, b.style, b.style)
+        f32 v = editor_top(oy, used, elh) + half_leading(elh, m) + m.ascent
+        return (v, v)
+    if k.kind == styletree.ControlKind.InputButton || k.kind == styletree.ControlKind.SelectMenu:
+        i32 font = font_for(c, b.style, false)
+        text.FontMetrics m = metrics(c, font)
+        f32 lh = line_height(c, b.style)
+        f32 v = oy + (used - lh) / 2.0 + half_leading(lh, m) + m.ascent
+        return (v, v)
+    if k.kind == styletree.ControlKind.SelectList:
+        f32 v = oy
+        i32 rs = b.style
+        base.Edges p = base.Edges(0.0, 0.0, 0.0, 0.0)
+        if k.option_count > 0:
+            styletree.ControlOption o = c.tree.options[k.option_begin]
+            rs = row_style(o, b.style)
+            p = row_padding(c, o, rs)
+        text.FontMetrics m = metrics(c, font_for(c, rs, false))
+        f32 lh = line_height(c, rs)
+        v += p.top + half_leading(lh, m) + m.ascent
+        return (v, v)
+    if k.kind == styletree.ControlKind.TextArea:
+        return (NO_BASELINE, NO_BASELINE)
+    // Checkbox, radio, range, progress, meter: the bottom of the border box (Chrome).
+    return (bb_h, bb_h)
+
+// Lays out the rendered legend of fieldset box `box` (fragment `frag`,
+// content width `cw`, border `bd`, padding `pd`): HTML §15.3.12, its margin
+// box centred on the top border, at the inline start of the padding box.
+// Answers how much further down than the top border the content starts
+// (max(legend, border) − border).
+f32 layout_rendered_legend(^Ctx c, i32 box, i32 frag, f32 cw, f32 cbh, base.Edges bd, base.Edges pd):
+    i32 ch = c.out.boxes[box].first_child
+    for ch >= 0:
+        if (c.out.boxes[ch].flags & BOX_RENDERED_LEGEND) != 0:
+            break
+        ch = c.out.boxes[ch].next_sibling
+    if ch < 0:
+        return 0.0
+    BlockResult r = layout_block(c, ch, cw, cbh, frag, -1.0, LB_SHRINK)
+    // Auto inline margins share the free space of the content box (as in
+    // Chrome): `margin-left: auto` puts the legend at the end, both centre it.
+    computed.ComputedStyle ls = st(c, c.out.boxes[ch].style)
+    f32 free = cw - r.margin_left - r.width - r.margin_right
+    if free > 0.0:
+        if ls.box.margin_left.auto && ls.box.margin_right.auto:
+            r.margin_left += free / 2.0
+            r.margin_right += free / 2.0
+        else if ls.box.margin_left.auto:
+            r.margin_left += free
+        else if ls.box.margin_right.auto:
+            r.margin_right += free
+    f32 mh = r.margin_top + r.height + r.margin_bottom
+    f32 y = 0.0
+    if mh < bd.top:
+        y = (bd.top - mh) / 2.0
+    place(c, r, bd.left + pd.left + r.margin_left, y + r.margin_top)
+    return maxf(mh, bd.top) - bd.top
+
+// The rendered legend fragment of fieldset fragment `frag`, or -1 (for paint's border gap).
+i32 rendered_legend_of(^const Layout l, i32 frag):
+    i32 ch = l^.fragments[frag].first_child
+    for ch >= 0:
+        BoxFragment f = l^.fragments[ch]
+        if (l^.boxes[f.box].flags & BOX_RENDERED_LEGEND) != 0:
+            return ch
+        ch = f.next_sibling
+    return -1
+
+// Where fieldset fragment `frag`'s top border is drawn, as an offset below
+// its border box top: a rendered legend taller than the border puts the
+// border across the legend's middle (HTML §15.3.12; 0 otherwise).
+f32 fieldset_border_offset(^const Layout l, i32 frag):
+    if (l^.boxes[l^.fragments[frag].box].flags & BOX_HAS_LEGEND) == 0:
+        return 0.0
+    i32 lg = rendered_legend_of(l, frag)
+    if lg < 0:
+        return 0.0
+    BoxFragment f = l^.fragments[frag]
+    BoxFragment g = l^.fragments[lg]
+    f32 mh = g.margin.top + g.rect.h + g.margin.bottom
+    if mh <= f.border.top:
+        return 0.0
+    return (mh - f.border.top) / 2.0
+
+// ---------------------------------------------------------------------
+// Islands
+
+// Fetches control `ctl`'s dynamic state from `src` (nil: the defaults).
+private ControlState fetch_state(^Ctx c, i32 ctl, ^ControlSourceRef src):
+    ControlState s
+    s.caret = -1
+    s.selected = -1
+    s.highlighted = -1
+    styletree.Control k = c.tree.controls[ctl]
+    if src != nil:
+        lexbor.Node dom = nil
+        if k.node >= 0 && k.node < i32(#len(c.tree.nodes)):
+            dom = c.tree.nodes[k.node].dom
+        src^.source.control_state(dom, k.kind, &s)
+    else:
+        s.show_placeholder = k.placeholder_len > 0
+    return s
+
+private void free_state(^ControlState s):
+    #delete(s^.text)
+    #delete(s^.option_selected)
+
+// Frees one island's storage.
+private void free_island(^ControlLayout cl):
+    #delete(cl^.texts)
+    #delete(cl^.glyphs)
+    #delete(cl^.text)
+    #delete(cl^.lines)
+    #delete(cl^.row_rects)
+    #delete(cl^.row_options)
+    #delete(cl^.selection)
+    #delete(cl^.parts)
+
+// A copy of island `cl` with its own heap storage.
+private ControlLayout copy_island(^const ControlLayout cl):
+    ControlLayout n = cl^
+    using #heap:
+        n.texts = #copy(cl^.texts)
+        n.glyphs = #copy(cl^.glyphs)
+        n.text = #copy(cl^.text)
+        n.lines = #copy(cl^.lines)
+        n.row_rects = #copy(cl^.row_rects)
+        n.row_options = #copy(cl^.row_options)
+        n.selection = #copy(cl^.selection)
+        n.parts = #copy(cl^.parts)
+    return n
+
+private void add_part(^ControlLayout cl, PartKind k, base.Rect r, u16 state):
+    cl^.parts = #append(cl^.parts, Part(k, r, state))
+
+// Builds the islands of every control box and the open popup (layout_document, after `absolutize`).
+// After an update (reuse.dado `own_islands`): `old` is the previous layout
+// and `carry`, per fragment of `c.out`, the island of `old` whose control box
+// that fragment is, unmoved and laid out alike (-1: none); such an island
+// is copied instead of built again when its state flags are the same
+// (focus, hover, checked, …: what forms_sync's island relayouts do not
+// cover). Its value, caret and scroll are current: live relays a changed
+// control out at once (relayout_control), before any layout.
+void build_controls(^Ctx c, ^ControlSourceRef src, ^const Layout old = nil, []i32 carry = nil):
+    i32 nf = i32(#len(c.out.fragments))
+    c.out.control_of_fragment = #make([]i32, nf)
+    for i in 0..<nf:
+        c.out.control_of_fragment[i] = -1
+    // Islands are built on #heap; the document's own runs must not start there.
+    c.out.fonts = #reserve(c.out.fonts, 4)
+    c.style_font = #reserve(c.style_font, 4)
+    c.style_small_font = #reserve(c.style_small_font, 4)
+    c.family_names = #reserve(c.family_names, 4)
+    c.run.glyphs = #reserve(c.run.glyphs, 16)
+    i32 popup_frag = -1
+    for i in 0..<nf:
+        BoxFragment f = c.out.fragments[i]
+        Box b = c.out.boxes[f.box]
+        if (b.flags & BOX_CONTROL) == 0 || b.first_frag != i32(i) || b.control < 0:
+            continue
+        ControlState s = fetch_state(c, b.control, src)
+        i32 k = carry[i] if old != nil && i < #len(carry) else -1
+        ControlLayout cl
+        if k >= 0 && k < i32(#len(old^.controls)) && old^.controls[k].fragment >= 0 && old^.controls[k].fragment < i32(#len(old^.fragments)) && old^.fragments[old^.controls[k].fragment].style == f.style && old^.controls[k].flags == s.flags && old^.controls[k].kind == c.tree.controls[b.control].kind:
+            cl = copy_island(&old^.controls[k])
+            cl.control = b.control
+            cl.fragment = i32(i)
+            if cl.kind == styletree.ControlKind.TextArea || cl.kind == styletree.ControlKind.SelectList:
+                add_scroll_content(&c.out, i32(i), cl.content_size)
+        else:
+            cl = build_island(c, i32(i), b.control, &s)
+        if old != nil && (cl.kind == styletree.ControlKind.TextArea || cl.kind == styletree.ControlKind.SelectList):
+            // A scroll container kept from the previous layout measured the
+            // old island: its overflow is the port and this island, exactly.
+            update_scroll_content(&c.out, i32(i), cl.content_size)
+        if popup_frag < 0 && (s.flags & ST_OPEN) != 0 && c.tree.controls[b.control].kind == styletree.ControlKind.SelectMenu:
+            popup_frag = i32(i)
+        free_state(&s)
+        c.out.control_of_fragment[i] = i32(#len(c.out.controls))
+        c.out.controls = #append(c.out.controls, cl)
+    if popup_frag >= 0:
+        i32 ctl = c.out.boxes[c.out.fragments[popup_frag].box].control
+        ControlState s = fetch_state(c, ctl, src)
+        ControlLayout pp = build_popup(c, popup_frag, ctl, &s)
+        free_state(&s)
+        c.out.popup = i32(#len(c.out.controls))
+        c.out.controls = #append(c.out.controls, pp)
+
+// The island of control `ctl` in fragment `fi`, with state `s` (heap storage).
+private ControlLayout build_island(^Ctx c, i32 fi, i32 ctl, ^ControlState s):
+    ControlLayout cl
+    styletree.Control k = c.tree.controls[ctl]
+    BoxFragment f = c.out.fragments[fi]
+    cl.control = ctl
+    cl.fragment = fi
+    cl.kind = k.kind
+    cl.flags = s^.flags
+    cl.text_style = f.style
+    base.Rect pb = base.inset(f.rect, f.border)
+    base.Rect cb = base.inset(pb, f.padding)
+    cl.content = cb
+    cl.viewport = cb
+    cl.content_size = base.Size(cb.w, cb.h)
+    bool frame = (k.flags & styletree.CTRL_NATIVE_FRAME) != 0
+    u16 fl = s^.flags
+    using #heap:
+        if frame && k.kind != styletree.ControlKind.Checkbox && k.kind != styletree.ControlKind.Radio:
+            add_part(&cl, PartKind.Frame, f.rect, fl)
+        if is_text_kind(k.kind):
+            base.Rect vp = cb
+            if k.kind == styletree.ControlKind.Number && (k.flags & styletree.CTRL_SPIN) != 0:
+                f32 sw = minf(SPIN_WIDTH, cb.w)
+                vp.w = cb.w - sw
+                f32 half = cb.h / 2.0
+                u16 sf = fl & (ST_HOVER | ST_FOCUSED | ST_ACTIVE | ST_DISABLED | ST_READONLY)
+                add_part(&cl, PartKind.SpinUp, base.Rect(cb.x + vp.w, cb.y, sw, half), sf | (fl & ST_SPIN_UP))
+                add_part(&cl, PartKind.SpinDown, base.Rect(cb.x + vp.w, cb.y + half, sw, cb.h - half), sf | (fl & ST_SPIN_DOWN))
+            cl.viewport = vp
+            lay_editor(c, &cl, k, s, vp, true)
+        else if k.kind == styletree.ControlKind.TextArea:
+            computed.ComputedStyle ts = st(c, f.style)
+            if ts.ui.resize != computed.Resize.None:
+                f32 g = minf(RESIZE_GRIP, minf(pb.w, pb.h))
+                add_part(&cl, PartKind.ResizeGrip, base.Rect(pb.x + pb.w - g, pb.y + pb.h - g, g, g), fl)
+            cl.viewport = pb
+            lay_editor(c, &cl, k, s, cb, false)
+            f32 cw = maxf(cb.w, cl.content_size.w)
+            f32 ch = cl.content_size.h
+            cl.content_size = base.Size(f.padding.left + cw + f.padding.right, f.padding.top + ch + f.padding.bottom)
+            cl.scroll = clamp_scroll(s^.scroll, cl.content_size, pb)
+            add_scroll_content(&c.out, fi, cl.content_size)
+        else if k.kind == styletree.ControlKind.InputButton:
+            []const char8 label = button_label(c, k, s)
+            TextBlock tb = lay_text(c, &cl, fi, f.style, label, cb, true, false, true)
+            cl.label_width = tb.width
+        else if k.kind == styletree.ControlKind.Checkbox:
+            if native(k):
+                add_part(&cl, PartKind.CheckBox, cb, fl)
+        else if k.kind == styletree.ControlKind.Radio:
+            if native(k):
+                add_part(&cl, PartKind.Radio, cb, fl)
+        else if k.kind == styletree.ControlKind.Range:
+            f32 p = clamp01(s^.position)
+            f32 cy = cb.y + cb.h / 2.0
+            f32 tx = cb.x + THUMB_SIZE / 2.0 + p * maxf(0.0, cb.w - THUMB_SIZE)
+            base.Rect track = base.Rect(cb.x, cy - TRACK_THICKNESS / 2.0, cb.w, TRACK_THICKNESS)
+            add_part(&cl, PartKind.Track, track, fl)
+            add_part(&cl, PartKind.TrackFill, base.Rect(cb.x, track.y, tx - cb.x, TRACK_THICKNESS), fl)
+            add_part(&cl, PartKind.Thumb, base.Rect(tx - THUMB_SIZE / 2.0, cy - THUMB_SIZE / 2.0, THUMB_SIZE, THUMB_SIZE), fl)
+        else if k.kind == styletree.ControlKind.Progress:
+            if s^.position < 0.0:
+                add_part(&cl, PartKind.Track, cb, fl | ST_INDETERMINATE)
+            else:
+                add_part(&cl, PartKind.Track, cb, fl)
+                add_part(&cl, PartKind.ProgressBar, base.Rect(cb.x, cb.y, cb.w * clamp01(s^.position), cb.h), fl)
+        else if k.kind == styletree.ControlKind.Meter:
+            add_part(&cl, PartKind.Track, cb, fl)
+            add_part(&cl, PartKind.MeterBar, base.Rect(cb.x, cb.y, cb.w * clamp01(s^.position), cb.h), u16(s^.level))
+        else if k.kind == styletree.ControlKind.SelectMenu:
+            f32 ps = 0.0
+            f32 pe = 0.0
+            if native(k):
+                ps = MENU_PAD_START
+                pe = minf(MENU_PAD_END, cb.w)
+                add_part(&cl, PartKind.MenuArrow, base.Rect(cb.x + cb.w - pe, cb.y, pe, cb.h), fl)
+            base.Rect lv = base.Rect(cb.x + ps, cb.y, maxf(0.0, cb.w - ps - pe), cb.h)
+            cl.viewport = lv
+            i32 sel = shown_option(c, k, s^.selected)
+            if sel >= 0:
+                []const char8 label = option_label(c, c.tree.options[k.option_begin + sel])
+                lay_text(c, &cl, fi, f.style, label, lv, true, false, false)
+        else if k.kind == styletree.ControlKind.SelectList:
+            cl.viewport = pb
+            f32 bottom = lay_rows(c, &cl, fi, k, f.style, s, cb, 0, k.option_count, 0.0)
+            f32 cw = maxf(cb.w, cl.content_size.w)
+            cl.content_size = base.Size(f.padding.left + cw + f.padding.right, f.padding.top + (bottom - cb.y) + f.padding.bottom)
+            cl.scroll = clamp_scroll(s^.scroll, cl.content_size, pb)
+            add_scroll_content(&c.out, fi, cl.content_size)
+    return cl
+
+private f32 clamp01(f32 v):
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    return v
+
+// `p` clamped to the scroll range of content `size` in scrollport `port`.
+private base.Point clamp_scroll(base.Point p, base.Size size, base.Rect port):
+    f32 mx = maxf(0.0, size.w - port.w)
+    f32 my = maxf(0.0, size.h - port.h)
+    return base.Point(maxf(0.0, minf(p.x, mx)), maxf(0.0, minf(p.y, my)))
+
+// The option a drop-down shows: `selected`, else the first option that is
+// not a group label or a separator; -1 when none.
+private i32 shown_option(^Ctx c, styletree.Control k, i32 selected):
+    if selected >= 0 && selected < k.option_count:
+        return selected
+    for j in 0..<k.option_count:
+        styletree.ControlOption o = c.tree.options[k.option_begin + j]
+        if (o.flags & (styletree.OPT_GROUP_LABEL | styletree.OPT_SEPARATOR)) == 0:
+            return j
+    return -1
+
+// The editor of a text field (`single`) or textarea in `box`: the value or
+// the placeholder, caret, selection, and (single-line) the horizontal scroll.
+private void lay_editor(^Ctx c, ^ControlLayout cl, styletree.Control k, ^ControlState s, base.Rect box, bool single):
+    i32 fi = cl^.fragment
+    i32 style = c.out.fragments[fi].style
+    bool ph = #len(s^.text) == 0 && s^.show_placeholder && k.placeholder_len > 0
+    cl^.placeholder = ph
+    bool wrap = !single && (k.flags & styletree.CTRL_WRAP) != 0
+    TextBlock tb
+    if ph:
+        []const char8 all = c.tree.text
+        []const char8 p = all[k.placeholder_begin..<k.placeholder_begin + k.placeholder_len]
+        i32 ps = k.placeholder_style if k.placeholder_style >= 0 else style
+        cl^.text_style = ps
+        if single:
+            // HTML §4.10.5.3.10: line breaks are removed from the hint.
+            ref []char8 flat = #make([]char8, 0)
+            for ch in p:
+                if ch != '\n' && ch != '\r':
+                    flat = #append(flat, ch)
+            []const char8 fv = flat
+            tb = lay_text(c, cl, fi, ps, fv, box, true, false, false, editor_line_height(c, style, ps))
+            #delete(flat)
+        else:
+            tb = lay_text(c, cl, fi, ps, p, box, false, wrap, false)
+    else:
+        []const char8 v = s^.text
+        tb = lay_text(c, cl, fi, style, v, box, single, wrap, false, editor_line_height(c, style, style) if single else -1.0)
+    // Where the caret of an empty value goes: the aligned start of the first line.
+    i32 font = font_for(c, style, false)
+    f32 lh = line_height(c, style)
+    if single:
+        lh = editor_line_height(c, style, style)
+    f32 ey = editor_top(box.y, box.h, lh) if single else box.y
+    f32 ex = box.x + align_offset(c, style, 0.0, box.w, false)
+    cl^.empty_caret = base.Rect(ex, ey, 1.0, lh)
+    if single:
+        // The editor scrolls horizontally (no scrollbar); its range has room for the caret.
+        cl^.content_size = base.Size(maxf(box.w, tb.width + 1.0), lh)
+        f32 sx = maxf(0.0, minf(s^.scroll.x, cl^.content_size.w - box.w))
+        cl^.scroll = base.Point(sx, 0.0)
+        cl^.scroll_applied = true
+        if sx != 0.0:
+            shift_island(cl, -sx, 0.0)
+    else:
+        cl^.content_size = base.Size(tb.width + 1.0, tb.height)
+    if s^.caret >= 0:
+        // Chrome paints no caret while the selection is a range; the rect is
+        // still kept (where the caret is, for scrolling and damage).
+        cl^.has_caret = ph || s^.sel_end <= s^.sel_begin
+        if ph:
+            cl^.caret = base.Rect(cl^.empty_caret.x - cl^.scroll.x, cl^.empty_caret.y, 1.0, lh)
+        else:
+            cl^.caret = island_caret(cl, s^.caret)
+    if !ph && s^.sel_end > s^.sel_begin:
+        selection_rects(c, cl, font, s^.sel_begin, s^.sel_end)
+
+// Moves every text, line and the caret of an island by (dx, dy).
+private void shift_island(^ControlLayout cl, f32 dx, f32 dy):
+    for i in 0..<#len(cl^.texts):
+        cl^.texts[i].origin.x += dx
+        cl^.texts[i].origin.y += dy
+    for i in 0..<#len(cl^.lines):
+        cl^.lines[i].rect.x += dx
+        cl^.lines[i].rect.y += dy
+        cl^.lines[i].baseline += dy
+    for i in 0..<#len(cl^.row_rects):
+        cl^.row_rects[i].x += dx
+        cl^.row_rects[i].y += dy
+
+// Selection rects for display offsets `a ..< b`, one per line they cross; a
+// selected line break adds a space's width at the line's end.
+private void selection_rects(^Ctx c, ^ControlLayout cl, i32 font, i32 a, i32 b):
+    f32 space = metrics(c, font).space_advance
+    []const char8 all = cl^.text
+    for li in 0..<#len(cl^.lines):
+        (i32 lb, i32 le) = line_range(cl, i32(li))
+        if b < lb || a > le:
+            continue
+        if a == le && le < i32(#len(all)) && all[le] != '\n':
+            continue
+        i32 s0 = a if a > lb else lb
+        i32 s1 = b if b < le else le
+        f32 x0 = x_at(cl, i32(li), s0)
+        f32 x1 = x_at(cl, i32(li), s1)
+        if b > le && le < i32(#len(all)) && all[le] == '\n':
+            x1 += space
+        if x1 > x0:
+            base.Rect r = cl^.lines[li].rect
+            cl^.selection = #append(cl^.selection, base.Rect(x0, r.y, x1 - x0, r.h))
+
+// Rows of a list box or popup: options `from ..< to` of `k` stacked from
+// `box.y`; answers the bottom of the last row. The widest row's width goes
+// to `cl.content_size.w`. `scroll_y` is subtracted (the popup).
+private f32 lay_rows(^Ctx c, ^ControlLayout cl, i32 fi, styletree.Control k, i32 select_style, ^ControlState s, base.Rect box, i32 from, i32 to, f32 scroll_y):
+    f32 y = box.y - scroll_y
+    f32 widest = 0.0
+    i32 nsel = i32(#len(s^.option_selected))
+    for j in from..<to:
+        styletree.ControlOption o = c.tree.options[k.option_begin + j]
+        i32 rs = row_style(o, select_style)
+        f32 h = row_height(c, o, select_style)
+        widest = maxf(widest, row_width(c, o, select_style))
+        base.Rect row = base.Rect(box.x, y, box.w, h)
+        cl^.row_rects = #append(cl^.row_rects, row)
+        cl^.row_options = #append(cl^.row_options, j)
+        if (o.flags & styletree.OPT_SEPARATOR) != 0:
+            add_part(cl, PartKind.Separator, base.Rect(box.x, y + f32(i32(h / 2.0)), box.w, 1.0), 0)
+        else:
+            bool group = (o.flags & styletree.OPT_GROUP_LABEL) != 0
+            bool sel = false
+            if !group:
+                if j < nsel:
+                    sel = s^.option_selected[j]
+                else if nsel == 0 && j == s^.selected:
+                    sel = true
+            if sel && fi >= 0:
+                add_part(cl, PartKind.RowHighlight, row, ST_CHECKED | (s^.flags & (ST_FOCUSED | ST_DISABLED)))
+            if j == s^.highlighted && !group:
+                add_part(cl, PartKind.RowHighlight, row, ST_HOVER)
+            base.Edges p = row_padding(c, o, rs)
+            f32 lh = line_height(c, rs)
+            base.Rect lb = base.Rect(box.x + p.left, y + p.top, maxf(0.0, box.w - p.left - p.right), lh)
+            lay_text(c, cl, fi, rs, option_label(c, o), lb, false, false, false)
+        y += h
+    cl^.content_size.w = widest
+    return y + scroll_y
+
+// The popup of the drop-down select in fragment `fi` (top layer).
+private ControlLayout build_popup(^Ctx c, i32 fi, i32 ctl, ^ControlState s):
+    ControlLayout cl
+    styletree.Control k = c.tree.controls[ctl]
+    BoxFragment f = c.out.fragments[fi]
+    cl.control = ctl
+    cl.fragment = -1
+    cl.kind = k.kind
+    cl.flags = s^.flags
+    cl.text_style = f.style
+    cl.scroll_applied = true
+    // Size: every row's height (scrolling after POPUP_MAX_ROWS), the widest row.
+    f32 total = 0.0
+    f32 shown = 0.0
+    f32 widest = 0.0
+    for j in 0..<k.option_count:
+        styletree.ControlOption o = c.tree.options[k.option_begin + j]
+        f32 h = row_height(c, o, f.style)
+        total += h
+        if j < POPUP_MAX_ROWS:
+            shown += h
+        widest = maxf(widest, row_width(c, o, f.style))
+    if k.option_count == 0:
+        shown = default_row_height(c, f.style)
+    f32 iw = maxf(f.rect.w - 2.0, widest)
+    f32 pw = iw + 2.0
+    f32 ph = shown + 2.0
+    base.Rect icb = c.out.icb
+    f32 x = f.rect.x
+    if x + pw > icb.x + icb.w:
+        x = maxf(icb.x, icb.x + icb.w - pw)
+    f32 y = f.rect.y + f.rect.h
+    if y + ph > icb.y + icb.h && f.rect.y - ph >= icb.y:
+        y = f.rect.y - ph
+    base.Rect pr = base.Rect(x, y, pw, ph)
+    base.Rect inner = base.Rect(x + 1.0, y + 1.0, iw, shown)
+    cl.viewport = inner
+    cl.content = inner
+    f32 sy = maxf(0.0, minf(s^.scroll.y, total - shown))
+    cl.scroll = base.Point(0.0, sy)
+    using #heap:
+        add_part(&cl, PartKind.PopupFrame, pr, s^.flags)
+        lay_rows(c, &cl, -1, k, f.style, s, inner, 0, k.option_count, sy)
+    cl.content_size = base.Size(iw, total)
+    return cl
+
+// What lay_text answers: the widest line (hanging spaces excluded) and the total height.
+private type TextBlock:
+    f32 width
+    f32 height
+    i32 lines
+
+// The inline offset of a line of width `w` in a box of width `bw` under
+// `style`'s text-align; text wider than the box starts at the start
+// (`center_overflow`: it stays centred, as a button label does).
+private f32 align_offset(^Ctx c, i32 style, f32 w, f32 bw, bool center_overflow):
+    computed.TextAlign a = st(c, style).text.align_all
+    f32 free = bw - w
+    if free < 0.0 && !center_overflow:
+        return 0.0
+    if a == computed.TextAlign.Center:
+        return free / 2.0
+    if a == computed.TextAlign.Right || a == computed.TextAlign.End:
+        return free
+    return 0.0
+
+private bool is_sep_at([]const char8 s, i32 at):
+    if s[at] == ' ':
+        return true
+    return u8(s[at]) == 0xC2 && at + 1 < i32(#len(s)) && u8(s[at + 1]) == 0xA0
+
+// Lays text `txt` (appended to `cl.text`) in `box` with `style`: one line
+// centred in the box's block axis (`single`), or lines from the box's top,
+// broken at line feeds and, with `wrap`, at soft wrap opportunities to fit
+// `box.w` (white-space: pre-wrap; overflow-wrap honoured). `editor_lh` >= 0:
+// a text field's single line, of that height, placed by editor_top.
+private TextBlock lay_text(^Ctx c, ^ControlLayout cl, i32 fi, i32 style, []const char8 txt, base.Rect box, bool single, bool wrap, bool center_overflow, f32 editor_lh = -1.0):
+    TextBlock tb
+    i32 start = i32(#len(cl^.text))
+    cl^.text = #append(cl^.text, ..txt)
+    i32 font = font_for(c, style, false)
+    text.FontMetrics fm = metrics(c, font)
+    f32 lh = line_height(c, style)
+    if single && editor_lh >= 0.0:
+        lh = editor_lh
+    f32 half = half_leading(lh, fm)
+    computed.ComputedStyle s = st(c, style)
+    bool emergency = s.text.overflow_wrap != computed.OverflowWrap.Normal || s.text.word_break == computed.WordBreak.BreakWord
+    i32 n = i32(#len(txt))
+    i32 cbox = -1
+    if fi >= 0:
+        cbox = c.out.fragments[fi].box
+    f32 y = box.y
+    if single:
+        y = box.y + (box.h - lh) / 2.0
+        if editor_lh >= 0.0:
+            y = editor_top(box.y, box.h, lh)
+    i32 pb = 0
+    for true:
+        i32 pe = n
+        if !single:
+            pe = pb
+            for pe < n && txt[pe] != '\n':
+                pe += 1
+        ref []f32 px = #make([]f32, pe - pb + 1)
+        i32 g0 = i32(#len(cl^.glyphs))
+        shape_para(c, cl, font, style, start, pb, pe, px[:])
+        i32 g1 = i32(#len(cl^.glyphs))
+        ref []unicode.Break br = nil
+        bool wrapping = wrap && pe > pb
+        if wrapping:
+            br = unicode.line_breaks(txt[pb..<pe], break_options(c, style))
+        i32 lb = pb
+        i32 gi = g0
+        for true:
+            i32 le = pe
+            if wrapping:
+                le = break_line(txt, px[:], br[:], pb, lb, pe, box.w, emergency)
+            // Line content and its width (trailing spaces hang when wrapping).
+            i32 te = le
+            if wrapping:
+                for te > lb && txt[te - 1] == ' ':
+                    te -= 1
+            f32 lw = px[te - pb] - px[lb - pb]
+            f32 x0 = box.x + align_offset(c, style, lw, box.w, center_overflow)
+            f32 baseline = y + half + fm.ascent
+            LineFragment L
+            L.parent = fi
+            L.rect = base.Rect(box.x, y, box.w, lh)
+            L.baseline = baseline
+            L.item_begin = i32(#len(cl^.texts))
+            i32 li = i32(#len(cl^.lines))
+            // One TextFragment per tab-free segment.
+            i32 sb = lb
+            for true:
+                i32 se = sb
+                for se < le && txt[se] != '\t':
+                    se += 1
+                TextFragment tf
+                tf.box = cbox
+                tf.style = style
+                tf.parent = fi
+                tf.line = li
+                tf.text_begin = start + sb
+                tf.text_len = se - sb
+                for gi < g1 && cl^.glyphs[gi].cluster < start + sb:
+                    gi += 1
+                tf.glyph_begin = gi
+                for gi < g1 && cl^.glyphs[gi].cluster < start + se:
+                    gi += 1
+                tf.glyph_count = gi - tf.glyph_begin
+                tf.font = font
+                tf.origin = base.Point(x0 + px[sb - pb] - px[lb - pb], baseline)
+                tf.width = px[se - pb] - px[sb - pb]
+                tf.ascent = fm.ascent
+                tf.descent = fm.descent
+                tf.letter_spacing = letter_spacing_of(c, style)
+                tf.word_spacing = word_spacing_of(c, style)
+                tf.container = -1
+                cl^.texts = #append(cl^.texts, tf)
+                if se >= le:
+                    break
+                sb = se + 1
+            L.item_count = i32(#len(cl^.texts)) - L.item_begin
+            cl^.lines = #append(cl^.lines, L)
+            tb.width = maxf(tb.width, lw)
+            tb.lines += 1
+            y += lh
+            if le >= pe:
+                break
+            lb = le
+        #delete(br)
+        #delete(px)
+        if single || pe >= n:
+            break
+        pb = pe + 1
+    tb.height = f32(tb.lines) * lh
+    return tb
+
+// Shapes paragraph `pb ..< pe` of the island text (bytes `start + pb ..`)
+// in `font`, appending its glyphs (clusters absolute in `cl.text`) and
+// filling `px` with the pen position before each byte, relative to the
+// paragraph start (letter-spacing after each cluster, word-spacing after
+// each separator, tabs to the next tab stop).
+private void shape_para(^Ctx c, ^ControlLayout cl, i32 font, i32 style, i32 start, i32 pb, i32 pe, []f32 px):
+    []const char8 all = cl^.text
+    text.ShapeOptions o = shape_options(c, style, false)
+    f32 ls = letter_spacing_of(c, style)
+    f32 ws = word_spacing_of(c, style)
+    computed.ComputedStyle s = st(c, style)
+    i32 h = c.out.fonts[font].handle
+    for i in 0..<#len(px):
+        px[i] = -1.0
+    f32 pen = 0.0
+    i32 a = pb
+    for a < pe:
+        i32 b = a
+        for b < pe && all[start + b] != '\t':
+            b += 1
+        if b > a:
+            c.ts.shape(h, all[start + a..<start + b], o, &c.run)
+            i32 ng = i32(#len(c.run.glyphs))
+            for k in 0..<ng:
+                text.Glyph g = c.run.glyphs[k]
+                i32 rel = g.cluster + a - pb
+                if rel >= 0 && rel < i32(#len(px)) && px[rel] < 0.0:
+                    px[rel] = pen
+                g.cluster += start + a
+                cl^.glyphs = #append(cl^.glyphs, g)
+                pen += g.advance
+                bool last = k + 1 >= ng || c.run.glyphs[k + 1].cluster != c.run.glyphs[k].cluster
+                if last:
+                    pen += ls
+                    if is_sep_at(all, g.cluster):
+                        pen += ws
+        if b < pe:
+            // A tab: to the next tab stop (CSS Text 3 §4.2).
+            px[b - pb] = pen
+            f32 space = metrics(c, font).space_advance + ls + ws
+            f32 ts = s.text.tab_size.value * space if s.text.tab_size.number else s.text.tab_size.value
+            if ts > 0.0:
+                f32 stop = (f32(i32(pen / ts)) + 1.0) * ts
+                if stop - pen < space * 0.5:
+                    stop += ts
+                pen = stop
+        a = b + 1
+    px[pe - pb] = pen
+    i32 i = pe - pb - 1
+    for i >= 0:
+        if px[i] < 0.0:
+            px[i] = px[i + 1]
+        i -= 1
+
+// Where line `lb ..` of paragraph `pb ..< pe` ends (greedy, CSS Text 3 §5):
+// the last soft wrap opportunity whose text (trailing spaces hanging) fits
+// width `w`; with none, the first opportunity, or (with `emergency`) the
+// last grapheme cluster boundary that fits.
+private i32 break_line([]const char8 txt, []f32 px, []unicode.Break br, i32 pb, i32 lb, i32 pe, f32 w, bool emergency):
+    i32 best = -1
+    for i in lb + 1..=pe:
+        unicode.Break k = br[i - pb]
+        if k == unicode.Break.None && i != pe:
+            continue
+        i32 e = i
+        for e > lb && txt[e - 1] == ' ':
+            e -= 1
+        f32 lw = px[e - pb] - px[lb - pb]
+        if lw <= w + 0.01:
+            best = i
+            if i == pe:
+                return pe
+            continue
+        if best > lb:
+            return best
+        if emergency:
+            []const char8 para = txt[0..<pe]
+            i32 at = unicode.next_grapheme_boundary(para, lb)
+            i32 fit = at
+            for at < i:
+                i32 nx = unicode.next_grapheme_boundary(para, at)
+                if px[nx - pb] - px[lb - pb] > w + 0.01:
+                    break
+                fit = nx
+                at = nx
+            return fit
+        return i
+    return pe
+
+// ---------------------------------------------------------------------
+// Island geometry (shared by layout and the queries)
+
+// The byte range of island line `li`.
+private (i32 begin, i32 end) line_range(^const ControlLayout cl, i32 li):
+    LineFragment L = cl^.lines[li]
+    TextFragment a = cl^.texts[L.item_begin]
+    TextFragment z = cl^.texts[L.item_begin + L.item_count - 1]
+    return (a.text_begin, z.text_begin + z.text_len)
+
+// The first byte of island line `li`.
+private i32 line_begin(^const ControlLayout cl, i32 li):
+    return cl^.texts[cl^.lines[li].item_begin].text_begin
+
+// The island line holding offset `off`: the last line starting at or before it.
+private i32 line_of(^const ControlLayout cl, i32 off):
+    i32 best = 0
+    for li in 0..<#len(cl^.lines):
+        if line_begin(cl, i32(li)) <= off:
+            best = i32(li)
+        else:
+            break
+    return best
+
+// The x of offset `off` in TextFragment `tf` (at the start of the cluster holding it).
+private f32 x_in_fragment(^const ControlLayout cl, TextFragment tf, i32 off):
+    []const char8 all = cl^.text
+    f32 pen = tf.origin.x
+    i32 end = tf.glyph_begin + tf.glyph_count
+    for gi in tf.glyph_begin..<end:
+        text.Glyph g = cl^.glyphs[gi]
+        if g.cluster >= off:
+            return pen
+        pen += g.advance
+        if gi + 1 >= end || cl^.glyphs[gi + 1].cluster != g.cluster:
+            pen += tf.letter_spacing
+            if is_sep_at(all, g.cluster):
+                pen += tf.word_spacing
+    if off >= tf.text_begin + tf.text_len:
+        return tf.origin.x + tf.width
+    return pen
+
+// The x of offset `off` on island line `li`.
+private f32 x_at(^const ControlLayout cl, i32 li, i32 off):
+    LineFragment L = cl^.lines[li]
+    for k in 0..<L.item_count:
+        TextFragment tf = cl^.texts[L.item_begin + k]
+        if off <= tf.text_begin + tf.text_len:
+            if off < tf.text_begin:
+                return tf.origin.x
+            return x_in_fragment(cl, tf, off)
+    TextFragment z = cl^.texts[L.item_begin + L.item_count - 1]
+    return z.origin.x + z.width
+
+// The caret rect of offset `off` in an island's editor text.
+private base.Rect island_caret(^const ControlLayout cl, i32 off):
+    if cl^.placeholder || #len(cl^.lines) == 0:
+        base.Rect e = cl^.empty_caret
+        if cl^.scroll_applied:
+            e.x -= cl^.scroll.x
+        return e
+    i32 li = line_of(cl, off)
+    base.Rect r = cl^.lines[li].rect
+    return base.Rect(x_at(cl, li, off), r.y, 1.0, r.h)
+
+// ---------------------------------------------------------------------
+// Public API
+
+// Rebuilds control `ci`'s island in its existing box (`ci` indexes
+// `l.controls`; the popup's index rebuilds its select, and the popup opens,
+// moves or closes with it). False (nothing changed) when the control's
+// border box would change (an input button's label of another width under
+// an auto width): lay the document out instead. Cheap: one island is re-laid out.
+bool relayout_control(^Layout l, ^styletree.Tree t, ^computed.StyleStore ss, ^text.TextSystem ts, i32 ci, ^ControlSourceRef src):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return false
+    i32 owner = ci
+    if l^.controls[ci].fragment < 0:
+        owner = -1
+        i32 ctl = l^.controls[ci].control
+        for k in 0..<#len(l^.controls):
+            if l^.controls[k].fragment >= 0 && l^.controls[k].control == ctl:
+                owner = i32(k)
+                break
+        if owner < 0:
+            return false
+    // On the heap: the checker cannot tell `c.out` from `c.diags`.
+    ref diag.List dl = #new(diag.List)
+    defer #delete(dl)
+    Ctx c
+    c.tree = t
+    c.ss = ss
+    c.ts = ts
+    c.diags = dl
+    c.viewport = base.Size(l^.icb.w, l^.icb.h)
+    c.line_marker = -1
+    c.out = l^
+    i32 fi = c.out.controls[owner].fragment
+    i32 ctl = c.out.controls[owner].control
+    styletree.Control k = t^.controls[ctl]
+    ControlState s = fetch_state(&c, ctl, src)
+    bool ok = true
+    if k.kind == styletree.ControlKind.InputButton:
+        computed.ComputedStyle bs = st(&c, c.out.fragments[fi].style)
+        bool auto_w = !(bs.box.width.kind == computed.SizeKind.Lp && computed.is_fixed(bs.box.width.lp))
+        f32 w = text_advance(&c, c.out.fragments[fi].style, button_label(&c, k, &s))
+        f32 d = w - c.out.controls[owner].label_width
+        if auto_w && (d > 0.01 || d < -0.01):
+            ok = false
+    if ok:
+        free_island(&c.out.controls[owner])
+        c.out.controls[owner] = build_island(&c, fi, ctl, &s)
+        if k.kind == styletree.ControlKind.TextArea || k.kind == styletree.ControlKind.SelectList:
+            update_scroll_content(&c.out, fi, c.out.controls[owner].content_size)
+        if k.kind == styletree.ControlKind.SelectMenu:
+            update_popup(&c, fi, ctl, &s)
+    free_state(&s)
+    #delete(c.run.glyphs)
+    #delete(c.style_font)
+    #delete(c.style_small_font)
+    #delete(c.family_names)
+    l^ = c.out
+    return ok
+
+// Opens, rebuilds or closes the popup of select `ctl` (fragment `fi`) after a relayout.
+private void update_popup(^Ctx c, i32 fi, i32 ctl, ^ControlState s):
+    i32 slot = c.out.popup
+    if slot >= 0 && c.out.controls[slot].control != ctl:
+        // Another select's popup is open: leave it.
+        return
+    if slot >= 0:
+        free_island(&c.out.controls[slot])
+        c.out.controls[slot].control = -1
+        c.out.popup = -1
+    if (s^.flags & ST_OPEN) == 0:
+        return
+    ControlLayout pp = build_popup(c, fi, ctl, s)
+    if slot < 0:
+        // Reuse a closed popup's slot (control -1), else append.
+        for k in 0..<#len(c.out.controls):
+            if c.out.controls[k].fragment < 0 && c.out.controls[k].control < 0:
+                slot = i32(k)
+                break
+    if slot < 0:
+        slot = i32(#len(c.out.controls))
+        c.out.controls = #append(c.out.controls, pp)
+    else:
+        c.out.controls[slot] = pp
+    c.out.popup = slot
+
+// Replaces the island scroll content of scroll container `frag` (after a
+// relayout: the island is the container's only content, so its overflow is
+// the scrollport and the island).
+private void update_scroll_content(^Layout l, i32 frag, base.Size size):
+    bool found = false
+    for i in 0..<#len(l^.scroll_content):
+        if l^.scroll_content[i].frag == frag:
+            l^.scroll_content[i].size = size
+            found = true
+    if !found:
+        l^.scroll_content = #append(l^.scroll_content, ScrollContent(frag, size))
+    if frag < 0 || frag >= #len(l^.frag_scroller) || l^.frag_scroller[frag] < 0:
+        return
+    i32 k = l^.frag_scroller[frag]
+    base.Rect pr = l^.scrollers[k].port
+    l^.scrollers[k].overflow = base.Rect(pr.x, pr.y, maxf(pr.w, size.w), maxf(pr.h, size.h))
+    f32 w = l^.scrollers[k].overflow.w - pr.w
+    f32 h = l^.scrollers[k].overflow.h - pr.h
+    l^.scrollers[k].max_x = f32(i32(w + 0.5)) if w > 0.5 else 0.0
+    l^.scrollers[k].max_y = f32(i32(h + 0.5)) if h > 0.5 else 0.0
+
+// Frees every island's heap storage (call before dropping or re-laying a Layout).
+void release_controls(^Layout l):
+    for i in 0..<#len(l^.controls):
+        free_island(&l^.controls[i])
+    #truncate(l^.controls, 0)
+    l^.popup = -1
+
+// The island of the control generated by styletree node `node`, or -1.
+i32 control_of_node(^const Layout l, i32 node):
+    for i in 0..<#len(l^.controls):
+        i32 f = l^.controls[i].fragment
+        if f >= 0 && l^.fragments[f].node == node:
+            return i32(i)
+    return -1
+
+// Display-text offset nearest to `pt` (absolute document coordinates, in
+// the island's space: for textarea and list box unscrolled) in island `ci`.
+i32 offset_at(^const Layout l, i32 ci, base.Point pt):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return 0
+    ^const ControlLayout cl = &l^.controls[ci]
+    if cl^.placeholder || #len(cl^.lines) == 0:
+        return 0
+    i32 nl = i32(#len(cl^.lines))
+    i32 li = nl - 1
+    for k in 0..<nl:
+        base.Rect r = cl^.lines[k].rect
+        if pt.y < r.y + r.h:
+            li = i32(k)
+            break
+    []const char8 all = cl^.text
+    LineFragment L = cl^.lines[li]
+    i32 best = line_begin(cl, li)
+    f32 best_d = 1.0e30
+    for k in 0..<L.item_count:
+        TextFragment tf = cl^.texts[L.item_begin + k]
+        f32 pen = tf.origin.x
+        i32 end = tf.glyph_begin + tf.glyph_count
+        i32 prev = -1
+        for gi in tf.glyph_begin..<end:
+            text.Glyph g = cl^.glyphs[gi]
+            if g.cluster != prev:
+                f32 d = pen - pt.x
+                d = d if d >= 0.0 else -d
+                if d < best_d:
+                    best_d = d
+                    best = g.cluster
+                prev = g.cluster
+            pen += g.advance
+            if gi + 1 >= end || cl^.glyphs[gi + 1].cluster != g.cluster:
+                pen += tf.letter_spacing
+                if is_sep_at(all, g.cluster):
+                    pen += tf.word_spacing
+        f32 ex = tf.origin.x + tf.width
+        f32 d = ex - pt.x
+        d = d if d >= 0.0 else -d
+        if d < best_d:
+            best_d = d
+            best = tf.text_begin + tf.text_len
+    return best
+
+// Caret rect for display offset `off` in island `ci` (absolute).
+base.Rect caret_rect(^const Layout l, i32 ci, i32 off):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return base.Rect(0.0, 0.0, 0.0, 0.0)
+    return island_caret(&l^.controls[ci], off)
+
+// Start/end display offsets of the visual line holding `off`.
+(i32 begin, i32 end) line_bounds(^const Layout l, i32 ci, i32 off):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return (0, 0)
+    ^const ControlLayout cl = &l^.controls[ci]
+    if cl^.placeholder || #len(cl^.lines) == 0:
+        return (0, 0)
+    (i32 b, i32 e) = line_range(cl, line_of(cl, off))
+    return (b, e)
+
+// How many lines a page moves in island `ci` (PageUp/PageDown in a
+// textarea: the lines that fit in its viewport, at least 1). Pass it as
+// `offset_vertical`'s `dir`.
+i32 page_lines(^const Layout l, i32 ci):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return 1
+    ^const ControlLayout cl = &l^.controls[ci]
+    if #len(cl^.lines) == 0:
+        return 1
+    f32 lh = cl^.lines[0].rect.h
+    if lh <= 0.0:
+        return 1
+    i32 n = i32(cl^.viewport.h / lh)
+    return n if n > 1 else 1
+
+// The offset on the line `dir` lines from the one holding `off` (-1 up, +1
+// down, ±page_lines for a page) at x `goal_x` (-1: the caret's own x), or
+// -1 when there is no such line (live then moves to the start / end).
+i32 offset_vertical(^const Layout l, i32 ci, i32 off, f32 goal_x, i32 dir):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return -1
+    ^const ControlLayout cl = &l^.controls[ci]
+    i32 nl = i32(#len(cl^.lines))
+    if cl^.placeholder || nl == 0:
+        return -1
+    i32 li = line_of(cl, off)
+    i32 target = li + dir
+    if target < 0 || target >= nl:
+        if dir > 1 && li < nl - 1:
+            target = nl - 1
+        else if dir < -1 && li > 0:
+            target = 0
+        else:
+            return -1
+    f32 x = goal_x
+    if x < 0.0:
+        x = x_at(cl, li, off)
+    base.Rect r = cl^.lines[target].rect
+    return offset_at(l, ci, base.Point(x, r.y + r.h / 2.0))
+
+// The row (option index) at `pt` in a list box or the popup, -1.
+i32 row_at(^const Layout l, i32 ci, base.Point pt):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return -1
+    ^const ControlLayout cl = &l^.controls[ci]
+    for i in 0..<#len(cl^.row_rects):
+        base.Rect r = cl^.row_rects[i]
+        if pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h:
+            return cl^.row_options[i]
+    return -1
+
+// The native part at `pt` in island `ci` (Frame when none in particular), and its rect.
+(PartKind, base.Rect) part_at(^const Layout l, i32 ci, base.Point pt):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return (PartKind.Frame, base.Rect(0.0, 0.0, 0.0, 0.0))
+    ^const ControlLayout cl = &l^.controls[ci]
+    i32 i = i32(#len(cl^.parts)) - 1
+    for i >= 0:
+        Part p = cl^.parts[i]
+        base.Rect r = p.rect
+        bool skip = p.kind == PartKind.Frame || p.kind == PartKind.PopupFrame || p.kind == PartKind.Track || p.kind == PartKind.TrackFill
+        if !skip && pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h:
+            return (p.kind, r)
+        i -= 1
+    // Tracks (under the thumb) count before the frame.
+    for k in 0..<#len(cl^.parts):
+        Part p = cl^.parts[k]
+        base.Rect r = p.rect
+        if (p.kind == PartKind.Track || p.kind == PartKind.TrackFill) && pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h:
+            return (PartKind.Track, r)
+    if cl^.fragment >= 0:
+        return (PartKind.Frame, l^.fragments[cl^.fragment].rect)
+    for k in 0..<#len(cl^.parts):
+        if cl^.parts[k].kind == PartKind.PopupFrame:
+            return (PartKind.PopupFrame, cl^.parts[k].rect)
+    return (PartKind.Frame, cl^.viewport)
+
+// Range: the position 0..1 for x `x` (the thumb's centre travels the content box less a thumb).
+f32 range_position_at(^const Layout l, i32 ci, f32 x):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return 0.0
+    base.Rect cb = l^.controls[ci].content
+    f32 span = cb.w - THUMB_SIZE
+    if span <= 0.0:
+        return 0.0
+    return clamp01((x - cb.x - THUMB_SIZE / 2.0) / span)
+
+// The scroll offset that keeps display offset `off` visible in island `ci`
+// (list box and popup: `off` is an option index whose row is to be shown).
+// Text fields and the popup: the internal offset (forms.Entry.scroll_x/y);
+// textarea and list box: the element's scroll offset.
+base.Point scroll_to_show(^const Layout l, i32 ci, i32 off):
+    if ci < 0 || ci >= i32(#len(l^.controls)):
+        return base.Point(0.0, 0.0)
+    ^const ControlLayout cl = &l^.controls[ci]
+    base.Point sc = cl^.scroll
+    base.Rect target
+    bool rows = cl^.kind == styletree.ControlKind.SelectList || cl^.kind == styletree.ControlKind.SelectMenu
+    if rows:
+        bool found = false
+        for i in 0..<#len(cl^.row_rects):
+            if cl^.row_options[i] == off:
+                target = cl^.row_rects[i]
+                found = true
+                break
+        if !found:
+            return sc
+    else:
+        target = island_caret(cl, off)
+    // Into unscrolled coordinates.
+    if cl^.scroll_applied:
+        target.x += sc.x
+        target.y += sc.y
+    base.Rect vp = cl^.viewport
+    f32 sx = sc.x
+    f32 sy = sc.y
+    if !rows:
+        if target.x < vp.x + sx:
+            sx = target.x - vp.x
+        else if target.x + target.w > vp.x + vp.w + sx:
+            sx = target.x + target.w - vp.x - vp.w
+    if target.y < vp.y + sy:
+        sy = target.y - vp.y
+    else if target.y + target.h > vp.y + vp.h + sy:
+        sy = target.y + target.h - vp.y - vp.h
+    // Clamp to the scroll range.
+    base.Size cs = cl^.content_size
+    f32 mx = maxf(0.0, cs.w - vp.w)
+    f32 my = maxf(0.0, cs.h - vp.h)
+    if cl^.scroll_applied && cl^.fragment >= 0:
+        my = 0.0
+    return base.Point(maxf(0.0, minf(sx, mx)), maxf(0.0, minf(sy, my)))

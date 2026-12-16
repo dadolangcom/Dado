@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.4 -->
-<!-- commit cc341d1a7513 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:geom/earcut
 
 Polygon triangulation by ear clipping, holes included.
@@ -31,6 +31,6 @@ web, and hosted (Linux, macOS and Windows) alike.
 51 declarations, 4 public.
 
 * `distinct enum i32 Error` — Why `triangulate` failed. The numbers are this package's, 1600 to 1699,…
-* `string8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.
+* `[]const char8 message(Error why)` — A sentence for each of this package's codes, and one for any other value.
 * `Error!ref []u32 triangulate([]$T data, []u32 holes, i32 dim = 2) where T is float` — Triangulates a polygon given as flat coordinates, `dim` per vertex, of…
 * `f64 deviation([]$T data, []u32 holes, i32 dim, []u32 triangles) where T is float` — How far `triangles` is from covering the polygon: the difference between…

@@ -1,0 +1,639 @@
+package style
+
+import "core:strings"
+import "vendor:veneer/css/selectors"
+import lexbor "vendor:lexbor"
+
+// Invalidation: which elements a change can
+// restyle.
+//
+// When the sheets are collected, every selector of every style rule is
+// read once for its *features*: class names, ids, attribute names and the
+// pseudo-classes whose answer can change without the tree changing (user
+// action, structure, form state, …). For each feature `Features` keeps
+// where it occurs:
+//
+// - in a subject compound (the rightmost compound, through `:is()`,
+//   `:where()` and `:not()` arguments in it): the element itself may change,
+//   but only when it can be the subject — the subject compound's rule key
+//   (its id, a class or its type, as the rule index buckets it) is kept in
+//   `self_keys`, so `.row:hover` restyles a hovered `.row` and nothing else;
+// - left of a descendant or child combinator: the element's subtree (`desc`),
+//   when the element can match the compound the feature is in (its key
+//   again: `.row:hover .date` restyles a hovered `.row`'s subtree, not the
+//   `body`'s, though `body` is hovered too);
+// - left of a `+` or `~` combinator: its following siblings and their
+//   subtrees (`sibling`), with the same filter;
+// - inside `:has()` (`in_has`): the `:has()` anchors that can see the
+//   element — its ancestors (and, for a change of the children, the parent
+//   itself) — each filtered as the compound holding the `:has()` is (the
+//   `:has` pseudo-class is a feature like the others: `.radio:has(:checked)`
+//   restyles the `.radio` ancestors of a checkbox whose state changed, and
+//   nothing else). Only when a `:has()` argument uses `+` or `~` (anchors may
+//   be siblings) is everything restyled.
+//
+// A feature that occurs nowhere restyles nothing: toggling a class no
+// selector names, or hovering over rows when no `:hover` rule can match
+// them, costs no style work.
+//
+// `mark_dirty` turns a restyle's changes into dirty marks (DIRTY_SELF: match
+// the element again; DIRTY_SUBTREE: and every element below it):
+// - an attribute: `class` (each token added or removed), `id` (old and new),
+//   any other name (its `[name]` feature and every attribute-dependent
+//   pseudo-class: `:checked`, `:disabled`, `:link`, …) — plus the element
+//   itself, except for `class` and `id` (its hints or style="" may have
+//   changed; with generated content, `attr()` may read it); `lang`, `dir`
+//   and `disabled` mark the subtree;
+// - a child inserted or removed: the inserted subtree; the structural
+//   pseudo-classes (`:first-child`, `:nth-child()`, `:empty`, …) of the
+//   parent's children; with sibling combinators, the following siblings
+//   (all children on a removal);
+// - a text node: `:empty` and `:blank` of its parent;
+// - the user-action state (`Environment.hover_node`, …): the elements whose
+//   `:hover`/`:active` (the node and its ancestors), `:focus`,
+//   `:focus-within`, `:focus-visible`, `:target`, `:target-within` answer
+//   changed;
+// - a form state change the host reports (`Invalidation.states`): that
+//   pseudo-class on that element.
+
+// Dirty marks.
+const u8 DIRTY_SELF = 1
+const u8 DIRTY_SUBTREE = 2
+
+// What kind of DOM change a Change is (dom's mutation log).
+enum i32 ChangeKind: (ChildList, Text, Attribute)
+
+// One DOM change since the last restyle.
+type Change:
+    ChangeKind kind
+    // ChildList: the parent; Text: the text node; Attribute: the element.
+    lexbor.Node target
+    // ChildList: the child inserted or removed.
+    lexbor.Node child
+    bool inserted
+    // Attribute: its lowercase name, the value before, and whether it was present.
+    []const char8 name
+    []const char8 old_value
+    bool had_old
+
+// A form-state pseudo-class whose answer may have changed for an element.
+type StateChange:
+    lexbor.Node node
+    selectors.Pseudo pseudo
+
+// What changed since the last restyle, as the host knows it.
+type Invalidation:
+    // Compute every element's style again (sheets are kept).
+    bool all
+    // `changes` lists every DOM change; false: the DOM may have changed in
+    // any way (then every element is computed again).
+    bool complete
+    // Collect the sheets again (the parser added nodes, …).
+    bool sheets
+    []Change changes
+    []StateChange states
+    // Elements whose animated values need their style computed again
+    // (anim_hook.dado applies them): lexbor element addresses.
+    []lexbor.Node animated
+
+// Where one feature occurs (see the file comment). `*_any`: in a compound
+// with no id, class or type to filter on; otherwise the compound's key is in
+// `Features.self_keys` / `desc_keys` / `sib_keys` with the feature.
+type FeatureInfo:
+    bool self_any
+    bool desc_any
+    bool sib_any
+    // Occurs inside a `:has()` argument.
+    bool in_has
+
+// The features of a session's selectors.
+type Features:
+    {u64: i32} index
+    ref []FeatureInfo infos
+    // (feature, key of the compound it is in) pairs.
+    {u64: bool} self_keys
+    {u64: bool} desc_keys
+    {u64: bool} sib_keys
+    // Some selector has a `+` or `~` combinator / uses `:has()`.
+    bool sibling_combinators
+    bool has_has
+    // A `:has()` argument has a `+` or `~` combinator (its anchors may be
+    // siblings of the elements it matches).
+    bool has_sibling
+    // The structural pseudo-classes used.
+    ref []selectors.Pseudo structural
+    // The attribute-dependent pseudo-classes used.
+    ref []selectors.Pseudo attr_pseudos
+
+private const u64 FK_CLASS = 1
+private const u64 FK_ID = 2
+private const u64 FK_ATTR = 3
+private const u64 FK_PSEUDO = 4
+
+private u64 feat_text(u64 kind, []const char8 t, bool lower):
+    u64 h = (14695981039346656037 ~ kind) * 1099511628211
+    for c in t:
+        char8 d = c
+        if lower && c >= 'A' && c <= 'Z':
+            d = char8(i32(c) + 32)
+        h = (h ~ u64(u8(d))) * 1099511628211
+    return h
+
+private u64 feat_pseudo(selectors.Pseudo p):
+    u64 h = (14695981039346656037 ~ FK_PSEUDO) * 1099511628211
+    return (h ~ u64(i64(i32(p)) + 1000)) * 1099511628211
+
+// The subject-key hashes, as `subject_key` makes them.
+private const u64 SK_ID = 11
+private const u64 SK_CLASS = 12
+private const u64 SK_TAG = 13
+
+private u64 pair(u64 feat, u64 key):
+    return (feat * 31) ~ (key * 1099511628211 + 7)
+
+private const [12]selectors.Pseudo STRUCTURAL = [
+    selectors.Pseudo.Empty, selectors.Pseudo.FirstChild, selectors.Pseudo.LastChild, selectors.Pseudo.OnlyChild,
+    selectors.Pseudo.NthChild, selectors.Pseudo.NthLastChild, selectors.Pseudo.FirstOfType, selectors.Pseudo.LastOfType,
+    selectors.Pseudo.OnlyOfType, selectors.Pseudo.NthOfType, selectors.Pseudo.NthLastOfType, selectors.Pseudo.Blank,
+]
+
+private const [28]selectors.Pseudo ATTR_DEPENDENT = [
+    selectors.Pseudo.AnyLink, selectors.Pseudo.Link, selectors.Pseudo.LocalLink, selectors.Pseudo.Enabled,
+    selectors.Pseudo.Disabled, selectors.Pseudo.ReadOnly, selectors.Pseudo.ReadWrite, selectors.Pseudo.PlaceholderShown,
+    selectors.Pseudo.Default, selectors.Pseudo.Checked, selectors.Pseudo.Indeterminate, selectors.Pseudo.Blank,
+    selectors.Pseudo.Valid, selectors.Pseudo.Invalid, selectors.Pseudo.InRange, selectors.Pseudo.OutOfRange,
+    selectors.Pseudo.Required, selectors.Pseudo.Optional, selectors.Pseudo.UserValid, selectors.Pseudo.UserInvalid,
+    selectors.Pseudo.Open, selectors.Pseudo.Lang, selectors.Pseudo.Dir, selectors.Pseudo.Defined,
+    selectors.Pseudo.Modal, selectors.Pseudo.PopoverOpen, selectors.Pseudo.Root, selectors.Pseudo.Scope,
+]
+
+// Whether `p` is a structural pseudo-class (it depends on siblings or children).
+bool is_structural(selectors.Pseudo p):
+    for q in STRUCTURAL:
+        if q == p:
+            return true
+    return false
+
+// Whether `p` can change answer when an attribute changes (other than class and id).
+bool is_attr_dependent(selectors.Pseudo p):
+    for q in ATTR_DEPENDENT:
+        if q == p:
+            return true
+    return false
+
+private i32 info_of(^Features f, u64 feat):
+    i32 i = -1
+    try i = f^.index[feat] else:
+        i = -1
+    if i >= 0:
+        return i
+    FeatureInfo fi
+    f^.infos = #append(f^.infos, fi)
+    i = i32(#len(f^.infos) - 1)
+    f^.index[feat] = i
+    return i
+
+private void note(^Features f, u64 feat, bool subject, bool sibling, bool in_has, u64 subj, bool subj_any, u64 ckey, bool ckey_any):
+    i32 i = info_of(f, feat)
+    if in_has:
+        f^.infos[i].in_has = true
+    else if subject:
+        // The compound the feature is in must match for its change to
+        // matter: its own key, else the subject's.
+        if !ckey_any:
+            f^.self_keys[pair(feat, ckey)] = true
+        else if !subj_any:
+            f^.self_keys[pair(feat, subj)] = true
+        else:
+            f^.infos[i].self_any = true
+    else if sibling:
+        if ckey_any:
+            f^.infos[i].sib_any = true
+        else:
+            f^.sib_keys[pair(feat, ckey)] = true
+    else:
+        if ckey_any:
+            f^.infos[i].desc_any = true
+        else:
+            f^.desc_keys[pair(feat, ckey)] = true
+
+// The key of a compound, as `selectors.rule_key` takes it of a subject
+// compound: its id, else its first class, else its type (lowercase); `any`
+// when it has none of them.
+private (u64, bool) compound_key(^selectors.Selectors sel, selectors.Compound cp):
+    i32 class_at = -1
+    i32 type_at = -1
+    for i in 0..<cp.simple_count:
+        selectors.Simple sm = sel^.simples[cp.first_simple + i]
+        if sm.kind == selectors.SimpleKind.Id:
+            return (subject_hash(SK_ID, sel^.text(sm.text, sm.text_len), false), false)
+        if sm.kind == selectors.SimpleKind.Class && class_at < 0:
+            class_at = cp.first_simple + i
+        if sm.kind == selectors.SimpleKind.Type && type_at < 0:
+            type_at = cp.first_simple + i
+    if class_at >= 0:
+        selectors.Simple sm = sel^.simples[class_at]
+        return (subject_hash(SK_CLASS, sel^.text(sm.text, sm.text_len), false), false)
+    if type_at >= 0:
+        selectors.Simple sm = sel^.simples[type_at]
+        return (subject_hash(SK_TAG, sel^.text(sm.lower, sm.lower_len), true), false)
+    return (0, true)
+
+private void add_pseudo_once(^ref []selectors.Pseudo list, selectors.Pseudo p):
+    for q in list^:
+        if q == p:
+            return
+    list^ = #append(list^, p)
+
+// Reads complex selector `c` (nested in a subject compound when `subject_path`).
+// `okey`/`okey_any`: the key of the compound `c` is an argument of (`:is()`,
+// `:not()`, …: its last compound matches the same element, so a keyless one
+// is filtered by the outer key); `okey_any` at the top level.
+private void analyze(^Features f, ^selectors.Selectors sel, i32 c, u64 subj, bool subj_any, bool subject_path, bool sib_path, bool in_has, u64 okey = 0, bool okey_any = true):
+    selectors.Complex cx = sel^.complexes[c]
+    if cx.compound_count == 0:
+        return
+    i32 last = cx.compound_count - 1
+    for k in 0..<cx.compound_count:
+        selectors.Compound cp = sel^.compounds[cx.first_compound + k]
+        if cp.combinator == selectors.Combinator.NextSibling || cp.combinator == selectors.Combinator.SubsequentSibling:
+            f^.sibling_combinators = true
+            if in_has:
+                f^.has_sibling = true
+        bool subject = subject_path && k == last
+        (u64 ckey, bool ckey_any) = compound_key(sel, cp)
+        // The outer compound filters at least as well as the argument's own
+        // key (in `.field:not(.empty)`, `.empty` is the very feature).
+        if k == last && !okey_any:
+            ckey = okey
+            ckey_any = false
+        bool sib = sib_path
+        for j in (k + 1)..<cx.compound_count:
+            selectors.Combinator cb = sel^.compounds[cx.first_compound + j].combinator
+            if cb == selectors.Combinator.NextSibling || cb == selectors.Combinator.SubsequentSibling:
+                sib = true
+        for si in 0..<cp.simple_count:
+            selectors.Simple sm = sel^.simples[cp.first_simple + si]
+            if sm.kind == selectors.SimpleKind.Class:
+                note(f, feat_text(FK_CLASS, sel^.text(sm.text, sm.text_len), false), subject, sib, in_has, subj, subj_any, ckey, ckey_any)
+            else if sm.kind == selectors.SimpleKind.Id:
+                note(f, feat_text(FK_ID, sel^.text(sm.text, sm.text_len), false), subject, sib, in_has, subj, subj_any, ckey, ckey_any)
+            else if sm.kind == selectors.SimpleKind.Attribute:
+                note(f, feat_text(FK_ATTR, sel^.text(sm.text, sm.text_len), true), subject, sib, in_has, subj, subj_any, ckey, ckey_any)
+            else if sm.kind == selectors.SimpleKind.PseudoClass:
+                note(f, feat_pseudo(sm.pseudo), subject, sib, in_has, subj, subj_any, ckey, ckey_any)
+                if is_structural(sm.pseudo):
+                    add_pseudo_once(&f^.structural, sm.pseudo)
+                if is_attr_dependent(sm.pseudo):
+                    add_pseudo_once(&f^.attr_pseudos, sm.pseudo)
+                if sm.pseudo == selectors.Pseudo.Has:
+                    f^.has_has = true
+            if sm.list >= 0:
+                bool is_has = sm.kind == selectors.SimpleKind.PseudoClass && sm.pseudo == selectors.Pseudo.Has
+                bool nested_has = in_has || is_has
+                selectors.SelectorList sl = sel^.lists[sm.list]
+                for q in 0..<sl.count:
+                    // A `:has()` argument matches other elements: no outer key.
+                    analyze(f, sel, sl.first + q, subj, subj_any, subject, sib, nested_has, ckey, ckey_any || is_has)
+
+// The hash of a subject key.
+private u64 subject_hash(u64 kind, []const char8 t, bool lower):
+    return feat_text(kind + 100, t, lower)
+
+// Reads every style rule's selectors into `s.feats`.
+void build_features(^Session s):
+    ^Engine e = &s^.e
+    for rr in e^.rules:
+        if rr.kind != RuleKind.Style || rr.selectors < 0:
+            continue
+        selectors.SelectorList sl = e^.sel.lists[rr.selectors]
+        for q in 0..<sl.count:
+            i32 c = sl.first + q
+            selectors.RuleKey k = selectors.rule_key(&e^.sel, c)
+            u64 subj = 0
+            bool any = false
+            if k.kind == selectors.KeyKind.Id:
+                subj = subject_hash(SK_ID, e^.sel.text(k.text, k.len), false)
+            else if k.kind == selectors.KeyKind.Class:
+                subj = subject_hash(SK_CLASS, e^.sel.text(k.text, k.len), false)
+            else if k.kind == selectors.KeyKind.Tag:
+                subj = subject_hash(SK_TAG, e^.sel.text(k.text, k.len), true)
+            else:
+                any = true
+            analyze(&s^.feats, &e^.sel, c, subj, any, true, false, false)
+
+// ── marking ─────────────────────────────────────────────────────────────────
+
+private void mark(^Session s, lexbor.Node el, u8 flags):
+    if el == nil || !lexbor.is_element(el):
+        return
+    u64 key = lexbor.node_key(el)
+    u8 old = 0
+    try old = s^.dirty[key] else:
+        old = 0
+    u8 f = flags
+    if (f & DIRTY_SUBTREE) != 0:
+        f = f | DIRTY_SELF
+    s^.dirty[key] = old | f
+
+private bool class_key_match({u64: bool} keys, u64 feat, []const char8 cls):
+    i32 n = i32(#len(cls))
+    i32 i = 0
+    for i < n:
+        for i < n && is_space(cls[i]):
+            i += 1
+        i32 b = i
+        for i < n && !is_space(cls[i]):
+            i += 1
+        if i > b && pair(feat, subject_hash(SK_CLASS, cls[b..<i], false)) in keys:
+            return true
+    return false
+
+// Whether `el` can match a compound whose key is paired with `feat` in
+// `keys`, with its classes and id as they are now or as `old_class` and
+// `old_id` say they were (a class or id change: the key may be the very
+// token that went away).
+private bool key_match({u64: bool} keys, u64 feat, lexbor.Node el, []const char8 old_class, []const char8 old_id):
+    ([]const char8 id, bool has_id) = lexbor.get_attr(el, "id")
+    if has_id && #len(id) > 0 && pair(feat, subject_hash(SK_ID, id, false)) in keys:
+        return true
+    if #len(old_id) > 0 && pair(feat, subject_hash(SK_ID, old_id, false)) in keys:
+        return true
+    if pair(feat, subject_hash(SK_TAG, lexbor.local_name(el), true)) in keys:
+        return true
+    ([]const char8 cls, bool has_cls) = lexbor.get_attr(el, "class")
+    if has_cls && class_key_match(keys, feat, cls):
+        return true
+    return #len(old_class) > 0 && class_key_match(keys, feat, old_class)
+
+// Marks what a change of feature `feat` on `el` can restyle; answers true
+// when everything must be (a feature inside a `:has()` whose anchors may be
+// siblings). `old_class`, `old_id`: the element's class and id before this
+// change, when it changed them.
+private bool apply_feature(^Session s, u64 feat, lexbor.Node el, []const char8 old_class = "", []const char8 old_id = ""):
+    i32 i = -1
+    try i = s^.feats.index[feat] else:
+        i = -1
+    if i < 0 || el == nil || !lexbor.is_element(el):
+        return false
+    FeatureInfo fi = s^.feats.infos[i]
+    if fi.in_has && apply_has(s, el, false):
+        return true
+    apply_keys(s, fi, feat, el, old_class, old_id)
+    return false
+
+// The `:has()` anchors that may answer differently when something about
+// `el` changed (`inclusive`: its children changed, so `el` too): its
+// ancestors, each marked as a change of the `:has` feature marks it (the
+// key of the compound holding the `:has()`). True when anchors may be
+// siblings (`+`/`~` in a `:has()` argument): restyle everything.
+private bool apply_has(^Session s, lexbor.Node el, bool inclusive):
+    if s^.feats.has_sibling:
+        return true
+    u64 hf = feat_pseudo(selectors.Pseudo.Has)
+    i32 hi = -1
+    try hi = s^.feats.index[hf] else:
+        hi = -1
+    if hi < 0:
+        // `:has()` only where its anchors cannot be told (nested): all.
+        return true
+    FeatureInfo hinfo = s^.feats.infos[hi]
+    lexbor.Node a = el if inclusive else lexbor.parent(el)
+    for a != nil && lexbor.is_element(a):
+        apply_keys(s, hinfo, hf, a, "", "")
+        a = lexbor.parent(a)
+    return false
+
+// The marks of feature `feat` (info `fi`) changing on `el` outside `:has()`.
+private void apply_keys(^Session s, FeatureInfo fi, u64 feat, lexbor.Node el, []const char8 old_class, []const char8 old_id):
+    if fi.self_any || key_match(s^.feats.self_keys, feat, el, old_class, old_id):
+        mark(s, el, DIRTY_SELF)
+    if fi.desc_any || key_match(s^.feats.desc_keys, feat, el, old_class, old_id):
+        mark(s, el, DIRTY_SUBTREE)
+    if fi.sib_any || key_match(s^.feats.sib_keys, feat, el, old_class, old_id):
+        mark(s, el, DIRTY_SUBTREE)
+        lexbor.Node sib = lexbor.next_sibling(el)
+        for sib != nil:
+            mark(s, sib, DIRTY_SUBTREE)
+            sib = lexbor.next_sibling(sib)
+
+// The space-separated tokens of `list` that are not in `other`, each applied as a class feature.
+private bool class_diff(^Session s, lexbor.Node el, []const char8 list, []const char8 other, []const char8 old_class):
+    i32 n = i32(#len(list))
+    i32 i = 0
+    for i < n:
+        for i < n && is_space(list[i]):
+            i += 1
+        i32 b = i
+        for i < n && !is_space(list[i]):
+            i += 1
+        if i > b && !has_token(other, list[b..<i]):
+            if apply_feature(s, feat_text(FK_CLASS, list[b..<i], false), el, old_class):
+                return true
+    return false
+
+private bool has_token([]const char8 list, []const char8 tok):
+    i32 n = i32(#len(list))
+    i32 i = 0
+    for i < n:
+        for i < n && is_space(list[i]):
+            i += 1
+        i32 b = i
+        for i < n && !is_space(list[i]):
+            i += 1
+        if i > b && list[b..<i] == tok:
+            return true
+    return false
+
+// Whether the previous walk gave `el` generated content (a marker, ::before or ::after).
+private bool had_generated(^Session s, lexbor.Node el):
+    if !s^.prev_valid:
+        return false
+    i32 pc = -1
+    try pc = s^.prev_of[lexbor.node_key(el)] else:
+        pc = -1
+    if pc < 0:
+        return false
+    ElemCache c = s^.prev[pc]
+    return c.list_item || c.has_before || c.has_after
+
+private bool apply_attribute(^Session s, ^const Change c):
+    lexbor.Node el = c^.target
+    if c^.name == "class":
+        ([]const char8 now, bool _) = lexbor.get_attr(el, "class")
+        if class_diff(s, el, now, c^.old_value, c^.old_value) || class_diff(s, el, c^.old_value, now, c^.old_value):
+            return true
+        // `[class~=x]` and the like.
+        if apply_feature(s, feat_text(FK_ATTR, "class", true), el, c^.old_value):
+            return true
+        if had_generated(s, el):
+            mark(s, el, DIRTY_SELF)
+        return false
+    if c^.name == "id":
+        ([]const char8 now, bool has) = lexbor.get_attr(el, "id")
+        if has && #len(now) > 0 && apply_feature(s, feat_text(FK_ID, now, false), el, "", c^.old_value):
+            return true
+        if c^.had_old && #len(c^.old_value) > 0 && apply_feature(s, feat_text(FK_ID, c^.old_value, false), el, "", c^.old_value):
+            return true
+        if apply_feature(s, feat_text(FK_ATTR, "id", true), el, "", c^.old_value):
+            return true
+        if had_generated(s, el):
+            mark(s, el, DIRTY_SELF)
+        return false
+    // `data-*` and `aria-*` make no presentational hint and answer no
+    // pseudo-class: only selectors naming them and `attr()` in generated
+    // content can see them (a pooled row's `data-id`, rewritten on every
+    // filter, restyles nothing).
+    bool inert = strings.starts_with(c^.name, "data-") || strings.starts_with(c^.name, "aria-")
+    if !inert || had_generated(s, el):
+        mark(s, el, DIRTY_SELF)
+    if c^.name == "lang" || c^.name == "dir" || c^.name == "disabled" || c^.name == "xml:lang":
+        mark(s, el, DIRTY_SUBTREE)
+    if apply_feature(s, feat_text(FK_ATTR, c^.name, true), el):
+        return true
+    if inert:
+        return false
+    for p in s^.feats.attr_pseudos:
+        if apply_feature(s, feat_pseudo(p), el):
+            return true
+    return false
+
+// The structural pseudo-classes of each element child of `parent`, and `:empty`/`:blank` of `parent`.
+private bool apply_structural(^Session s, lexbor.Node parent):
+    for p in s^.feats.structural:
+        if p == selectors.Pseudo.Empty || p == selectors.Pseudo.Blank:
+            if apply_feature(s, feat_pseudo(p), parent):
+                return true
+            continue
+        lexbor.Node ch = lexbor.first_child(parent)
+        for ch != nil:
+            if lexbor.is_element(ch) && apply_feature(s, feat_pseudo(p), ch):
+                return true
+            ch = lexbor.next_sibling(ch)
+    return false
+
+private bool apply_child_list(^Session s, ^const Change c):
+    lexbor.Node par = c^.target
+    if s^.feats.has_has && apply_has(s, par, true):
+        return true
+    if c^.inserted && c^.child != nil:
+        mark(s, c^.child, DIRTY_SUBTREE)
+    if apply_structural(s, par):
+        return true
+    if s^.feats.sibling_combinators:
+        lexbor.Node from = lexbor.first_child(par)
+        if c^.inserted && c^.child != nil && lexbor.parent(c^.child) == par:
+            from = c^.child
+        for from != nil:
+            mark(s, from, DIRTY_SUBTREE)
+            from = lexbor.next_sibling(from)
+    return false
+
+// The elements and their ancestors (elements only).
+private {u64: bool} chains_of([]lexbor.Node nodes):
+    {u64: bool} out
+    for n in nodes:
+        lexbor.Node c = n
+        for c != nil && lexbor.is_element(c):
+            out[lexbor.node_key(c)] = true
+            c = lexbor.parent(c)
+    return out
+
+private bool same_list([]lexbor.Node a, []lexbor.Node b):
+    if #len(a) != #len(b):
+        return false
+    for i in 0..<#len(a):
+        if a[i] != b[i]:
+            return false
+    return true
+
+// Applies `p` to every element whose membership in the chains (`chain`:
+// the nodes and their ancestors; else the nodes alone) differs between
+// `old` and `now`.
+private bool apply_state(^Session s, []lexbor.Node old, []lexbor.Node now, selectors.Pseudo p, bool chain):
+    if same_list(old, now):
+        return false
+    u64 feat = feat_pseudo(p)
+    if !(feat in s^.feats.index):
+        return false
+    if !chain:
+        for n in old:
+            if !in_nodes(now, n) && apply_feature(s, feat, n):
+                return true
+        for n in now:
+            if !in_nodes(old, n) && apply_feature(s, feat, n):
+                return true
+        return false
+    {u64: bool} a = chains_of(old)
+    {u64: bool} b = chains_of(now)
+    for n in old:
+        lexbor.Node c = n
+        for c != nil && lexbor.is_element(c):
+            if !(lexbor.node_key(c) in b) && apply_feature(s, feat, c):
+                return true
+            c = lexbor.parent(c)
+    for n in now:
+        lexbor.Node c = n
+        for c != nil && lexbor.is_element(c):
+            if !(lexbor.node_key(c) in a) && apply_feature(s, feat, c):
+                return true
+            c = lexbor.parent(c)
+    return false
+
+private bool in_nodes([]lexbor.Node xs, lexbor.Node n):
+    for x in xs:
+        if x == n:
+            return true
+    return false
+
+// Marks the elements the changes and the state changes can restyle
+// (`s.dirty`); answers (a walk is needed, every element must be computed).
+(bool, bool) mark_dirty(^Session s, ^const Invalidation inv):
+    bool walk = false
+    for a in inv^.animated:
+        mark(s, lexbor.Node(a), DIRTY_SELF)
+        walk = true
+    for i in 0..<#len(inv^.changes):
+        Change c = inv^.changes[i]
+        if c.kind == ChangeKind.Attribute:
+            if apply_attribute(s, &c):
+                return (true, true)
+        else if c.kind == ChangeKind.Text:
+            walk = true
+            lexbor.Node par = lexbor.parent(c.target)
+            if par != nil && lexbor.is_element(par):
+                // Only `:empty`/`:blank` of the parent can see a text (also
+                // inside `:has()`: apply_feature finds its anchors).
+                for p in s^.feats.structural:
+                    if (p == selectors.Pseudo.Empty || p == selectors.Pseudo.Blank) && apply_feature(s, feat_pseudo(p), par):
+                        return (true, true)
+        else:
+            walk = true
+            if apply_child_list(s, &c):
+                return (true, true)
+    for sc in inv^.states:
+        if apply_feature(s, feat_pseudo(sc.pseudo), sc.node):
+            return (true, true)
+    ^selectors.MatchContext m = &s^.e.mctx
+    if apply_state(s, s^.old_hovered, m^.hovered, selectors.Pseudo.Hover, true):
+        return (true, true)
+    if apply_state(s, s^.old_active, m^.active, selectors.Pseudo.Active, true):
+        return (true, true)
+    if apply_state(s, s^.old_focused, m^.focused, selectors.Pseudo.Focus, false):
+        return (true, true)
+    if apply_state(s, s^.old_focused, m^.focused, selectors.Pseudo.FocusWithin, true):
+        return (true, true)
+    if apply_state(s, s^.old_focus_visible, m^.focus_visible, selectors.Pseudo.FocusVisible, false):
+        return (true, true)
+    if s^.old_target != m^.target:
+        ref []lexbor.Node ot
+        ref []lexbor.Node nt
+        if s^.old_target != nil:
+            ot = #append(ot, s^.old_target)
+        if m^.target != nil:
+            nt = #append(nt, m^.target)
+        if apply_state(s, ot, nt, selectors.Pseudo.Target, false) || apply_state(s, ot, nt, selectors.Pseudo.TargetWithin, true):
+            return (true, true)
+    if #len(s^.dirty) > 0:
+        walk = true
+    return (walk, false)

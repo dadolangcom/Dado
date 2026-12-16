@@ -1,0 +1,371 @@
+// package values: CSS value grammars → typed specified values, CSS Values 4
+// math functions, and the subset gate (SUBSET.md rules 1–5).
+//
+// `parse_declaration` (gate.dado) is the entry point: one declaration of a
+// parsed stylesheet in, zero or more `Specified` (longhand, value) pairs out,
+// appended to the document's `Values` store, and every reason a declaration
+// is dropped reported to the `diag.List`.
+//
+// The store is flat and index-linked (ARCHITECTURE.md): `nodes` holds every
+// value node; a list's or function's children are a run of `kids`; text
+// (strings, custom idents, function names, custom property names) lives in
+// `pool` as (begin, len); calc trees are `calc` nodes whose children are runs
+// of `calc_kids`; colours are `colors`.
+package values
+
+import "core:strings"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import "vendor:veneer/css/syntax"
+import "vendor:veneer/css/props"
+import "vendor:veneer/css/color"
+
+// What a value node is. The meaning of `Node`'s slots depends on it (see Node).
+enum i32 NodeKind: (
+    // a: Kw
+    Keyword,
+    // num
+    Number,
+    // num (a whole number)
+    Integer,
+    // num (50% is 50)
+    Percentage,
+    // num, a: Unit
+    Dimension,
+    // a, b: text in pool (unescaped)
+    String,
+    // a, b: text in pool (case kept)
+    CustomIdent,
+    // a, b: the url in pool (kept only so it can be reported; never loaded)
+    Url,
+    // a: index in `colors`
+    Color,
+    // a: root in `calc`; b: the result's Cat; c: 1 when a length-percentage
+    // mixes in percentages; d: RANGE_* bits (clamp at computed time)
+    Calc,
+    // a: Sep; b, c: children = kids[b ..< b + c]
+    List,
+    // a, d: name in pool (lowercase as written); b, c: argument nodes in kids
+    Function,
+    // A value containing var(): a: sheet id, b..<c: its token range in that
+    // sheet; d: the shorthand's PropId when a longhand of a shorthand, else -1.
+    // Variables 1: assumed valid now, re-parsed after substitution.
+    Pending,
+    // a: Wide
+    WideKeyword,
+    // A custom property's value: a: sheet id, b..<c: its token range.
+    Raw,
+    // `display`, normalised (Display 3): a: outside Kw (Block, Inline, RunIn)
+    // or -1; b: inside Kw (Flow, FlowRoot, Flex) or -1; c: 1 for list-item;
+    // d: box Kw (Contents, None) or -1 (then a and b are set).
+    Display,
+)
+
+// How a List's children are separated.
+enum i32 Sep: (Space, Comma, Slash)
+
+// Node flag: the value came from a math function that simplified to a single
+// number or dimension; out-of-range values were clamped instead of rejected.
+const u8 FROM_CALC = 1
+
+// Range bits for a Calc node's `d`: clamp the result at computed-value time
+// (Values 4 §10.12).
+const i32 RANGE_NONNEG = 1
+const i32 RANGE_INTEGER = 2
+const i32 RANGE_POSITIVE_INT = 4
+
+// One value node.
+type Node:
+    NodeKind kind
+    u8 flags
+    i32 a
+    i32 b
+    i32 c
+    i32 d
+    f64 num
+    base.Span span
+
+// What a colour value is.
+enum i32 ColorKind: (Rgba, CurrentColor, System)
+
+// A colour value. `Rgba`: `rgba` is the colour in sRGB (gamut-mapped, straight
+// alpha), and the authored form is kept too: `space` and its components
+// `c0..c2` in that space's own units, `alpha` (0..1), `none` (css/color's
+// NONE_* bits) and `legacy` (hex, a named colour or the comma syntax).
+// `CurrentColor` is kept as a keyword until computed-value time. `System`:
+// `system` indexes `SYSTEM_COLORS` (= `color.SystemColor`); its value comes
+// from the host.
+type ColorVal:
+    ColorKind kind
+    base.Color rgba
+    i32 system
+    color.Space space
+    f64 c0
+    f64 c1
+    f64 c2
+    f64 alpha
+    u8 none
+    bool legacy
+
+// One declaration's result: a longhand and its specified value. Logical
+// longhands keep their logical id (the cascade maps them, since the mapping
+// depends on the writing mode). For a custom property `prop` is NO_PROP and
+// `name`/`name_len` give its name in the pool.
+type Specified:
+    props.PropId prop
+    i32 value
+    bool important
+    // The declaration (name through value or `!important`).
+    base.Span span
+    // The declaration's index in its stylesheet, and the caller's sheet id.
+    i32 decl
+    i32 sheet
+    i32 name
+    i32 name_len
+
+// The run of `Values.out` one declaration produced; `count` 0 when dropped.
+type DeclResult: (i32 begin, i32 count)
+
+// The per-document store of specified values.
+type Values:
+    ref []Node nodes
+    ref []i32 kids
+    ref []char8 pool
+    ref []ColorVal colors
+    ref []CalcNode calc
+    ref []i32 calc_kids
+    ref []Specified out
+
+    // Appends a node; answers its index.
+    i32 add(^self, Node n):
+        self.nodes = #append(self.nodes, n)
+        return i32(#len(self.nodes) - 1)
+
+    // Copies `t` into the pool; answers its begin.
+    i32 intern(^self, []const char8 t):
+        i32 b = i32(#len(self.pool))
+        for c in t:
+            self.pool = #append(self.pool, c)
+        return b
+
+    // The pool text at (begin, len).
+    []const char8 pool_text(^self, i32 begin, i32 len):
+        []const char8 all = self.pool
+        return all[begin..<(begin + len)]
+
+    // The text of a String, CustomIdent, Url or Function node ("" otherwise).
+    []const char8 text(^self, i32 node):
+        Node n = self.nodes[node]
+        if n.kind == NodeKind.String || n.kind == NodeKind.CustomIdent || n.kind == NodeKind.Url:
+            return self.pool_text(n.a, n.b)
+        if n.kind == NodeKind.Function:
+            return self.pool_text(n.a, n.d)
+        return ""
+
+    // The children of a List or the arguments of a Function (empty otherwise).
+    []i32 children(^self, i32 node):
+        Node n = self.nodes[node]
+        if n.kind != NodeKind.List && n.kind != NodeKind.Function:
+            return nil
+        return self.kids[n.b..<(n.b + n.c)]
+
+    // Whether node `node` is the keyword `k`.
+    bool is_kw(^self, i32 node, Kw k):
+        if node < 0:
+            return false
+        Node n = self.nodes[node]
+        return n.kind == NodeKind.Keyword && n.a == i32(k)
+
+    // The colour of a Color node.
+    ColorVal color(^self, i32 node):
+        return self.colors[self.nodes[node].a]
+
+    // The results of one declaration.
+    []Specified results(^self, DeclResult r):
+        return self.out[r.begin..<(r.begin + r.count)]
+
+    // Frees every array. Not needed under a document arena.
+    void free(^self):
+        #delete(self.nodes)
+        #delete(self.kids)
+        #delete(self.pool)
+        #delete(self.colors)
+        #delete(self.calc)
+        #delete(self.calc_kids)
+        #delete(self.out)
+
+// Node constructors -------------------------------------------------------
+
+i32 new_keyword(^Values v, Kw k, base.Span sp):
+    return v.add(Node(NodeKind.Keyword, 0, i32(k), 0, 0, -1, 0.0, sp))
+
+i32 new_number(^Values v, NodeKind kind, f64 x, base.Span sp):
+    return v.add(Node(kind, 0, 0, 0, 0, -1, x, sp))
+
+i32 new_dimension(^Values v, f64 x, Unit u, base.Span sp):
+    return v.add(Node(NodeKind.Dimension, 0, i32(u), 0, 0, -1, x, sp))
+
+i32 new_text(^Values v, NodeKind kind, []const char8 t, base.Span sp):
+    i32 b = v.intern(t)
+    return v.add(Node(kind, 0, b, i32(#len(t)), 0, -1, 0.0, sp))
+
+i32 new_color(^Values v, ColorVal c, base.Span sp):
+    v.colors = #append(v.colors, c)
+    return v.add(Node(NodeKind.Color, 0, i32(#len(v.colors) - 1), 0, 0, -1, 0.0, sp))
+
+i32 new_wide(^Values v, Wide w, base.Span sp):
+    return v.add(Node(NodeKind.WideKeyword, 0, i32(w), 0, 0, -1, 0.0, sp))
+
+// A List of `items` (copied into kids).
+i32 new_list(^Values v, Sep sep, []i32 items, base.Span sp):
+    i32 b = i32(#len(v.kids))
+    for x in items:
+        v.kids = #append(v.kids, x)
+    return v.add(Node(NodeKind.List, 0, i32(sep), b, i32(#len(items)), -1, 0.0, sp))
+
+// A Function node `name(args…)`.
+i32 new_function(^Values v, []const char8 name, []i32 args, base.Span sp):
+    i32 nb = v.intern(name)
+    i32 b = i32(#len(v.kids))
+    for x in args:
+        v.kids = #append(v.kids, x)
+    return v.add(Node(NodeKind.Function, 0, nb, b, i32(#len(args)), i32(#len(name)), 0.0, sp))
+
+// A Pending (var()) or Raw (custom property) node over tokens [b, e) of sheet `sheet`.
+i32 new_tokens(^Values v, NodeKind kind, i32 sheet, i32 b, i32 e, i32 shorthand, base.Span sp):
+    return v.add(Node(kind, 0, sheet, b, e, shorthand, 0.0, sp))
+
+// Parsing state ------------------------------------------------------------
+
+// How a declaration is being parsed.
+type Ctx:
+    // The document's sources (for quoting source text in messages).
+    ^diag.Sources sources
+    // The caller's id for the stylesheet (kept in Specified and Pending nodes).
+    i32 sheet_id
+    // Whether `!important` is allowed (false in `@keyframes` and descriptor blocks).
+    bool important_allowed
+    // True when re-parsing a value after var() substitution: grammar failures
+    // are reported as CSS0703 and out values as CSS0704.
+    bool substituted
+
+// The usual context: important allowed, not substituted.
+Ctx context(^diag.Sources sources, i32 sheet_id):
+    Ctx c
+    c.sources = sources
+    c.sheet_id = sheet_id
+    c.important_allowed = true
+    c.substituted = false
+    return c
+
+// One emitted (longhand, value) pair, before the declaration is accepted.
+type Emit: (props.PropId prop, i32 value)
+
+// The state of parsing one value: what grammars, primitives and math
+// functions read from and report to. Public so css/color can parse channel
+// values with `parse_math` and `math_*` helpers.
+type Parser:
+    ^syntax.Stylesheet s
+    ^Values v
+    ^diag.List diags
+    Ctx ctx
+    // The property being parsed (a shorthand or longhand), and its name as written.
+    props.PropId prop
+    []const char8 name
+    // An error was reported; stop and drop the declaration.
+    bool failed
+    // The farthest token where something was expected and not found, and what.
+    i32 far
+    [10][]const char8 expected
+    i32 n_expected
+    // Space-separated keyword lists behind the expectations at `far` that
+    // were recorded as a type name (`p_kw_as`), for did-you-mean.
+    [6][]const char8 hints
+    i32 n_hints
+    // A math function whose result type did not fit, at token `math_tok`.
+    i32 math_tok
+    ref []char8 math_msg
+    // The pairs the grammar emitted.
+    ref []Emit emits
+
+// A parser over sheet `s` for property `prop` (named `name` as written).
+Parser parser(^syntax.Stylesheet s, ^Values v, ^diag.List diags, Ctx ctx, props.PropId prop, []const char8 name):
+    Parser p
+    p.s = s
+    p.v = v
+    p.diags = diags
+    p.ctx = ctx
+    p.prop = prop
+    p.name = name
+    p.failed = false
+    p.far = -1
+    p.n_expected = 0
+    p.n_hints = 0
+    p.math_tok = -1
+    return p
+
+// The answer of a primitive or grammar function: the node (-1 for no match)
+// and the next token index, whitespace skipped.
+type Got: (i32 node, i32 next)
+
+const Got NO = Got(-1, -1)
+
+// Records that `what` (a type like "<length>" or a keyword like "`auto`") was
+// expected at token `i`. Only the farthest position's expectations are kept.
+void expect(^Parser p, i32 i, []const char8 what):
+    if i > p.far:
+        p.far = i
+        p.n_expected = 0
+        p.n_hints = 0
+    if i < p.far:
+        return
+    for k in 0..<p.n_expected:
+        if p.expected[k] == what:
+            return
+    if p.n_expected < 10:
+        p.expected[p.n_expected] = what
+        p.n_expected += 1
+
+// Records the keywords `opts` (space-separated) behind an expectation at `i`
+// that was recorded under a type name, for did-you-mean.
+void hint(^Parser p, i32 i, []const char8 opts):
+    if i != p.far || p.n_hints >= 6:
+        return
+    p.hints[p.n_hints] = opts
+    p.n_hints += 1
+
+// The first non-whitespace token at or after `i` (before `e`).
+i32 ws(^Parser p, i32 i, i32 e):
+    return p.s.skip_ws(i, e)
+
+// The source text of tokens [b, e).
+[]const char8 src(^Parser p, i32 b, i32 e):
+    base.Span sp = p.s.span_of(syntax.Range(b, e))
+    if p.ctx.sources == nil || sp.source < 0:
+        return ""
+    return p.ctx.sources.slice(sp)
+
+// The source text of the component value at token `i`.
+[]const char8 src_cv(^Parser p, i32 i, i32 e):
+    return src(p, i, p.s.next_cv(i, e))
+
+// The span of the component value at token `i`.
+base.Span span_cv(^Parser p, i32 i, i32 e):
+    return p.s.span_of(syntax.Range(i, p.s.next_cv(i, e)))
+
+// Records a (longhand, value) pair.
+void emit(^Parser p, props.PropId prop, i32 value):
+    p.emits = #append(p.emits, Emit(prop, value))
+
+// Reports `code` (a catalogued code) at `sp`, and marks the parse failed.
+void fail_with(^Parser p, []const char8 code, base.Span sp, []const char8 message, []const char8 key = "", []const char8 extra_help = ""):
+    diag.report_code(p.diags, code, sp, message, "", key, extra_help)
+    p.failed = true
+
+// "`a`" with backticks, as a new text.
+ref []char8 quoted([]const char8 t):
+    strings.Builder b = strings.builder(i64(#len(t)) + 2)
+    strings.append_char(&b, '`')
+    strings.append(&b, t)
+    strings.append_char(&b, '`')
+    return strings.finish(&b)

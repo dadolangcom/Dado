@@ -1,0 +1,540 @@
+// package js_runtime — Veneer's JavaScript runtime (SCRIPTING.md): one
+// QuickJS-ng runtime and context per page (package qjs), the DOM subset as
+// JavaScript wrappers (prelude.js) over flat host functions (host.dado) bound
+// to the shared DOM layer (dom/), console/exceptions/rejections/refusals as
+// diagnostics with spans into the HTML or the script file, timers and
+// requestAnimationFrame on the host's frame clock (timers.dado), classic
+// scripts and ES modules from the page's own directory only (load.dado).
+//
+// Host use (the page host, live/, through the `script.Runtime` trait):
+//
+//     js_runtime.JsRuntime js
+//     if js.claims(&tag): js.run(&tag)     // after js.begin(&page)
+//     for each frame: pending = js.frame(now)
+//     js.end()
+//
+// A JsRuntime must not move between `begin` and `end` (the engine holds its
+// address). Its document is the one selected in dom/ when `begin` is called;
+// the runtime selects it again on every entry.
+package js_runtime
+
+import "core:strings"
+import "core:script"
+import "core:time"
+import "core:path"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import "vendor:veneer/dom"
+import seam "vendor:veneer/script"
+import qjs "vendor:veneer/script/js/qjs"
+
+// The name the prelude is evaluated under (its frames are skipped when a
+// diagnostic looks for the page's place in a stack).
+const []const char8 PRELUDE_NAME = "<prelude>"
+
+// A script the engine knows by `name` (an inline script "page.html#script3",
+// a classic `src` file or a module "lib/util.js") and its diagnostics source.
+private type ScriptFile:
+    ref []char8 name
+    i32 source
+
+// One scheduled timer (timers.dado). `interval` < 0: a one-shot setTimeout.
+private type Timer:
+    f64 due
+    i64 seq
+    i64 id
+    f64 interval
+    i32 nesting
+
+// A promise rejected with no handler, until the microtask checkpoint.
+private type Rejection:
+    script.JSValue promise
+    script.JSValue reason
+
+// Where an import's resolved name came from (for the span of a missing file).
+private type Import:
+    ref []char8 resolved
+    ref []char8 from
+    ref []char8 spec
+
+private type RtPtr: ^JsRuntime
+
+// Each live runtime by its dom/ document id: the listener trampoline finds
+// its runtime through the document dom/ is dispatching in.
+private {i64: RtPtr} g_runtimes
+
+// The JavaScript runtime of one page.
+type JsRuntime using seam.Runtime:
+    ^script.JSRuntime rt
+    ^script.JSContext ctx
+    // What the prelude answered: the object the runtime drives the page by.
+    script.JSValue api
+    bool begun
+    bool ready
+    ^seam.PageContext page
+    i64 doc_id
+    ref []ScriptFile files
+    // Timers: a binary heap on (due, seq); cancelled ids.
+    ref []Timer heap
+    {i64: bool} cancelled
+    i64 next_timer
+    i64 seq
+    // The host's clock (ms): performance.now(), timer due times.
+    f64 now
+    // The running timer's nesting level (0 outside timer callbacks).
+    i32 nesting
+    // Tasks: depth of entries into the engine, the budget, and whether the
+    // current task was stopped (JS0401, reported once per task).
+    i32 depth
+    bool task_dead
+    bool task_reported
+    time.Instant task_start
+    // dom.host_time() at the task's start: forced layouts are the host's
+    // time, not the script's (left out of the budget).
+    i64 task_host_start
+    i64 budget_ns
+    base.Span task_span
+    ref []Rejection rejections
+    // Promises of module evaluations: a rejection of one is the module's
+    // uncaught exception (JS0001), not an unhandled rejection (JS0002).
+    ref []script.JSValue module_promises
+    // The dom/ listener ids registered for this runtime's JS listeners.
+    {i64: bool} dom_listeners
+    ref []Import imports
+    // How many tasks were stopped for their budget (JS0401).
+    i64 stopped_tasks
+    // The microtask checkpoint is running.
+    bool in_checkpoint
+
+    // Classic and module scripts; import maps (to report JS0204). DadoScript
+    // and data blocks are not this runtime's.
+    bool claims(^self, ^const seam.ScriptTag t):
+        seam.ScriptKind k = t^.kind
+        return k == seam.ScriptKind.Classic || k == seam.ScriptKind.Module || k == seam.ScriptKind.ImportMap
+
+    void begin(^self, ^seam.PageContext page):
+        rt_begin(self, page)
+
+    void run(^self, ^const seam.ScriptTag t):
+        rt_run(self, t)
+
+    bool frame(^self, f64 now):
+        return rt_frame(self, now)
+
+    f64 next_due(^self, f64 now):
+        return rt_next_due(self, now)
+
+    void end(^self):
+        rt_end(self)
+
+// ── life cycle ───────────────────────────────────────────────────────────────
+
+// Makes the page's engine with the page's limits and installs the prelude.
+// `page` must stay alive until `end`. A failed install leaves the runtime
+// begun but not ready (every later call does nothing); the failure is a
+// JS0001 diagnostic.
+void rt_begin(^JsRuntime r, ^seam.PageContext page):
+    if r^.begun:
+        rt_end(r)
+    r^.page = page
+    r^.doc_id = dom.current()
+    r^.next_timer = 1
+    r^.seq = 0
+    r^.now = 0.0
+    r^.nesting = 0
+    r^.depth = 0
+    r^.task_span = base.NO_SPAN
+    r^.rt = qjs.new_runtime()
+    r^.ctx = qjs.JS_NewContext(r^.rt)
+    if page^.memory_limit > 0:
+        qjs.JS_SetMemoryLimit(r^.rt, #c.size_t(page^.memory_limit))
+    if page^.stack_limit > 0:
+        qjs.JS_SetMaxStackSize(r^.rt, #c.size_t(page^.stack_limit))
+    r^.budget_ns = 0
+    if page^.task_budget_ms > 0.0:
+        r^.budget_ns = i64(page^.task_budget_ms * 1000000.0)
+    qjs.JS_SetContextOpaque(r^.ctx, rawptr(r))
+    qjs.JS_SetInterruptHandler(r^.rt, on_interrupt, rawptr(r))
+    qjs.JS_SetModuleLoaderFunc(r^.rt, normalize_cb, load_cb, rawptr(r))
+    qjs.JS_SetHostPromiseRejectionTracker(r^.rt, on_rejection, rawptr(r))
+    r^.begun = true
+    g_runtimes[r^.doc_id] = RtPtr(r)
+    install(r)
+
+// Frees everything the runtime holds: its dom/ listeners, the engine, the
+// timers and the caches. The page's diagnostics stay (they are the page's).
+void rt_end(^JsRuntime r):
+    if !r^.begun:
+        return
+    if dom.current() != r^.doc_id:
+        _ = dom.select(r^.doc_id)
+    for id, live in r^.dom_listeners:
+        if live:
+            _ = dom.remove_listener(id)
+    #delete(r^.dom_listeners)
+    for i in 0..<#len(r^.rejections):
+        qjs.JS_FreeValue(r^.ctx, r^.rejections[i].promise)
+        qjs.JS_FreeValue(r^.ctx, r^.rejections[i].reason)
+    #delete(r^.rejections)
+    for i in 0..<#len(r^.module_promises):
+        qjs.JS_FreeValue(r^.ctx, r^.module_promises[i])
+    #delete(r^.module_promises)
+    if r^.ready:
+        qjs.JS_FreeValue(r^.ctx, r^.api)
+        r^.ready = false
+    qjs.JS_FreeContext(r^.ctx)
+    qjs.JS_FreeRuntime(r^.rt)
+    r^.ctx = nil
+    r^.rt = nil
+    for i in 0..<#len(r^.files):
+        #delete(r^.files[i].name)
+    #delete(r^.files)
+    for i in 0..<#len(r^.imports):
+        #delete(r^.imports[i].resolved)
+        #delete(r^.imports[i].from)
+        #delete(r^.imports[i].spec)
+    #delete(r^.imports)
+    #delete(r^.heap)
+    #delete(r^.cancelled)
+    RtPtr held = nil
+    try held = g_runtimes[r^.doc_id] else:
+        held = nil
+    if held == RtPtr(r):
+        g_runtimes[r^.doc_id] = nil
+    r^.begun = false
+
+// ── tasks, the budget, the microtask checkpoint ──────────────────────────────
+
+// The engine's poll: a task past its budget is stopped (uncatchable), and
+// stays stopped for the rest of the task.
+private i32 on_interrupt(^script.JSRuntime rt, rawptr opaque):
+    RtPtr r = RtPtr(opaque)
+    if r^.depth == 0 || r^.budget_ns <= 0:
+        return 0
+    if r^.task_dead:
+        return 1
+    i64 spent = time.as_nanoseconds(time.elapsed(r^.task_start)) - (dom.host_time() - r^.task_host_start)
+    if spent >= r^.budget_ns:
+        r^.task_dead = true
+        return 1
+    return 0
+
+// Enters the engine. At depth 0 a task starts: its document is selected, its
+// budget starts, and `where` is where a diagnostic with no better place goes.
+private void task_begin(^JsRuntime r, base.Span where):
+    if r^.depth > 0:
+        r^.depth += 1
+        return
+    if dom.current() != r^.doc_id:
+        _ = dom.select(r^.doc_id)
+    r^.task_dead = false
+    r^.task_reported = false
+    r^.task_start = time.instant()
+    r^.task_host_start = dom.host_time()
+    r^.task_span = where
+    qjs.JS_UpdateStackTop(r^.rt)
+    r^.depth = 1
+    script.JSValue v = call_api(r, "taskBegin", 0, nil)
+    qjs.JS_FreeValue(r^.ctx, v)
+
+// Leaves the engine; the outermost exit runs the microtask checkpoint (still
+// inside the task's budget).
+private void task_end(^JsRuntime r):
+    if r^.depth > 1:
+        r^.depth -= 1
+        return
+    checkpoint(r)
+    r^.depth = 0
+
+// HTML's microtask checkpoint: the job queue to empty (unless the task was
+// stopped: its jobs wait for the next task), then the rejections still
+// unhandled are reported.
+private void checkpoint(^JsRuntime r):
+    r^.in_checkpoint = true
+    for !r^.task_dead:
+        ^script.JSContext jctx = nil
+        i32 rc = qjs.JS_ExecutePendingJob(r^.rt, &jctx)
+        if rc == 0:
+            break
+        if rc < 0:
+            report_exception(r)
+    report_rejections(r)
+    drop_settled_modules(r)
+    r^.in_checkpoint = false
+
+// The rejection tracker: rejected with no handler (kept for the checkpoint),
+// or a handler added later to one kept (forgotten).
+private void on_rejection(^script.JSContext ctx, script.JSValue promise, script.JSValue reason, bool handled, rawptr opaque):
+    RtPtr r = RtPtr(opaque)
+    if !handled:
+        r^.rejections = #append(r^.rejections, Rejection(qjs.JS_DupValue(ctx, promise), qjs.JS_DupValue(ctx, reason)))
+        return
+    ref []Rejection keep
+    for i in 0..<#len(r^.rejections):
+        if r^.rejections[i].promise.u.ptr == promise.u.ptr:
+            qjs.JS_FreeValue(ctx, r^.rejections[i].promise)
+            qjs.JS_FreeValue(ctx, r^.rejections[i].reason)
+        else:
+            keep = #append(keep, r^.rejections[i])
+    #delete(r^.rejections)
+    r^.rejections = keep
+
+private bool is_module_promise(^JsRuntime r, script.JSValue p):
+    for i in 0..<#len(r^.module_promises):
+        if r^.module_promises[i].u.ptr == p.u.ptr:
+            return true
+    return false
+
+private void report_rejections(^JsRuntime r):
+    if #len(r^.rejections) == 0:
+        return
+    // A snapshot: describing a reason runs script code, which may reject more.
+    ref []Rejection list
+    for i in 0..<#len(r^.rejections):
+        list = #append(list, r^.rejections[i])
+    #truncate(r^.rejections, 0)
+    for i in 0..<#len(list):
+        script.JSValue reason = list[i].reason
+        if qjs.JS_IsUncatchableError(reason):
+            qjs.Thrown t = describe_value(r, reason)
+            report_interrupt(r, &t)
+            qjs.free_thrown(&t)
+        else:
+            qjs.Thrown t = describe_value(r, reason)
+            if is_module_promise(r, list[i].promise):
+                report_thrown(r, &t)
+            else:
+                report_rejection(r, &t)
+            qjs.free_thrown(&t)
+        qjs.JS_FreeValue(r^.ctx, list[i].promise)
+        qjs.JS_FreeValue(r^.ctx, reason)
+    #delete(list)
+
+private void drop_settled_modules(^JsRuntime r):
+    if #len(r^.module_promises) == 0:
+        return
+    ref []script.JSValue keep
+    for i in 0..<#len(r^.module_promises):
+        script.JSValue p = r^.module_promises[i]
+        if qjs.JS_PromiseState(r^.ctx, p) == script.JSPromiseStateEnum.Pending:
+            keep = #append(keep, p)
+        else:
+            qjs.JS_FreeValue(r^.ctx, p)
+    #delete(r^.module_promises)
+    r^.module_promises = keep
+
+// Calls `api[name](args…)`; a throw is reported (JS0001, or JS0401 for a
+// stopped task) and undefined answered. The caller frees the answer.
+private script.JSValue call_api(^JsRuntime r, cstring name, i32 argc, ^script.JSValue argv):
+    if !r^.ready:
+        return qjs.undefined()
+    if r^.depth == 0:
+        qjs.JS_UpdateStackTop(r^.rt)
+    script.JSValue f = qjs.JS_GetPropertyStr(r^.ctx, r^.api, name)
+    script.JSValue v = qjs.JS_Call(r^.ctx, f, r^.api, argc, argv)
+    qjs.JS_FreeValue(r^.ctx, f)
+    if qjs.is_exception(v):
+        report_exception(r)
+        return qjs.undefined()
+    return v
+
+// `api[name]()` answering a number (0 when it threw).
+private i64 call_api_int(^JsRuntime r, cstring name):
+    script.JSValue v = call_api(r, name, 0, nil)
+    i64 n = qjs.to_i64(r^.ctx, v)
+    qjs.JS_FreeValue(r^.ctx, v)
+    return n
+
+// ── reporting ────────────────────────────────────────────────────────────────
+
+// The value's text and, for an Error, its stack and the first frame that is
+// not the prelude's. A conversion that throws leaves no exception pending.
+private qjs.Thrown describe_value(^JsRuntime r, script.JSValue v):
+    qjs.Thrown t
+    t.message = qjs.to_text(r^.ctx, v)
+    clear_pending(r)
+    if qjs.JS_IsError(v):
+        script.JSValue st = qjs.JS_GetPropertyStr(r^.ctx, v, "stack")
+        if !qjs.is_undefined(st) && !qjs.is_exception(st):
+            t.stack = qjs.to_text(r^.ctx, st)
+        qjs.JS_FreeValue(r^.ctx, st)
+        clear_pending(r)
+    []const char8 s = t.stack
+    qjs.Frame f = qjs.first_frame_not(s, PRELUDE_NAME)
+    t.file = f.file
+    t.line = f.line
+    t.column = f.column
+    return t
+
+private void clear_pending(^JsRuntime r):
+    if qjs.JS_HasException(r^.ctx):
+        script.JSValue lost = qjs.JS_GetException(r^.ctx)
+        qjs.JS_FreeValue(r^.ctx, lost)
+
+// Takes the pending exception and reports it.
+private void report_exception(^JsRuntime r):
+    script.JSValue ex = qjs.JS_GetException(r^.ctx)
+    bool stopped = r^.task_dead || qjs.JS_IsUncatchableError(ex)
+    qjs.Thrown t = describe_value(r, ex)
+    qjs.JS_FreeValue(r^.ctx, ex)
+    if stopped:
+        report_interrupt(r, &t)
+    else:
+        report_thrown(r, &t)
+    qjs.free_thrown(&t)
+
+// The span of `file:line:column` (1-based, as the engine reports them) in
+// the script registered as `file`, widened over the identifier there; the
+// task's place when unknown.
+private base.Span span_at(^JsRuntime r, []const char8 file, i32 line, i32 column):
+    base.Span s = span_in(r, file, line, column)
+    if !base.has_span(s):
+        return r^.task_span
+    return s
+
+// As `span_at`, NO_SPAN when unknown.
+private base.Span span_in(^JsRuntime r, []const char8 file, i32 line, i32 column):
+    i32 src = -1
+    for i in 0..<#len(r^.files):
+        []const char8 n = r^.files[i].name
+        if n == file:
+            src = r^.files[i].source
+    if src < 0 || line < 1:
+        return base.NO_SPAN
+    []const char8 text = r^.page^.sources^.text(src)
+    i32 l = 1
+    i32 off = 0
+    i32 n = i32(#len(text))
+    for off < n && l < line:
+        if text[off] == '\n':
+            l += 1
+        off += 1
+    i32 col = column if column > 0 else 1
+    off = off + col - 1
+    if off > n:
+        off = n
+    i32 end = off
+    for end < n && word_char(text[end]):
+        end += 1
+    if end == off && off < n:
+        end = off + 1
+    return base.Span(src, off, end)
+
+private bool word_char(char8 c):
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+
+// An uncaught exception: JS0001 at the place it was thrown. A refused import
+// was already reported at its specifier and is not reported again.
+private void report_thrown(^JsRuntime r, ^qjs.Thrown t):
+    []const char8 m = t^.message
+    if strings.contains(m, IMPORT_REFUSED):
+        return
+    []const char8 f = t^.file
+    base.Span s = span_at(r, f, t^.line, t^.column)
+    ref []char8 msg = #format("uncaught ", m)
+    diag.report_code(r^.page^.diags, "JS0001", s, msg)
+    #delete(msg)
+
+private void report_rejection(^JsRuntime r, ^qjs.Thrown t):
+    []const char8 m = t^.message
+    if strings.contains(m, IMPORT_REFUSED):
+        return
+    []const char8 f = t^.file
+    base.Span s = span_at(r, f, t^.line, t^.column)
+    ref []char8 msg = #format("unhandled promise rejection: ", m)
+    diag.report_code(r^.page^.diags, "JS0002", s, msg, "", "", "add a .catch() handler, or await the promise inside try/catch")
+    #delete(msg)
+
+// A task stopped for its budget: JS0401 once per task. Where: the
+// definition of the callback it was running (a timer's, a frame callback's,
+// a listener's, a promise reaction's: the prelude's `api.callback`); else,
+// in the microtask checkpoint, the engine's place; else the task's own place
+// (a script's `<script>` tag). The engine's place is not used for a script:
+// an interrupt raised at a loop's back-edge is located at the instruction
+// before the loop's head, which is the previous statement.
+private void report_interrupt(^JsRuntime r, ^qjs.Thrown t):
+    if r^.task_reported:
+        return
+    r^.task_reported = true
+    r^.stopped_tasks += 1
+    base.Span s = callback_site(r)
+    if !base.has_span(s) && r^.in_checkpoint:
+        []const char8 f = t^.file
+        s = span_in(r, f, t^.line, t^.column)
+    if !base.has_span(s):
+        s = r^.task_span
+    ref []char8 msg = #format("script task stopped: it ran longer than its ", i64(r^.page^.task_budget_ms), " ms budget")
+    diag.report_code(r^.page^.diags, "JS0401", s, msg)
+    #delete(msg)
+
+// Where the callback the prelude says is running (`api.callback`) was
+// defined (Function's fileName/lineNumber/columnNumber); NO_SPAN when none
+// or not in a registered script. Reads properties only, so it works in a
+// stopped task (a getter call meeting the interrupt just answers NO_SPAN).
+private base.Span callback_site(^JsRuntime r):
+    if !r^.ready:
+        return base.NO_SPAN
+    script.JSValue fn = qjs.JS_GetPropertyStr(r^.ctx, r^.api, "callback")
+    if !qjs.is_object(fn):
+        qjs.JS_FreeValue(r^.ctx, fn)
+        clear_pending(r)
+        return base.NO_SPAN
+    script.JSValue fv = qjs.JS_GetPropertyStr(r^.ctx, fn, "fileName")
+    script.JSValue lv = qjs.JS_GetPropertyStr(r^.ctx, fn, "lineNumber")
+    script.JSValue cv = qjs.JS_GetPropertyStr(r^.ctx, fn, "columnNumber")
+    base.Span s = base.NO_SPAN
+    if !qjs.is_exception(fv) && !qjs.is_exception(lv) && !qjs.is_exception(cv) && !qjs.is_undefined(fv):
+        ref []char8 file = qjs.to_text(r^.ctx, fv)
+        []const char8 fs = file
+        s = span_in(r, fs, qjs.to_i32(r^.ctx, lv), qjs.to_i32(r^.ctx, cv))
+        #delete(file)
+    qjs.JS_FreeValue(r^.ctx, fv)
+    qjs.JS_FreeValue(r^.ctx, lv)
+    qjs.JS_FreeValue(r^.ctx, cv)
+    qjs.JS_FreeValue(r^.ctx, fn)
+    clear_pending(r)
+    return s
+
+// Registers a script's text as a diagnostics source under `name`: a child
+// of the HTML at `body` when the text is exactly the HTML there (inline
+// scripts), else a source of its own.
+private i32 add_script_source(^JsRuntime r, []const char8 name, []const char8 text, base.Span body):
+    ^diag.Sources srcs = r^.page^.sources
+    i32 parent = -1
+    i32 offset = 0
+    if base.has_span(body) && body.source == r^.page^.html_source:
+        []const char8 html = srcs^.text(body.source)
+        if body.begin >= 0 && body.end <= i32(#len(html)) && body.end - body.begin == i32(#len(text)):
+            if html[body.begin..<body.end] == text:
+                parent = body.source
+                offset = body.begin
+    i32 id = srcs^.add(name, text, diag.SourceKind.Script, parent, offset)
+    r^.files = #append(r^.files, ScriptFile(strings.clone(name), id))
+    return id
+
+// The page file's path (location.pathname/href): page_dir joined with
+// page_file.
+private ref []char8 page_path(^JsRuntime r):
+    []const char8 dir = r^.page^.page_dir
+    []const char8 file = r^.page^.page_file
+    if #len(dir) == 0:
+        return strings.clone(file)
+    return path.join(dir, file)
+
+// For tools and tests: evaluates `code` as a classic script task named
+// "<eval>" (a microtask checkpoint follows) and answers String(its
+// completion value); "" when it threw (reported as any script's exception).
+ref []char8 rt_eval(^JsRuntime r, []const char8 code):
+    ref []char8 out
+    if !r^.ready:
+        return out
+    task_begin(r, base.NO_SPAN)
+    script.JSValue v = qjs.eval(r^.ctx, code, "<eval>", qjs.JS_EVAL_TYPE_GLOBAL)
+    if qjs.is_exception(v):
+        report_exception(r)
+    else:
+        out = qjs.to_text(r^.ctx, v)
+        clear_pending(r)
+        qjs.JS_FreeValue(r^.ctx, v)
+    task_end(r)
+    return out

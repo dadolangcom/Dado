@@ -1,0 +1,232 @@
+// package textcache — shaped runs remembered across layouts.
+//
+// Layout measures text by shaping it (text.TextSystem.shape: HarfBuzz,
+// CoreText or DirectWrite), and a relayout used to shape every text item of
+// the document again. A `Cache` sits in front of the text system: the answer
+// of `shape(font, text, options)` depends on nothing else (the font handle
+// names a face at a size, with its synthesis, for the text system's
+// lifetime), so it is remembered, keyed by the handle, the options
+// (small_caps, no_ligatures, language) and the exact text bytes.
+//
+// Storage is on the heap (it outlives the document's generation arenas) and
+// bounded: entries go into the *current* generation; when that holds more
+// than half the byte budget, the older generation is dropped and the current
+// one becomes the older. A hit in the older generation is copied into the
+// current one, so what every layout uses stays (LRU-ish, two generations).
+//
+// A Cache belongs to one text system (handles are that system's): veneer
+// keeps one per Document, which is always laid out with the same one.
+//
+// Not a `text.TextSystem` itself: layout keeps the text system it was given and asks the cache through `shape`,
+// passing the text system along.
+package textcache
+
+import "core:hash"
+import "vendor:veneer/text"
+
+// The default byte budget (both generations together): ~8 MB.
+const i64 DEFAULT_BUDGET = 8388608
+
+// One remembered run.
+private type Entry:
+    u64 hash
+    i32 font
+    u8 flags
+    // Key bytes in Gen.bytes: the language, then the text.
+    i32 key_begin
+    i32 lang_len
+    i32 text_len
+    // Its glyphs in Gen.glyphs (clusters relative to the text, as shaped).
+    i32 glyph_begin
+    i32 glyph_count
+    f32 width
+
+// One generation: an open-addressing table over flat arrays.
+private type Gen:
+    // Power-of-two table of entry indices (-1 empty).
+    ref []i32 slots
+    ref []Entry entries
+    ref []char8 bytes
+    ref []text.Glyph glyphs
+
+// A shaped-run cache (zero value: empty, enabled, default budget).
+type Cache:
+    Gen cur
+    Gen old
+    // Byte budget for both generations; 0 = DEFAULT_BUDGET.
+    i64 budget
+    // Set to shape through the text system every time (for comparisons).
+    bool disabled
+    // Counters since creation (or `reset_stats`).
+    i64 hits
+    i64 misses
+
+private const u8 F_SMALL_CAPS = 1
+private const u8 F_NO_LIGATURES = 2
+
+private u8 flags_of(text.ShapeOptions o):
+    u8 f = 0
+    if o.small_caps:
+        f |= F_SMALL_CAPS
+    if o.no_ligatures:
+        f |= F_NO_LIGATURES
+    return f
+
+private u64 key_hash(i32 font, u8 flags, []const char8 s, []const char8 lang):
+    u64 h = hash.fnv1a64_text(s)
+    h = hash.combine64(h, u64(u32(font)))
+    h = hash.combine64(h, u64(flags))
+    if #len(lang) > 0:
+        h = hash.combine64(h, hash.fnv1a64_text(lang))
+    return h
+
+// The approximate heap bytes a generation holds.
+private i64 gen_bytes(^Gen g):
+    return i64(#len(g^.bytes)) + i64(#len(g^.glyphs)) * 24 + i64(#len(g^.entries)) * 40 + i64(#len(g^.slots)) * 4
+
+// The entry of `g` with this key, or -1.
+private i32 find(^Gen g, u64 h, i32 font, u8 flags, []const char8 s, []const char8 lang):
+    i32 n = i32(#len(g^.slots))
+    if n == 0:
+        return -1
+    i32 mask = n - 1
+    i32 i = i32(h & u64(u32(mask)))
+    for true:
+        i32 e = g^.slots[i]
+        if e < 0:
+            return -1
+        Entry x = g^.entries[e]
+        if x.hash == h && x.font == font && x.flags == flags && x.text_len == i32(#len(s)) && x.lang_len == i32(#len(lang)):
+            []const char8 all = g^.bytes
+            []const char8 kl = all[x.key_begin..<x.key_begin + x.lang_len]
+            []const char8 kt = all[x.key_begin + x.lang_len..<x.key_begin + x.lang_len + x.text_len]
+            if kl == lang && kt == s:
+                return e
+        i = (i + 1) & mask
+    return -1
+
+// Doubles (or creates) the slot table of `g` and re-inserts every entry. Heap.
+private void grow_slots(^Gen g):
+    i32 n = i32(#len(g^.slots))
+    i32 m = 256 if n == 0 else n * 2
+    using #heap:
+        #delete(g^.slots)
+        g^.slots = #make([]i32, m)
+    for i in 0..<m:
+        g^.slots[i] = -1
+    i32 mask = m - 1
+    for e in 0..<#len(g^.entries):
+        i32 i = i32(g^.entries[e].hash & u64(u32(mask)))
+        for g^.slots[i] >= 0:
+            i = (i + 1) & mask
+        g^.slots[i] = i32(e)
+
+// Adds an entry to `g` (the key must not be there). Heap.
+private void insert(^Gen g, u64 h, i32 font, u8 flags, []const char8 s, []const char8 lang, []text.Glyph glyphs, f32 width):
+    if (i32(#len(g^.entries)) + 1) * 2 > i32(#len(g^.slots)):
+        grow_slots(g)
+    Entry x
+    x.hash = h
+    x.font = font
+    x.flags = flags
+    x.key_begin = i32(#len(g^.bytes))
+    x.lang_len = i32(#len(lang))
+    x.text_len = i32(#len(s))
+    x.glyph_begin = i32(#len(g^.glyphs))
+    x.glyph_count = i32(#len(glyphs))
+    x.width = width
+    i32 id = i32(#len(g^.entries))
+    using #heap:
+        g^.bytes = #append(g^.bytes, ..lang)
+        g^.bytes = #append(g^.bytes, ..s)
+        for gl in glyphs:
+            g^.glyphs = #append(g^.glyphs, gl)
+        g^.entries = #append(g^.entries, x)
+    i32 mask = i32(#len(g^.slots)) - 1
+    i32 i = i32(h & u64(u32(mask)))
+    for g^.slots[i] >= 0:
+        i = (i + 1) & mask
+    g^.slots[i] = id
+
+// Empties `g`, keeping its storage.
+private void clear_gen(^Gen g):
+    #truncate(g^.entries, 0)
+    #truncate(g^.bytes, 0)
+    #truncate(g^.glyphs, 0)
+    for i in 0..<#len(g^.slots):
+        g^.slots[i] = -1
+
+private void free_gen(^Gen g):
+    using #heap:
+        #delete(g^.slots)
+        #delete(g^.entries)
+        #delete(g^.bytes)
+        #delete(g^.glyphs)
+
+// Copies entry `e` of `g` into `out` (replacing its glyphs; `out` grows in
+// the caller's allocator).
+private void answer(^Gen g, i32 e, ^text.GlyphRun out):
+    Entry x = g^.entries[e]
+    #truncate(out^.glyphs, 0)
+    for k in x.glyph_begin..<x.glyph_begin + x.glyph_count:
+        out^.glyphs = #append(out^.glyphs, g^.glyphs[k])
+    out^.width = x.width
+
+// Moves to a new generation when the current one is past half the budget.
+private void maybe_age(^Cache c):
+    i64 b = c^.budget if c^.budget > 0 else DEFAULT_BUDGET
+    if gen_bytes(&c^.cur) * 2 <= b:
+        return
+    // Drop the older generation; the current one becomes it.
+    Gen t = c^.old
+    c^.old = c^.cur
+    c^.cur = t
+    clear_gen(&c^.cur)
+
+// `ts.shape(font, s, o, out)`, answered from the cache when the same
+// font, options and text were shaped before. `out` gets the same glyphs
+// and width either way.
+void shape(^Cache c, ^text.TextSystem ts, i32 font, []const char8 s, text.ShapeOptions o, ^text.GlyphRun out):
+    if c^.disabled:
+        ts^.shape(font, s, o, out)
+        return
+    u8 fl = flags_of(o)
+    u64 h = key_hash(font, fl, s, o.language)
+    i32 e = find(&c^.cur, h, font, fl, s, o.language)
+    if e >= 0:
+        c^.hits += 1
+        answer(&c^.cur, e, out)
+        return
+    e = find(&c^.old, h, font, fl, s, o.language)
+    if e >= 0:
+        c^.hits += 1
+        answer(&c^.old, e, out)
+        maybe_age(c)
+        insert(&c^.cur, h, font, fl, s, o.language, out^.glyphs[:], out^.width)
+        return
+    c^.misses += 1
+    ts^.shape(font, s, o, out)
+    maybe_age(c)
+    insert(&c^.cur, h, font, fl, s, o.language, out^.glyphs[:], out^.width)
+
+// How many runs are remembered (both generations).
+i32 count(^Cache c):
+    return i32(#len(c^.cur.entries)) + i32(#len(c^.old.entries))
+
+// Forgets everything (keeps the storage).
+void clear(^Cache c):
+    clear_gen(&c^.cur)
+    clear_gen(&c^.old)
+
+// Zeroes the hit/miss counters.
+void reset_stats(^Cache c):
+    c^.hits = 0
+    c^.misses = 0
+
+// Gives the storage back (the cache is empty and usable afterwards).
+void destroy(^Cache c):
+    free_gen(&c^.cur)
+    free_gen(&c^.old)
+    Gen z
+    c^.cur = z
+    c^.old = z

@@ -28,6 +28,30 @@
 //@     return total()
 //@ ```
 //@
+//@ **A parameter whose whole type is a trait cannot be defaulted.** It is
+//@ a binder, instantiated once per implementer, and a call that leaves it
+//@ to its default writes nothing that says which implementer to bind, so
+//@ that call is refused (`ERR0504`) whatever the default is, `nil` among
+//@ them. A parameter that may be absent holds the trait in a record
+//@ instead, whose empty value is the default:
+//@
+//@ ```dado
+//@ package doc_sample
+//@
+//@ public trait Source:
+//@     i32 get(^self)
+//@
+//@ public type Opts:
+//@     Source src
+//@     i32 scale
+//@
+//@ // `Opts()` is the empty record: no source, and a scale of 0.
+//@ public i32 use(i32 a, Opts o = Opts()):
+//@     if o.scale == 0:
+//@         return a
+//@     return a + o.src.get()
+//@ ```
+//@
 //@ Defaults are **trailing-only**, and the refusal is at the declaration
 //@ rather than at some later call. A positional call fills slots left to
 //@ right, so a gap in the middle would be a slot the call could not say it

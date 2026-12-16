@@ -4,7 +4,7 @@
 //@ `#trace()` answers where the program is, as a `ref []Location`
 //@ innermost first: the place it is written, then the place of each call
 //@ the run is inside, out to `main` (or a thread's first function). A
-//@ `Location` is `(string8 file, i32 line, i32 column, string8 function)`,
+//@ `Location` is `([]const char8 file, i32 line, i32 column, []const char8 function)`,
 //@ DadoScript's four fields, and the function is named with its package,
 //@ `main.update`, a method with its type's, `main.Box.get`. The run is
 //@ minted on the ambient allocator and the caller frees it, `#delete(t)`.
@@ -55,7 +55,7 @@
 //@
 //@ import "core:fmt"
 //@
-//@ public void log(string8 msg, Location at = #location()):
+//@ public void log([]const char8 msg, Location at = #location()):
 //@     fmt.println(at.file, ":", at.line, ": ", msg)
 //@
 //@ public void start():

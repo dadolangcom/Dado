@@ -1,0 +1,319 @@
+package js_runtime
+
+// A page harness for tests and tools — a small stand-in for the page host
+// (live/): parses HTML with lexbor, attaches it to dom/, registers the HTML
+// as the diagnostics source, finds the `<script>` elements with their tag
+// and body spans (as the host's source map will), and runs them through the
+// processing model (SCRIPTING.md) on a JsRuntime, firing DOMContentLoaded
+// and load through dom/ as the host does.
+//
+//     Harness h
+//     if !harness_open(&h, dir, "page.html", html): …
+//     harness_load(&h)                 // begin, every script, the events
+//     _ = h.js.frame(16.0)
+//     … h.diags, dom.serialize() …
+//     harness_close(&h)
+//
+// A Harness must not move after `harness_open` (its PageContext points into
+// it, and the runtime points at both).
+
+import "core:strings"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import "vendor:veneer/dom"
+import seam "vendor:veneer/script"
+import lexbor "vendor:lexbor"
+
+// The per-task budget a harness page gets: generous, so a test does not fail
+// because its machine is slow, loaded or sanitized; still a budget, so the
+// interrupt handler runs as on a real page. A test of the stop itself sets
+// its own (errors_test: 20 ms, on scripts that never return).
+private const f64 HARNESS_TASK_BUDGET_MS = 60000.0
+
+type Harness:
+    lexbor.Document doc
+    bool has_doc
+    diag.Sources sources
+    diag.List diags
+    seam.PageContext page
+    ref []seam.ScriptTag tags
+    JsRuntime js
+
+// Parses `html` (the page `file` in directory `dir`), attaches it and finds
+// its scripts. The runtime is not begun yet (`harness_load` or `h.js.begin`).
+bool harness_open(^Harness h, []const char8 dir, []const char8 file, []const char8 html):
+    i32 src = h^.sources.add(file, html, diag.SourceKind.Html, -1, 0)
+    try h^.doc = lexbor.parse(html) else:
+        return false
+    h^.has_doc = true
+    _ = dom.attach(&h^.doc)
+    h^.page.page_dir = strings.clone(dir)
+    h^.page.page_file = strings.clone(file)
+    h^.page.sources = &h^.sources
+    h^.page.diags = &h^.diags
+    h^.page.html_source = src
+    h^.page.task_budget_ms = HARNESS_TASK_BUDGET_MS
+    h^.page.memory_limit = seam.DEFAULT_MEMORY_LIMIT
+    h^.page.stack_limit = seam.DEFAULT_STACK_LIMIT
+    scan_tags(h, src, html)
+    return true
+
+// Begins the runtime, runs every claimed script in the processing model's
+// order (classic blocking scripts; then async; then defer + modules), then
+// DOMContentLoaded at the document and load at the window.
+void harness_load(^Harness h):
+    h^.js.begin(&h^.page)
+    for i in 0..<#len(h^.tags):
+        seam.ScriptTag t = h^.tags[i]
+        if is_blocking(t) && h^.js.claims(&h^.tags[i]):
+            h^.js.run(&h^.tags[i])
+    harness_ready(dom.ReadyState.Interactive)
+    for i in 0..<#len(h^.tags):
+        seam.ScriptTag t = h^.tags[i]
+        if !is_blocking(t) && t.is_async && h^.js.claims(&h^.tags[i]):
+            h^.js.run(&h^.tags[i])
+    for i in 0..<#len(h^.tags):
+        seam.ScriptTag t = h^.tags[i]
+        if !is_blocking(t) && !t.is_async && h^.js.claims(&h^.tags[i]):
+            h^.js.run(&h^.tags[i])
+    harness_fire(h)
+
+// DOMContentLoaded (bubbles to the window), readyState "complete", then
+// load at the window ("interactive" first if the document is still loading).
+void harness_fire(^Harness h):
+    harness_ready(dom.ReadyState.Interactive)
+    try dom.Node d = dom.document_node() else:
+        return
+    try bool _ = dom.dispatch(d, "DOMContentLoaded", dom.EventInit(true, false)) else:
+        return
+    harness_ready(dom.ReadyState.Complete)
+    try bool _ = dom.dispatch(dom.WINDOW, "load", dom.EventInit(false, false)) else:
+        return
+
+// Moves dom's readyState forward to `s` (as live does): sets it, then fires
+// `readystatechange` at the document (no bubbling); nothing when the
+// document is already at `s` or past it.
+void harness_ready(dom.ReadyState s):
+    if i32(dom.ready_state_value()) >= i32(s):
+        return
+    dom.set_ready_state(s)
+    try dom.Node d = dom.document_node() else:
+        return
+    try bool _ = dom.dispatch(d, "readystatechange", dom.EventInit(false, false)) else:
+        return
+
+// Whether a script runs while parsing (processing model 2): classic, and
+// inline or neither async nor defer. Import maps report at their place.
+private bool is_blocking(seam.ScriptTag t):
+    if t.kind == seam.ScriptKind.Module:
+        return false
+    if t.kind == seam.ScriptKind.Classic && t.has_src && (t.is_async || t.is_defer):
+        return false
+    return true
+
+// Ends the runtime, detaches and frees the document, and frees what the
+// harness holds (diagnostics included).
+void harness_close(^Harness h):
+    h^.js.end()
+    if h^.has_doc:
+        dom.detach()
+        lexbor.destroy(&h^.doc)
+        h^.has_doc = false
+    for i in 0..<#len(h^.tags):
+        #delete(h^.tags[i].src)
+        #delete(h^.tags[i].text)
+    #delete(h^.tags)
+    #delete(h^.page.page_dir)
+    #delete(h^.page.page_file)
+    #delete(h^.page.fragment)
+    h^.diags.free()
+    h^.sources.free()
+
+// How many diagnostics with `code` the page has.
+i64 harness_count(^Harness h, []const char8 code):
+    i64 n = 0
+    for i in 0..<#len(h^.diags.items):
+        if h^.diags.items[i].code == code:
+            n += 1
+    return n
+
+// The line and column (1-based, in the file the author edits) of the
+// `nth` diagnostic with `code`; found false when there is none or it has no
+// span.
+(bool found, i32 line, i32 column, i32 source) harness_at(^Harness h, []const char8 code, i64 nth):
+    i64 k = 0
+    for i in 0..<#len(h^.diags.items):
+        if h^.diags.items[i].code != code:
+            continue
+        if k == nth:
+            base.Span s = h^.diags.items[i].span
+            if !base.has_span(s):
+                return (false, 0, 0, -1)
+            diag.Location l = h^.sources.locate(s.source, s.begin)
+            return (true, l.line, l.column, l.source)
+        k += 1
+    return (false, 0, 0, -1)
+
+// The message of the `nth` diagnostic with `code` ("" when none).
+[]const char8 harness_message(^Harness h, []const char8 code, i64 nth):
+    i64 k = 0
+    for i in 0..<#len(h^.diags.items):
+        if h^.diags.items[i].code != code:
+            continue
+        if k == nth:
+            []const char8 m = h^.diags.items[i].message
+            return m
+        k += 1
+    return ""
+
+// Every diagnostic, one line each (for a failing test's output).
+ref []char8 harness_diagnostics(^Harness h):
+    return diag.render_compact_list(&h^.sources, &h^.diags)
+
+// ── finding the scripts (a stand-in for the host's source map) ───────────────
+
+private char8 lower(char8 c):
+    if c >= 'A' && c <= 'Z':
+        return char8(i32(c) + 32)
+    return c
+
+private bool at_ci([]const char8 s, i64 i, []const char8 word):
+    if i + #len(word) > #len(s):
+        return false
+    for k in 0..<#len(word):
+        if lower(s[i + k]) != word[k]:
+            return false
+    return true
+
+private i64 find_ci([]const char8 s, i64 from, []const char8 word):
+    i64 i = from
+    for i + #len(word) <= #len(s):
+        if at_ci(s, i, word):
+            return i
+        i += 1
+    return -1
+
+private bool ends_name(char8 c):
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' || u8(c) == 12
+
+// One `<script>` start tag and its raw content in the HTML.
+private type RawTag:
+    i32 tag_begin
+    i32 tag_end
+    i32 content_begin
+    i32 content_end
+
+// Every `<script>` in source order; comments and the raw text of `<style>`,
+// `<textarea>`, `<title>` and `<script>` are skipped.
+private ref []RawTag raw_scripts([]const char8 h):
+    ref []RawTag out
+    i64 i = 0
+    i64 n = #len(h)
+    for i < n:
+        if h[i] != '<':
+            i += 1
+            continue
+        if at_ci(h, i, "<!--"):
+            i64 e = strings.find(h[i + 4..<n], "-->")
+            if e < 0:
+                break
+            i = i + 4 + e + 3
+            continue
+        []const char8 close_word = ""
+        i64 name_len = 0
+        if at_ci(h, i, "<script") && i + 7 < n && ends_name(h[i + 7]):
+            close_word = "</script"
+            name_len = 7
+        else if at_ci(h, i, "<style") && i + 6 < n && ends_name(h[i + 6]):
+            close_word = "</style"
+            name_len = 6
+        else if at_ci(h, i, "<textarea") && i + 9 < n && ends_name(h[i + 9]):
+            close_word = "</textarea"
+            name_len = 9
+        else if at_ci(h, i, "<title") && i + 6 < n && ends_name(h[i + 6]):
+            close_word = "</title"
+            name_len = 6
+        if name_len == 0:
+            i += 1
+            continue
+        i64 j = i + name_len
+        char8 quote = char8(0)
+        for j < n:
+            char8 c = h[j]
+            if quote != char8(0):
+                if c == quote:
+                    quote = char8(0)
+            else if c == '"' || c == '\'':
+                quote = c
+            else if c == '>':
+                break
+            j += 1
+        i64 content = j + 1 if j < n else n
+        i64 close = find_ci(h, content, close_word)
+        if close < 0:
+            close = n
+        if close_word == "</script":
+            out = #append(out, RawTag(i32(i), i32(content), i32(content), i32(close)))
+        i = close + 1
+    return out
+
+// What a `type` attribute makes a script (HTML "prepare the script element").
+private seam.ScriptKind kind_of_type([]const char8 t, bool has_type):
+    if !has_type:
+        return seam.ScriptKind.Classic
+    ref []char8 lt = strings.to_lower(strings.trim(t))
+    []const char8 l = lt
+    seam.ScriptKind k = seam.ScriptKind.Data
+    if l == "" || l == "text/javascript" || l == "application/javascript" || l == "text/ecmascript" || l == "application/ecmascript" || l == "text/jscript" || l == "text/x-javascript":
+        k = seam.ScriptKind.Classic
+    else if l == "module":
+        k = seam.ScriptKind.Module
+    else if l == "importmap":
+        k = seam.ScriptKind.ImportMap
+    else if l == "text/dados":
+        k = seam.ScriptKind.Dados
+    #delete(lt)
+    return k
+
+private bool has(dom.Node n, []const char8 name):
+    try bool b = dom.has_attr(n, name) else:
+        return false
+    return b
+
+private ref []char8 attr(dom.Node n, []const char8 name):
+    ref []char8 none
+    try ref []char8 v = dom.get_attr(n, name) else:
+        return none
+    return v
+
+private void scan_tags(^Harness h, i32 src, []const char8 html):
+    ref []RawTag raw = raw_scripts(html)
+    try ref []dom.Node els = dom.elements_by_tag("script") else:
+        #delete(raw)
+        return
+    for k in 0..<#len(els):
+        dom.Node n = els[k]
+        seam.ScriptTag t
+        t.order = i32(k)
+        t.node = i64(n)
+        ref []char8 ty = attr(n, "type")
+        []const char8 tys = ty
+        t.kind = kind_of_type(tys, has(n, "type"))
+        #delete(ty)
+        t.has_src = has(n, "src")
+        t.is_async = has(n, "async")
+        t.is_defer = has(n, "defer")
+        t.is_nomodule = has(n, "nomodule")
+        if t.has_src:
+            t.src = attr(n, "src")
+        else:
+            try t.text = dom.text(n) else:
+                t.text = nil
+        t.tag_span = base.NO_SPAN
+        t.body_span = base.NO_SPAN
+        if k < #len(raw):
+            t.tag_span = base.Span(src, raw[k].tag_begin, raw[k].tag_end)
+            t.body_span = base.Span(src, raw[k].content_begin, raw[k].content_end)
+        h^.tags = #append(h^.tags, t)
+    #delete(els)
+    #delete(raw)

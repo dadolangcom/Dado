@@ -29,8 +29,11 @@
 //@ compiler checks the method against the class, with the count of its
 //@ arguments and the type of each: a script's `int` parameter takes any
 //@ integer (a `u64` by its bits), its `float` an `f32` or `f64`, its `bool`
-//@ a `bool`, and its `string` a copy of a `string8` or a `ref([]char8)`. A
-//@ script's array, `[]int`, takes a Dado slice, a `ref([]T)` or an array
+//@ a `bool`, and its `string` a copy of text of any width, `[]const char8`,
+//@ `[]const char16` or `[]const char32`, the `ref []charN` that owns one, or a
+//@ `cstring` (see *Maps, strings of every width, matrices and functions cross
+//@ the seam*). A
+//@ script's array, `[]int`, takes a Dado slice, a `ref []T` or an array
 //@ whose elements cross; its fixed array, `[2]float`, a Dado array or shape
 //@ of as many slots, `[2]f32` or `Vec2`; and a tuple a Dado tuple of as many
 //@ slots. A Dado enum, `distinct` type or union the method's signature names
@@ -39,8 +42,10 @@
 //@ and unions cross the seam*).
 //@ One call from Dado carries at most 16 arguments, and a call passing more
 //@ is refused (`ERR1221`). It answers what the method returns, as Dado holds it: an int as `i64`, a
-//@ float as `f64`, a bool as `bool`, a string as a `ref([]char8)`, an array
-//@ as a `ref([]T)` of those — each made on the ambient allocator, which the
+//@ float as `f64`, a bool as `bool`, a string as a new run of text at the
+//@ width of the run that receives it — `ref []char16 s = g.name()` — and as
+//@ a `ref []char8` where nothing gives one, an array
+//@ as a `ref []T` of those — each made on the ambient allocator, which the
 //@ program ends with `#delete` — a fixed array as a Dado array of those,
 //@ `[2]float` as `[2]f64`, a tuple as a Dado tuple of those, and a Dado
 //@ enum or union as itself.

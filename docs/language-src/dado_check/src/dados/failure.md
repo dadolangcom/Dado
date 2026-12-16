@@ -18,7 +18,8 @@
 //@ the scope when the `try` declares its name. A bare `try` is allowed and
 //@ passes the failure on, as an untried call does. `defer` runs its statement
 //@ at every exit of its scope, in reverse order, and `defer fail` only when a
-//@ failure is leaving it.
+//@ failure is leaving it; `defer:` over a suite defers its lines as one,
+//@ run in the order written.
 //@
 //@ Faults are ordinary failures: an index past either end, a missing key, an
 //@ integer division by zero and an `assert` that does not hold each raise an

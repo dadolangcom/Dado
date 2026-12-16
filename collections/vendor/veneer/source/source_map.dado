@@ -1,0 +1,835 @@
+package source
+
+import lexbor "vendor:lexbor"
+
+// Source positions of `<style>` texts, `style=""` values and `<script>`
+// tags and texts in the HTML.
+//
+// lexbor keeps no source offsets in its DOM: the tokenizer's tokens carry
+// `begin`/`end` pointers, but the tree builder copies text and attribute
+// values into the document's own memory and nothing positional reaches a
+// node (`lxb_dom_node_t` has no such field). So positions come from a second,
+// minimal scan of the raw HTML (`scan_html`), correlated with the DOM by
+// document order and checked by content (`locate_styles`).
+//
+// The scan follows the HTML tokenizer where it matters for these two
+// things: comments (`<!-- -->`, `<!-->`, `--!>`), bogus comments (`<!x>`,
+// `<?x>`, `</ x>`), end tags (whose attributes are dropped), the raw-text and
+// RCDATA elements (`script style xmp iframe noembed noframes textarea title`,
+// and `plaintext` to the end), quoted, unquoted and missing attribute values,
+// the first of two `style` attributes on one tag winning, `<template>`
+// contents (not in the DOM walk), and foreign content: inside `<svg>` and
+// `<math>` a `<style>` is not raw text, `<![CDATA[…]]>` is text, and
+// `foreignObject`/`desc`/`title`, `mi mo mn ms mtext` and an HTML
+// `annotation-xml` switch back to HTML; an HTML breakout tag (`<p>`, `<div>`,
+// …) leaves foreign content. HTML `<script>` text follows the script data
+// states, escapes included (`<!-- <script> </script> -->`). Not modelled:
+// nested same-name `svg`/`math` closed by a
+// misnested end tag, and documents that change the tokenizer state from
+// script. The content check makes a wrong guess visible (`found` false or
+// `exact` false) rather than silent.
+
+// One `<style>` element's raw text in the HTML: `[begin, end)`.
+type SourceStyle:
+    i32 begin
+    i32 end
+    // Inside a `<template>` (its content is not in the DOM walk).
+    bool in_template
+
+// One `style` attribute's value in the HTML: `[begin, end)` is between the
+// quotes (or the unquoted value; empty for `style` with no `=`).
+type SourceAttr:
+    // Offset of the start tag's `<`.
+    i32 tag_begin
+    i32 begin
+    i32 end
+    bool quoted
+    // The raw value contains `&` (a character reference may make the DOM
+    // value differ from the raw text), a CR or a NUL.
+    bool needs_decoding
+    bool in_template
+
+// One HTML `<script>` element in the HTML.
+type SourceScript:
+    // The start tag `<script …>`: from its `<` to after its `>`.
+    i32 tag_begin
+    i32 tag_end
+    // The raw text: `[begin, end)`, from after the start tag to the `<` of
+    // `</script` (or the end of the input). An inline script is a child
+    // source at `begin`; for a `src` script it is usually empty.
+    i32 begin
+    i32 end
+    // After the `>` of the end tag (the end of the input when there is
+    // none): the place to cut the input to run this script at its place
+    // while parsing in chunks.
+    i32 close_end
+    bool in_template
+
+// What `scan_html` found, in source order.
+type HtmlScan:
+    ref []SourceStyle styles
+    ref []SourceAttr attrs
+    ref []SourceScript scripts
+
+// Where a DOM `<style>` text or `style` value is in the HTML.
+type SourceRange:
+    i32 begin
+    i32 end
+    // false: no source range could be correlated (begin = end = -1).
+    bool found
+    // The raw HTML bytes are exactly the DOM text/value, so an offset into
+    // one is an offset into the other. When false (a character reference,
+    // a CR, a NUL), offsets inside the range are approximate: report the
+    // range, or parse the raw slice where that is equivalent (a `<style>`
+    // text: CSS normalises newlines itself).
+    bool exact
+    // The range was already given to another element: the parser cloned
+    // this one (the adoption agency algorithm copies a formatting element
+    // with its attributes).
+    bool shared
+
+// The positions of every HTML `<style>` element and every `style` attribute
+// in a document (outside `<template>` contents), in DOM order.
+type StylePositions:
+    ref []lexbor.Node style_elements
+    ref []SourceRange style_ranges
+    ref []lexbor.Node attr_elements
+    ref []SourceRange attr_ranges
+
+// Where a DOM `<script>` element is in the HTML.
+type ScriptRange:
+    // The start tag, `<` to after `>` (-1, -1 when not found): where a
+    // diagnostic about the tag (refused `src`, unregistered class) goes.
+    i32 tag_begin
+    i32 tag_end
+    // The raw text (`exact` false when the DOM text differs from the raw
+    // bytes: a CR, a NUL; `found` false when not correlated).
+    SourceRange text
+    // After the end tag's `>` (see `SourceScript.close_end`); -1 when not
+    // found.
+    i32 close_end
+
+// The positions of every HTML `<script>` element (outside `<template>`
+// contents), in DOM order.
+type ScriptPositions:
+    ref []lexbor.Node elements
+    ref []ScriptRange ranges
+
+// A 1-based line and byte column, as `diag.Sources.locate` counts them.
+type LineCol:
+    i32 line
+    i32 column
+
+// ── Scanning ─────────────────────────────────────────────────────────────────
+
+private const i32 FRAME_SVG = 0
+private const i32 FRAME_MATH = 1
+private const i32 FRAME_HTML = 2
+
+// An open foreign-content root or HTML integration point.
+private type Frame:
+    i32 kind
+    i32 name_begin
+    i32 name_end
+
+// One tag as the tokenizer reads it.
+private type Tag:
+    i32 name_begin
+    i32 name_end
+    i32 end
+    bool self_closing
+    bool has_style
+    i32 style_begin
+    i32 style_end
+    bool style_quoted
+    bool font_attr
+    i32 enc_begin
+    i32 enc_end
+
+private char8 lower(char8 c):
+    if c >= 'A' && c <= 'Z':
+        return char8(u8(c) + 32)
+    return c
+
+// Whether `s[b..<e]` equals `word` ASCII case-insensitively.
+private bool equal_fold([]const char8 s, i32 b, i32 e, []const char8 word):
+    if i64(e - b) != #len(word):
+        return false
+    for i in 0..<#len(word):
+        if lower(s[i64(b) + i]) != word[i]:
+            return false
+    return true
+
+private bool is_alpha(char8 c):
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+private bool html_ws(char8 c):
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || u8(c) == 12
+
+// Whether `s` has `lit` at `i`.
+private bool at([]const char8 s, i32 i, []const char8 lit):
+    if i64(i) + #len(lit) > #len(s):
+        return false
+    for k in 0..<#len(lit):
+        if s[i64(i) + k] != lit[k]:
+            return false
+    return true
+
+// Whether `s[b..<e]` equals `word` (lowercase) ASCII case-insensitively.
+private bool name_is([]const char8 s, i32 b, i32 e, []const char8 word):
+    return equal_fold(s, b, e, word)
+
+// Offset after the first `>` at or after `i`.
+private i32 skip_to_gt([]const char8 s, i32 i):
+    i32 j = i
+    i32 n = i32(#len(s))
+    for j < n:
+        if s[j] == '>':
+            return j + 1
+        j += 1
+    return n
+
+// Offset after a comment opened by `<!--` at `i`.
+private i32 skip_html_comment([]const char8 s, i32 i):
+    i32 n = i32(#len(s))
+    i32 j = i + 4
+    if j < n && s[j] == '>':
+        return j + 1
+    if at(s, j, "->"):
+        return j + 2
+    for j < n:
+        if at(s, j, "-->"):
+            return j + 3
+        if at(s, j, "--!>"):
+            return j + 4
+        j += 1
+    return n
+
+// Offset after the first `lit` at or after `i` (the text's length if none).
+private i32 skip_past([]const char8 s, i32 i, []const char8 lit):
+    i32 j = i
+    i32 n = i32(#len(s))
+    for j < n:
+        if at(s, j, lit):
+            return j + i32(#len(lit))
+        j += 1
+    return n
+
+// Where the raw text of an element named `s[nb..<ne]` ends: the `<` of its
+// appropriate end tag, or the text's length.
+private i32 raw_text_end([]const char8 s, i32 from, i32 nb, i32 ne):
+    i32 n = i32(#len(s))
+    i32 len = ne - nb
+    i32 j = from
+    for j + 1 < n:
+        if s[j] == '<' && s[j + 1] == '/' && j + 2 + len <= n:
+            bool same = true
+            for k in 0..<len:
+                if lower(s[j + 2 + k]) != lower(s[nb + k]):
+                    same = false
+                    break
+            if same:
+                i32 after = j + 2 + len
+                if after < n && (html_ws(s[after]) || s[after] == '/' || s[after] == '>'):
+                    return j
+        j += 1
+    return n
+
+// Whether `s` has `<script` or `</script` (per `end`) at `i`, ASCII
+// case-insensitively, followed by whitespace, `/` or `>` (the tokenizer's
+// "appropriate end tag" and double-escape tests).
+private bool script_tag_at([]const char8 s, i32 i, bool end):
+    i32 n = i32(#len(s))
+    i32 j = i + 1
+    if j >= n || (end && s[j] != '/'):
+        return false
+    if end:
+        j += 1
+    if j + 6 >= n || !equal_fold(s, j, j + 6, "script"):
+        return false
+    char8 c = s[j + 6]
+    return html_ws(c) || c == '/' || c == '>'
+
+// Where a script's raw text that starts at `from` ends: the `<` of its
+// `</script` end tag, or the text's length. Follows the tokenizer's script
+// data states: `<!--` escapes, inside which `<script` double-escapes (a
+// `</script` there only ends the double escape), and `-->` returns to
+// plain script data.
+private i32 script_text_end([]const char8 s, i32 from):
+    i32 n = i32(#len(s))
+    i32 mode = 0
+    i32 dashes = 0
+    i32 j = from
+    for j < n:
+        char8 c = s[j]
+        if mode == 0:
+            if c == '<':
+                if at(s, j, "<!--"):
+                    mode = 1
+                    dashes = 2
+                    j += 4
+                    continue
+                if script_tag_at(s, j, true):
+                    return j
+            j += 1
+            continue
+        if c == '-':
+            dashes += 1
+            j += 1
+            continue
+        if c == '>' && dashes >= 2:
+            mode = 0
+            dashes = 0
+            j += 1
+            continue
+        dashes = 0
+        if c == '<':
+            if mode == 1:
+                if script_tag_at(s, j, true):
+                    return j
+                if script_tag_at(s, j, false):
+                    mode = 2
+                    j += 7
+                    continue
+            else if script_tag_at(s, j, true):
+                mode = 1
+                j += 8
+                continue
+        j += 1
+    return n
+
+// Reads a start or end tag whose name starts at `i` (just after `<` or
+// `</`): its name, its attributes as far as they matter here, and where it
+// ends.
+private Tag read_tag([]const char8 s, i32 i):
+    i32 n = i32(#len(s))
+    Tag t
+    t.enc_begin = -1
+    t.enc_end = -1
+    t.name_begin = i
+    i32 j = i
+    for j < n && !html_ws(s[j]) && s[j] != '/' && s[j] != '>':
+        j += 1
+    t.name_end = j
+    for true:
+        for j < n && html_ws(s[j]):
+            j += 1
+        if j >= n:
+            t.end = n
+            return t
+        char8 c = s[j]
+        if c == '>':
+            t.end = j + 1
+            return t
+        if c == '/':
+            if j + 1 < n && s[j + 1] == '>':
+                t.self_closing = true
+                t.end = j + 2
+                return t
+            j += 1
+            continue
+        // An attribute name (a leading `=` is part of it).
+        i32 nb = j
+        j += 1
+        for j < n && !html_ws(s[j]) && s[j] != '/' && s[j] != '>' && s[j] != '=':
+            j += 1
+        i32 ne = j
+        for j < n && html_ws(s[j]):
+            j += 1
+        i32 vb = ne
+        i32 ve = ne
+        bool quoted = false
+        if j < n && s[j] == '=':
+            j += 1
+            for j < n && html_ws(s[j]):
+                j += 1
+            if j >= n:
+                t.end = n
+                return t
+            char8 q = s[j]
+            if q == '"' || q == '\'':
+                quoted = true
+                vb = j + 1
+                ve = vb
+                for ve < n && s[ve] != q:
+                    ve += 1
+                j = ve + 1 if ve < n else n
+            else if q == '>':
+                vb = j
+                ve = j
+            else:
+                vb = j
+                for j < n && !html_ws(s[j]) && s[j] != '>':
+                    j += 1
+                ve = j
+        if name_is(s, nb, ne, "style") && !t.has_style:
+            t.has_style = true
+            t.style_begin = vb
+            t.style_end = ve
+            t.style_quoted = quoted
+        if name_is(s, nb, ne, "color") || name_is(s, nb, ne, "face") || name_is(s, nb, ne, "size"):
+            t.font_attr = true
+        if name_is(s, nb, ne, "encoding"):
+            t.enc_begin = vb
+            t.enc_end = ve
+    return t
+
+// Whether a start tag named `s[b..<e]` breaks out of foreign content.
+private bool is_breakout([]const char8 s, i32 b, i32 e):
+    []const char8 names = "b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var"
+    return in_word_list(s, b, e, names)
+
+// Whether `s[b..<e]` is (ASCII case-insensitively) one of the
+// space-separated lowercase words of `list`.
+private bool in_word_list([]const char8 s, i32 b, i32 e, []const char8 list):
+    i32 i = 0
+    i32 n = i32(#len(list))
+    for i < n:
+        i32 k = i
+        for k < n && list[k] != ' ':
+            k += 1
+        if i64(e - b) == i64(k - i):
+            bool same = true
+            for m in 0..<(k - i):
+                if lower(s[b + m]) != list[i + m]:
+                    same = false
+                    break
+            if same:
+                return true
+        i = k + 1
+    return false
+
+// Whether the raw value `s[b..<e]` needs decoding to become the DOM value.
+private bool raw_needs_decoding([]const char8 s, i32 b, i32 e):
+    for k in b..<e:
+        char8 c = s[k]
+        if c == '&' || c == '\r' || u8(c) == 0:
+            return true
+    return false
+
+// Scans raw HTML for `<style>` texts and `style` values, in source order.
+HtmlScan scan_html([]const char8 html):
+    HtmlScan out
+    ref []Frame frames
+    i32 n = i32(#len(html))
+    i32 template_depth = 0
+    i32 i = 0
+    for i < n:
+        if html[i] != '<':
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        bool in_foreign = #len(frames) > 0 && frames[#len(frames) - 1].kind != FRAME_HTML
+        char8 d = html[i + 1]
+        if d == '!':
+            if at(html, i, "<!--"):
+                i = skip_html_comment(html, i)
+            else if in_foreign && at(html, i, "<![CDATA["):
+                i = skip_past(html, i + 9, "]]>")
+            else:
+                i = skip_to_gt(html, i + 2)
+            continue
+        if d == '?':
+            i = skip_to_gt(html, i + 1)
+            continue
+        if d == '/':
+            if i + 2 < n && is_alpha(html[i + 2]):
+                Tag t = read_tag(html, i + 2)
+                if in_foreign && (name_is(html, t.name_begin, t.name_end, "br") || name_is(html, t.name_begin, t.name_end, "p")):
+                    pop_foreign(&frames)
+                else:
+                    close_frame(&frames, html, t.name_begin, t.name_end)
+                if name_is(html, t.name_begin, t.name_end, "template") && template_depth > 0 && !in_foreign:
+                    template_depth -= 1
+                i = t.end
+                continue
+            if i + 2 < n && html[i + 2] == '>':
+                i += 3
+                continue
+            i = skip_to_gt(html, i + 2)
+            continue
+        if !is_alpha(d):
+            i += 1
+            continue
+        Tag t = read_tag(html, i + 1)
+        i32 nb = t.name_begin
+        i32 ne = t.name_end
+        if in_foreign && (is_breakout(html, nb, ne) || (name_is(html, nb, ne, "font") && t.font_attr)):
+            pop_foreign(&frames)
+            in_foreign = false
+        if t.has_style:
+            bool needs = raw_needs_decoding(html, t.style_begin, t.style_end)
+            out.attrs = #append(out.attrs, SourceAttr(i, t.style_begin, t.style_end, t.style_quoted, needs, template_depth > 0))
+        i = t.end
+        if in_foreign:
+            i32 top = frames[#len(frames) - 1].kind
+            if !t.self_closing:
+                if name_is(html, nb, ne, "svg"):
+                    frames = #append(frames, Frame(FRAME_SVG, nb, ne))
+                else if name_is(html, nb, ne, "math"):
+                    frames = #append(frames, Frame(FRAME_MATH, nb, ne))
+                else if top == FRAME_SVG && in_word_list(html, nb, ne, "foreignobject desc title"):
+                    frames = #append(frames, Frame(FRAME_HTML, nb, ne))
+                else if top == FRAME_MATH && in_word_list(html, nb, ne, "mi mo mn ms mtext"):
+                    frames = #append(frames, Frame(FRAME_HTML, nb, ne))
+                else if top == FRAME_MATH && name_is(html, nb, ne, "annotation-xml") && t.enc_begin >= 0 && (name_is(html, t.enc_begin, t.enc_end, "text/html") || name_is(html, t.enc_begin, t.enc_end, "application/xhtml+xml")):
+                    frames = #append(frames, Frame(FRAME_HTML, nb, ne))
+            continue
+        // HTML content.
+        if name_is(html, nb, ne, "template"):
+            template_depth += 1
+        else if name_is(html, nb, ne, "svg"):
+            if !t.self_closing:
+                frames = #append(frames, Frame(FRAME_SVG, nb, ne))
+        else if name_is(html, nb, ne, "math"):
+            if !t.self_closing:
+                frames = #append(frames, Frame(FRAME_MATH, nb, ne))
+        else if name_is(html, nb, ne, "plaintext"):
+            i = n
+        else if name_is(html, nb, ne, "script"):
+            i32 close = script_text_end(html, i)
+            i32 after = n
+            if close < n:
+                Tag et = read_tag(html, close + 2)
+                after = et.end
+            out.scripts = #append(out.scripts, SourceScript(t.name_begin - 1, i, i, close, after, template_depth > 0))
+            i = close
+        else if in_word_list(html, nb, ne, "style xmp iframe noembed noframes textarea title"):
+            i32 close = raw_text_end(html, i, nb, ne)
+            if name_is(html, nb, ne, "style"):
+                out.styles = #append(out.styles, SourceStyle(i, close, template_depth > 0))
+            i = close
+    #delete(frames)
+    return out
+
+// Pops frames up to the nearest HTML integration point (leaving foreign
+// content for HTML), or all of them.
+private void pop_foreign(^ref []Frame frames):
+    i64 k = #len(frames^)
+    for k > 0 && frames^[k - 1].kind != FRAME_HTML:
+        k -= 1
+    #truncate(frames^, k)
+
+// Closes the innermost frame named like the end tag `s[b..<e]`, and every
+// frame above it.
+private void close_frame(^ref []Frame frames, []const char8 s, i32 b, i32 e):
+    i64 k = #len(frames^)
+    for k > 0:
+        Frame f = frames^[k - 1]
+        i32 len = f.name_end - f.name_begin
+        if len == e - b:
+            bool same = true
+            for m in 0..<len:
+                if lower(s[f.name_begin + m]) != lower(s[b + m]):
+                    same = false
+                    break
+            if same:
+                #truncate(frames^, k - 1)
+                return
+        k -= 1
+
+// ── Correlation with the DOM ─────────────────────────────────────────────────
+
+// Appends the UTF-8 encoding of `cp` (U+FFFD for an invalid one).
+private ref []char8 put_utf8(ref []char8 out, u32 code):
+    u32 cp = code
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF):
+        cp = 0xFFFD
+    if cp < 0x80:
+        out = #append(out, char8(u8(cp)))
+    else if cp < 0x800:
+        out = #append(out, char8(u8(0xC0 | (cp >> 6))))
+        out = #append(out, char8(u8(0x80 | (cp & 0x3F))))
+    else if cp < 0x10000:
+        out = #append(out, char8(u8(0xE0 | (cp >> 12))))
+        out = #append(out, char8(u8(0x80 | ((cp >> 6) & 0x3F))))
+        out = #append(out, char8(u8(0x80 | (cp & 0x3F))))
+    else:
+        out = #append(out, char8(u8(0xF0 | (cp >> 18))))
+        out = #append(out, char8(u8(0x80 | ((cp >> 12) & 0x3F))))
+        out = #append(out, char8(u8(0x80 | ((cp >> 6) & 0x3F))))
+        out = #append(out, char8(u8(0x80 | (cp & 0x3F))))
+    return out
+
+private i32 hex_digit(char8 c):
+    if c >= '0' && c <= '9': return i32(u8(c) - u8('0'))
+    if c >= 'a' && c <= 'f': return i32(u8(c) - u8('a')) + 10
+    if c >= 'A' && c <= 'F': return i32(u8(c) - u8('A')) + 10
+    return -1
+
+// The raw text `s[b..<e]` with the input stream's newline normalisation
+// (CR LF and CR become LF), NUL as U+FFFD, and, when `references` is set,
+// numeric character references and the common named ones (amp lt gt quot
+// apos nbsp) decoded. Other named references are left as written, so a
+// value using them compares unequal and is correlated by order instead.
+private ref []char8 normalize_raw([]const char8 s, i32 b, i32 e, bool references):
+    ref []char8 out
+    i32 k = b
+    for k < e:
+        char8 c = s[k]
+        if c == '\r':
+            out = #append(out, '\n')
+            if k + 1 < e && s[k + 1] == '\n':
+                k += 1
+            k += 1
+            continue
+        if u8(c) == 0:
+            out = put_utf8(out, 0xFFFD)
+            k += 1
+            continue
+        if c == '&' && references && k + 1 < e:
+            if s[k + 1] == '#':
+                bool hex = k + 2 < e && (s[k + 2] == 'x' || s[k + 2] == 'X')
+                i32 m = k + 3 if hex else k + 2
+                u32 cp = 0
+                i32 digits = 0
+                for m < e:
+                    i32 v = hex_digit(s[m])
+                    if v < 0 || (!hex && v > 9):
+                        break
+                    if cp < 0x110000:
+                        cp = cp * (16 if hex else 10) + u32(v)
+                    digits += 1
+                    m += 1
+                if digits > 0:
+                    if m < e && s[m] == ';':
+                        m += 1
+                    out = put_utf8(out, cp)
+                    k = m
+                    continue
+            else:
+                i32 named = 0
+                u32 cp = 0
+                if at(s, k, "&amp;"):
+                    named = 5
+                    cp = 0x26
+                else if at(s, k, "&lt;"):
+                    named = 4
+                    cp = 0x3C
+                else if at(s, k, "&gt;"):
+                    named = 4
+                    cp = 0x3E
+                else if at(s, k, "&quot;"):
+                    named = 6
+                    cp = 0x22
+                else if at(s, k, "&apos;"):
+                    named = 6
+                    cp = 0x27
+                else if at(s, k, "&nbsp;"):
+                    named = 6
+                    cp = 0xA0
+                if named > 0 && k + named <= e:
+                    out = put_utf8(out, cp)
+                    k += named
+                    continue
+        out = #append(out, c)
+        k += 1
+    return out
+
+// Whether the raw bytes `s[b..<e]` are exactly `dom`.
+private bool raw_is([]const char8 s, i32 b, i32 e, []const char8 dom):
+    if i64(e - b) != #len(dom):
+        return false
+    for k in 0..<#len(dom):
+        if s[i64(b) + k] != dom[k]:
+            return false
+    return true
+
+// Whether the normalised raw text `s[b..<e]` is `dom`.
+private bool raw_matches([]const char8 s, i32 b, i32 e, []const char8 dom, bool references):
+    ref []char8 norm = normalize_raw(s, b, e, references)
+    []const char8 v = norm
+    bool same = v == dom
+    #delete(norm)
+    return same
+
+private SourceRange not_found():
+    return SourceRange(-1, -1, false, false, false)
+
+// Correlates a document's `<style>` elements and `style` attributes with
+// the raw HTML it was parsed from (`html` must be that exact text).
+StylePositions locate_styles(^lexbor.Document doc, []const char8 html):
+    StylePositions out
+    HtmlScan scan = scan_html(html)
+    ref []bool style_used = #make([]bool, #len(scan.styles))
+    ref []bool attr_used = #make([]bool, #len(scan.attrs))
+    lexbor.Node root = lexbor.document_node(doc)
+    lexbor.Node n = lexbor.first_child(root)
+    for n != nil:
+        if lexbor.is_element(n):
+            if lexbor.is_html_tag(n, lexbor.LXB_TAG_STYLE):
+                ref []char8 t = lexbor.child_text(n)
+                []const char8 text = t
+                out.style_elements = #append(out.style_elements, n)
+                out.style_ranges = #append(out.style_ranges, match_style(&scan, &style_used, html, text))
+                #delete(t)
+            lexbor.Attr a = style_attr(n)
+            if a != nil:
+                out.attr_elements = #append(out.attr_elements, n)
+                out.attr_ranges = #append(out.attr_ranges, match_attr(&scan, &attr_used, html, lexbor.attr_value(a)))
+        n = lexbor.next_in_tree(n, root)
+    #delete(style_used)
+    #delete(attr_used)
+    #delete(scan.styles)
+    #delete(scan.attrs)
+    #delete(scan.scripts)
+    return out
+
+// Correlates a document's HTML `<script>` elements with the raw HTML it was
+// parsed from (`html` must be that exact text; call it before scripts
+// mutate the DOM, or a script-created `<script>` takes a source range).
+// Correlation is by document order, checked by content as `locate_styles`
+// does: the first unused source script whose raw text is the element's text;
+// failing that, the first unused one, flagged inexact.
+ScriptPositions locate_scripts(^lexbor.Document doc, []const char8 html):
+    ScriptPositions out
+    HtmlScan scan = scan_html(html)
+    ref []bool used = #make([]bool, #len(scan.scripts))
+    lexbor.Node root = lexbor.document_node(doc)
+    lexbor.Node n = lexbor.first_child(root)
+    for n != nil:
+        if lexbor.is_html_tag(n, lexbor.LXB_TAG_SCRIPT):
+            ref []char8 t = lexbor.child_text(n)
+            []const char8 text = t
+            out.elements = #append(out.elements, n)
+            out.ranges = #append(out.ranges, match_script(&scan, &used, html, text))
+            #delete(t)
+        n = lexbor.next_in_tree(n, root)
+    #delete(used)
+    #delete(scan.styles)
+    #delete(scan.attrs)
+    #delete(scan.scripts)
+    return out
+
+private ScriptRange script_range(SourceScript s, bool exact):
+    return ScriptRange(s.tag_begin, s.tag_end, SourceRange(s.begin, s.end, true, exact, false), s.close_end)
+
+private ScriptRange match_script(^HtmlScan scan, ^ref []bool used, []const char8 html, []const char8 text):
+    i64 first_free = -1
+    for k in 0..<#len(scan^.scripts):
+        if used^[k] || scan^.scripts[k].in_template:
+            continue
+        if first_free < 0:
+            first_free = k
+        SourceScript s = scan^.scripts[k]
+        if raw_is(html, s.begin, s.end, text):
+            used^[k] = true
+            return script_range(s, true)
+        if raw_matches(html, s.begin, s.end, text, false):
+            used^[k] = true
+            return script_range(s, false)
+    if first_free >= 0:
+        used^[first_free] = true
+        return script_range(scan^.scripts[first_free], false)
+    return ScriptRange(-1, -1, not_found(), -1)
+
+// Where a `<script>` element is in the HTML.
+ScriptRange script_element_range(^ScriptPositions p, lexbor.Node element):
+    for k in 0..<#len(p^.elements):
+        if p^.elements[k] == element:
+            return p^.ranges[k]
+    return ScriptRange(-1, -1, not_found(), -1)
+
+// Frees what `locate_scripts` allocated.
+void script_positions_free(^ScriptPositions p):
+    #delete(p^.elements)
+    #delete(p^.ranges)
+
+// The element's `style` attribute, or nil (no allocation, unlike find_attr).
+private lexbor.Attr style_attr(lexbor.Node element):
+    lexbor.Attr a = lexbor.first_attr(element)
+    for a != nil:
+        if lexbor.attr_name(a) == "style":
+            return a
+        a = lexbor.next_attr(a)
+    return nil
+
+// The first unused source `<style>` whose text is `text`; failing that, the
+// first unused one, flagged inexact.
+private SourceRange match_style(^HtmlScan scan, ^ref []bool used, []const char8 html, []const char8 text):
+    i64 first_free = -1
+    for k in 0..<#len(scan^.styles):
+        if used^[k] || scan^.styles[k].in_template:
+            continue
+        if first_free < 0:
+            first_free = k
+        SourceStyle s = scan^.styles[k]
+        if raw_is(html, s.begin, s.end, text):
+            used^[k] = true
+            return SourceRange(s.begin, s.end, true, true, false)
+        if raw_matches(html, s.begin, s.end, text, false):
+            used^[k] = true
+            return SourceRange(s.begin, s.end, true, false, false)
+    if first_free >= 0:
+        used^[first_free] = true
+        SourceStyle s = scan^.styles[first_free]
+        return SourceRange(s.begin, s.end, true, false, false)
+    return not_found()
+
+// The first unused source `style` value that is `value`; failing that one
+// already used that is (a cloned element); failing that the first unused
+// one whose raw text needs decoding, flagged inexact.
+private SourceRange match_attr(^HtmlScan scan, ^ref []bool used, []const char8 html, []const char8 value):
+    for k in 0..<#len(scan^.attrs):
+        SourceAttr a = scan^.attrs[k]
+        if used^[k] || a.in_template:
+            continue
+        if raw_is(html, a.begin, a.end, value):
+            used^[k] = true
+            return SourceRange(a.begin, a.end, true, true, false)
+        if a.needs_decoding && raw_matches(html, a.begin, a.end, value, true):
+            used^[k] = true
+            return SourceRange(a.begin, a.end, true, false, false)
+    i64 k = #len(scan^.attrs) - 1
+    for k >= 0:
+        SourceAttr a = scan^.attrs[k]
+        if used^[k] && !a.in_template:
+            if raw_is(html, a.begin, a.end, value):
+                return SourceRange(a.begin, a.end, true, true, true)
+            if a.needs_decoding && raw_matches(html, a.begin, a.end, value, true):
+                return SourceRange(a.begin, a.end, true, false, true)
+        k -= 1
+    for j in 0..<#len(scan^.attrs):
+        SourceAttr a = scan^.attrs[j]
+        if !used^[j] && !a.in_template && a.needs_decoding:
+            used^[j] = true
+            return SourceRange(a.begin, a.end, true, false, false)
+    return not_found()
+
+// Where a `<style>` element's text is in the HTML.
+SourceRange style_element_range(^StylePositions p, lexbor.Node element):
+    for k in 0..<#len(p^.style_elements):
+        if p^.style_elements[k] == element:
+            return p^.style_ranges[k]
+    return not_found()
+
+// Where an element's `style` attribute value is in the HTML.
+SourceRange style_attribute_range(^StylePositions p, lexbor.Node element):
+    for k in 0..<#len(p^.attr_elements):
+        if p^.attr_elements[k] == element:
+            return p^.attr_ranges[k]
+    return not_found()
+
+// Frees what `locate_styles` allocated.
+void positions_free(^StylePositions p):
+    #delete(p^.style_elements)
+    #delete(p^.style_ranges)
+    #delete(p^.attr_elements)
+    #delete(p^.attr_ranges)
+
+// The 1-based line and byte column of `offset` in `text` (as
+// `diag.Sources.locate` counts them).
+LineCol line_col([]const char8 text, i32 offset):
+    i32 line = 1
+    i32 col = 1
+    i64 end = i64(offset)
+    if end > #len(text):
+        end = #len(text)
+    for k in 0..<end:
+        if text[k] == '\n':
+            line += 1
+            col = 1
+        else:
+            col += 1
+    return LineCol(line, col)

@@ -1,0 +1,319 @@
+// package sokol_backend — a Backend on sokol_gfx + sokol_gp (vendor:sokol).
+//
+// The second painter beside backends/raylib, and shaped like it: created with
+// the `text.TextSystem` layout shapes with, glyph images from
+// `TextSystem.rasterize` cached in RGBA texture atlases (glyphs.dado) with
+// Skia's mask gamma (mask_gamma.dado), premultiplied-alpha blending
+// throughout, and PNG output of a finished frame (output.dado, png.dado).
+//
+// Painting goes to an offscreen frame image (a sokol colour attachment), never
+// straight to a window, so a frame can be rendered with no window at all and
+// read back (`save_png`). A host with a window draws the frame image to it with
+// `present`. Layers (`push_layer`) are offscreen images of the frame's size
+// composited with their opacity; clips are scissor rectangles, snapped to
+// whole device pixels and intersected down a stack (clip.dado).
+//
+// sokol_gp records draws and replays them inside a render pass; this backend
+// records into a *segment* (one `sgp_begin`…`sgp_end`) and closes it into a
+// pass on its target when the target changes (a layer opens or closes), when
+// sokol_gp's buffers would overflow, and at `end_frame` (draw.dado).
+//
+// The host owns the graphics context: it makes one (a sokol_app window, or
+// EGL with no window, see tools/snap_sokol) and hands `setup` sokol's
+// environment for it. The renderer is vendor:sokol's `sokol_gfx.BACKEND`:
+// by default GL on Linux, Metal on macOS (the platform's own API; macOS's GL
+// is deprecated), D3D11 on Windows. Everything here is renderer-neutral
+// except frame read-back (`read_pixels`, `save_png`), which needs GL
+// (gl.dado: `read_back_built()`); on macOS a build with
+// `-D sokol_gfx.BACKEND=gl` has it.
+package sokol_backend
+
+import "vendor:sokol/sokol_gfx"
+import "vendor:veneer/base"
+import "vendor:veneer/backend"
+import "vendor:veneer/images"
+import "vendor:veneer/masks"
+import "vendor:veneer/text"
+
+// The knobs a host may turn; `default_options()` gives sensible values.
+type Options:
+    // CSS px → device px (2 for a HiDPI frame). 0 means: from `resize`'s
+    // device size over its CSS size.
+    f32 scale
+    // Small ellipses are drawn from anti-aliased coverage masks (4 × 4
+    // samples per pixel) instead of aliased triangle fans, as raylib's
+    // backend does.
+    bool smooth_ellipses
+    // Skia-style coverage preblending of grayscale glyphs (mask_gamma.dado),
+    // with its contrast and gamma; as in the raylib backend.
+    bool text_gamma
+    f32 text_contrast
+    f32 text_gamma_exponent
+    // Take contrast, gamma and luminance treatment from the text system
+    // (TextSystem.mask_gamma) instead of the two fields above: Chrome on
+    // Linux's for FreeType, Chrome on macOS's for CoreText. Default on.
+    bool text_gamma_from_system
+    // sokol_gp's vertex and command budgets (sgp_desc). A segment that would
+    // pass either is closed and a new one opened.
+    i32 max_vertices
+    i32 max_commands
+
+// The defaults: scale from `resize`, smooth ellipses, mask gamma as the
+// raylib backend has it.
+Options default_options():
+    Options o
+    o.scale = 0.0
+    o.smooth_ellipses = true
+    o.text_gamma = true
+    o.text_contrast = 0.2
+    o.text_gamma_exponent = 1.2
+    o.text_gamma_from_system = true
+    o.max_vertices = 262144
+    o.max_commands = 65536
+    return o
+
+// An offscreen render target: the image, the view it is sampled through and
+// the view it is rendered to.
+type Target:
+    sokol_gfx.sg_image img
+    sokol_gfx.sg_view tex
+    sokol_gfx.sg_view att
+    // Rendered to since the frame began (the next pass loads, not clears).
+    bool cleared
+    // Its size, device px (0: the frame's).
+    i32 w
+    i32 h
+
+// An open `push_layer`: its target in `layer_targets` (-1 for a layer drawn
+// straight through, opacity 1) and its opacity.
+type Layer:
+    i32 rt
+    f32 opacity
+    // `rt` indexes `tcache` (a kept transform layer: transform.dado).
+    bool cache
+
+// A glyph atlas: an RGBA8 premultiplied image, its pixels on the CPU, and
+// what has been packed into it.
+type Atlas:
+    Packer pk
+    ref []u8 pixels
+    sokol_gfx.sg_image img
+    sokol_gfx.sg_view texview
+    bool has_tex
+    // Changed since its last upload.
+    bool dirty
+    // The commit window (`SokolBackend.commits`) of its last upload: sokol
+    // allows one sg_update_image per image per frame.
+    u64 uploaded_in
+    bool uploaded
+
+// The sokol backend. Make one with `create`, call `setup` once the graphics
+// context exists, size it with `resize`, and draw frames between
+// `begin_frame` and `end_frame`.
+type SokolBackend using backend.Backend:
+    Options opt
+    // The text system glyphs are rasterised with (layout's).
+    text.TextSystem ts
+    bool has_ts
+    // The glyph cache (glyphs.dado): atlases, slots, glyph_key → slot.
+    ref []Atlas atlases
+    ref []GlyphSlot slots
+    {u64: i32} slot_of
+    ref []f32 scales
+    // ellipse_key → slot (coverage masks share the glyph atlases).
+    {u64: i32} ellipse_of
+    i32 ellipse_count
+    ref []u8 gamma_tables
+    bool has_gamma_tables
+    // The mask gamma in use (used_mask_gamma, mask_gamma.dado), decided on
+    // first use.
+    text.MaskGamma mask_gamma
+    bool has_mask_gamma
+    // Coverage masks (mask_draw.dado): their atlases, slots, key cache, and
+    // the planner's scratch.
+    ref []Atlas mask_atlases
+    ref []MaskSlot mask_slots
+    masks.Cache mask_cache
+    masks.Planner planner
+    // The frame each mask slot was last used in and the mask pixels used in
+    // this frame and the last (each slot once): see masks_frame_start.
+    ref []u32 mask_seen
+    u32 frame_no
+    i64 mask_frame_px
+    i64 mask_last_px
+    // Image textures (image_draw.dado): the cache, image id → index, the
+    // bytes they hold, their uploads, and the linear sampler.
+    ref []ImageTex image_texs
+    {i32: i32} image_of
+    i64 image_bytes
+    i64 image_uploads
+    sokol_gfx.sg_sampler image_sampler
+    bool has_image_sampler
+    // Image uploads (sg_update_image) since `create`, their bytes, and the
+    // sg_commits made mid-frame to allow a second upload of one image.
+    i64 uploads
+    i64 upload_bytes
+    i64 extra_commits
+    ref []i32 draw_slots
+    ref []base.Point draw_pens
+    // Clips, device px.
+    ClipStack clips
+    ref []Layer layers
+    // The frame and the layers' targets (frame-sized), and which layer
+    // targets are in use this frame.
+    Target frame
+    bool has_frame
+    ref []Target layer_targets
+    ref []bool layer_busy
+    // The open segment (draw.dado): its target (-1: the frame) and what it
+    // has used of sokol_gp's budgets.
+    bool seg_open
+    i32 seg_target
+    i32 seg_vertices
+    i32 seg_commands
+    // Vertices sokol_gp appended since the last sg_commit, and how many
+    // commits there have been.
+    i64 window_vertices
+    u64 commits
+    // The frame's clear colour (premultiplied).
+    sokol_gfx.sg_color clear
+    // Scratch polygon for quads and ellipses, device px.
+    ref []base.Point poly
+    // sokol_gfx is set up (and by us, so `shutdown` tears it down).
+    bool gfx_ready
+    bool owns_gfx
+    // Rendered targets read upside down (OpenGL), so layers are composited
+    // and frames read back with v flipped.
+    bool flip_v
+    bool in_frame
+    // A frame has been finished since the frame image was (re)made.
+    bool frame_done
+    // The frame's size, device px, and the CSS size it stands for.
+    i32 width
+    i32 height
+    i32 css_width
+    i32 css_height
+    // CSS px → device px now, and whether Options.scale fixed it.
+    f32 scale
+    bool fixed_scale
+    // Transforms (transform.dado): the innermost level's view (local CSS px
+    // p → target px (p - view) · view_scale; view_scale 0: `scale`) and
+    // the open levels.
+    f32 view_x
+    f32 view_y
+    f32 view_scale
+    ref []TLevel tlevels
+    // Kept layers of animated transforms (transform.dado).
+    ref []TCache tcache
+
+    void fill_rect(^self, base.Rect r, base.Color c):
+        paint_rect(self, r, c)
+
+    void fill_quad(^self, base.Point a, base.Point b, base.Point c, base.Point d, base.Color col):
+        paint_quad(self, a, b, c, d, col)
+
+    void fill_ellipse(^self, base.Rect bounds, base.Color c):
+        paint_ellipse(self, bounds, c)
+
+    void fill_mask(^self, base.Rect dst, masks.Mask m, base.Color c):
+        paint_mask(self, dst, m, c)
+
+    void draw_glyphs(^self, []text.PlacedGlyph glyphs, base.Point origin, base.Color c):
+        glyphs_draw(self, glyphs, origin, c)
+
+    void draw_image(^self, base.Rect dst, images.Image img, base.Rect src, f32 opacity):
+        paint_image(self, dst, img, src, opacity)
+
+    void push_clip(^self, base.Rect r):
+        clip_push(self, r)
+
+    void pop_clip(^self):
+        clip_pop(self)
+
+    void push_layer(^self, f32 opacity):
+        layer_push(self, opacity)
+
+    void pop_layer(^self):
+        layer_pop(self)
+
+    bool push_transform(^self, base.Affine m, base.Rect bounds, u64 key, i64 serial):
+        return transform_push(self, m, bounds, key, serial)
+
+    void pop_transform(^self):
+        transform_pop(self)
+
+    // Set up sokol_gfx (unless the host already has) with environment `env`
+    // — sokol_glue's `sglue_environment()` under sokol_app — and sokol_gp.
+    // The graphics context must exist (GL: be current). False when either
+    // fails.
+    bool setup(^self, sokol_gfx.sg_environment env):
+        return gfx_setup(self, env)
+
+    // Size the frame: `w` × `h` CSS px drawn at `device_w` × `device_h`
+    // device px (the same for 1x; a window's framebuffer size for HiDPI).
+    // With Options.scale > 0 the device size is `w` × `h` times it instead.
+    // Call between frames; true when the frame's device size changed (what
+    // was drawn is gone: repaint).
+    bool resize(^self, i32 w, i32 h, i32 device_w, i32 device_h):
+        return frame_resize(self, w, h, device_w, device_h)
+
+    // Start a frame cleared to `bg`.
+    void begin_frame(^self, base.Color bg):
+        frame_begin(self, bg)
+
+    // Start a frame over the last one, for a partial repaint
+    // (`veneer.paint_dirty`): only `dirty` (CSS px, the damage rect) is
+    // cleared to `bg`, snapped as `push_clip` snaps it; everything else
+    // keeps the last frame. `bg` should be opaque (a page's canvas is).
+    // False when there is no last frame to keep (the first frame, or after a
+    // resize): the whole frame is cleared, as `begin_frame` does, and the
+    // caller must repaint everything.
+    bool begin_frame_keep(^self, base.Color bg, base.Rect dirty):
+        return frame_begin_keep(self, bg, dirty)
+
+    // Finish the frame: close open layers and clips, render everything
+    // recorded into the frame image, and sg_commit.
+    void end_frame(^self):
+        frame_end(self)
+
+    // Draw the last finished frame into swapchain `sc` (sokol_glue's
+    // `sglue_swapchain()`), scaled to its size, and sg_commit. The swapchain
+    // must have no depth buffer and one sample (sapp_desc.depth_format
+    // SAPP_PIXELFORMAT_NONE, sample_count 1), the pipelines' formats.
+    void present(^self, sokol_gfx.sg_swapchain sc):
+        frame_present(self, sc)
+
+    // The last finished frame's pixels: RGBA8, premultiplied, rows top to
+    // bottom, `width` × `height`; nil when there is none or the renderer
+    // cannot read back (only OpenGL can).
+    ref []u8 read_pixels(^self):
+        return frame_read_pixels(self)
+
+    // Write the last finished frame to a PNG file; false on failure.
+    bool save_png(^self, []const char8 path):
+        return frame_save_png(self, path)
+
+    // Release every image and view, and shut sokol_gp and (when `setup`
+    // made it) sokol_gfx down. The text system is the caller's.
+    void shutdown(^self):
+        backend_shutdown(self)
+
+// A backend with options `o` that rasterises glyphs through `ts`, which must
+// be the text system the drawn glyphs were shaped with, and must outlive the
+// backend. Nothing is set up yet: call `setup`.
+SokolBackend create(Options o, ^text.TextSystem ts):
+    SokolBackend b
+    b.opt = o
+    b.ts = ts
+    b.has_ts = true
+    b.seg_target = -1
+    b.fixed_scale = o.scale > 0.0
+    b.scale = o.scale if o.scale > 0.0 else 1.0
+    return b
+
+// The device scale in use: target px per CSS px of the innermost transform
+// level (transform.dado), the frame's scale outside any.
+f32 device_scale(^SokolBackend b):
+    if b.view_scale > 0.0:
+        return b.view_scale
+    return b.scale

@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:io
 
 core:io — files and the standard streams, through C's `<stdio.h>` where
@@ -90,7 +90,7 @@ put text on a Windows console.
 
 ## Declarations
 
-137 declarations, 39 public.
+135 declarations, 39 public.
 
 * `trait Reader` — A source of bytes: the read side of a `Sink`. A type takes it on with…
 * `type Cursor using Reader` — Bytes already in memory, read from the front: `at` is how many have been…
@@ -103,15 +103,15 @@ put text on a Windows console.
 * `^FILE stdin()` — The page's standard input, which reads as empty.
 * `^FILE stdout()` — The page's standard output: the host's console, or node's stdout.
 * `^FILE stderr()` — The page's standard error.
-* `os.Error!^FILE open(string8 path, string8 mode)` — Open `path` with C's `mode`: on the web, which has no file system to…
+* `os.Error!^FILE open([]const char8 path, []const char8 mode)` — Open `path` with C's `mode`: on the web, which has no file system to…
 * `i32 close(^FILE stream)` — Close a stream: 0, or `end_of_file()` for `nil`. Closing a standard…
-* `i32 write(^FILE stream, string8 text)` — Write `text`: 0, or `end_of_file()` when the stream cannot take it.
+* `i32 write(^FILE stream, []const char8 text)` — Write `text`: 0, or `end_of_file()` when the stream cannot take it.
 * `i32 write_byte(^FILE stream, char8 byte)` — Write one byte, answering it, or `end_of_file()` when it was not taken.
 * `i32 flush(^FILE stream)` — 0, and nothing more yet. The runtime holds standard output until its…
 * `i32 read_byte(^FILE stream)` — One byte, or `end_of_file()` when there are none left — which on the web…
 * `i32 end_of_file()` — The value `read_byte` answers at the end: -1, as C's `EOF` is on every…
 * `i64 read_bytes(^FILE stream, []char8 into)` — Read up to `#len(into)` bytes, answering how many arrived; short means…
-* `i64 write_bytes(^FILE stream, []char8 from)` — Write a slice's bytes, answering how many were written.
+* `i64 write_bytes(^FILE stream, []const char8 from)` — Write a slice's bytes, answering how many were written.
 * `bool at_end(^FILE stream)` — Whether a read has reached the end of the stream.
 * `bool failed(^FILE stream)` — Whether a read or a write on the stream has failed.
 * `void clear_errors(^FILE stream)` — Clear the end-of-file and error flags.
@@ -121,10 +121,10 @@ put text on a Windows console.
 * `Sink stdout_sink()` — The page's standard output, as a sink.
 * `Sink stderr_sink()` — The page's standard error, as a sink.
 * `type FILE` — A C stream: what `open` answers and every function here takes, held…
-* `os.Error!^FILE open_read(string8 path)` — Open `path` for reading, as bytes: `open(path, "rb")`.
-* `os.Error!^FILE open_write(string8 path)` — Open `path` for writing, created if absent and emptied if present:
-* `os.Error!^FILE open_append(string8 path)` — Open `path` for writing at its end, created if absent: `open(path, "ab")`.
-* `i32 write_line(^FILE stream, string8 text)` — Write `text`, then a `\n`: 0, or `end_of_file()` when either failed.
+* `os.Error!^FILE open_read([]const char8 path)` — Open `path` for reading, as bytes: `open(path, "rb")`.
+* `os.Error!^FILE open_write([]const char8 path)` — Open `path` for writing, created if absent and emptied if present:
+* `os.Error!^FILE open_append([]const char8 path)` — Open `path` for writing at its end, created if absent: `open(path, "ab")`.
+* `i32 write_line(^FILE stream, []const char8 text)` — Write `text`, then a `\n`: 0, or `end_of_file()` when either failed.
 * `type StreamReader using Reader` — A stream, read as a `Reader`. The stream is borrowed and must outlive…
 * `os.Error!i64 StreamReader.read(^self, []char8 into)` — What `read_bytes` reads; fails `IO` when the read failed with…
 * `StreamReader reader(^FILE stream)` — A reader over `stream`, which is borrowed and must outlive the reader.

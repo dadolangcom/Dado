@@ -1,0 +1,362 @@
+package style
+
+import "core:strings"
+import "core:slices"
+import "vendor:veneer/base"
+import "vendor:veneer/diag"
+import "vendor:veneer/css/syntax"
+import "vendor:veneer/css/values"
+import "vendor:veneer/css/selectors"
+
+// Walking a style sheet's rules (SUBSET.md, At-rules): style rules become
+// RuleRecs (their selector lists indexed for matching, their declarations
+// parsed by css/values); `@media`, `@supports` and `@layer` blocks are
+// entered when they apply (rules inside a false condition are skipped
+// silently: SUBSET.md rule 5's promise for @supports); `@namespace` feeds
+// css/selectors; `@counter-style` goes to the counters seam; out at-rules
+// get their CSS06xx warning (with workaround) and are dropped with their
+// contents; unknown ones are CSS0601; `@charset` is CSS0609 (a note).
+
+// Every at-rule name a specification defines that is not handled above,
+// for did-you-mean on unknown ones.
+private const [22][]const char8 KNOWN_AT_RULES = [
+    "media", "supports", "layer", "namespace", "counter-style", "import",
+    "font-face", "keyframes", "page", "starting-style", "view-transition",
+    "container", "scope", "property", "font-feature-values",
+    "font-palette-values", "position-try", "charset", "document", "viewport",
+    "custom-media", "when",
+]
+
+// Parses source `src` (a style sheet, or a style="" block when `block`) as
+// a sheet of `origin`; answers its index in `Engine.sheets`.
+i32 add_sheet(^Engine e, i32 src, Origin origin, bool block):
+    SheetRec r
+    r.source = src
+    r.origin = origin
+    if block:
+        r.sheet = syntax.parse_block_contents(e^.sources, src, e^.diags)
+    else:
+        r.sheet = syntax.parse_stylesheet(e^.sources, src, e^.diags)
+    e^.sheets = #append(e^.sheets, r)
+    return i32(#len(e^.sheets) - 1)
+
+private []const char8 at_name(^syntax.Stylesheet s, i32 rule):
+    return s.rule_name(rule)
+
+private void report_rule(^Engine e, []const char8 code, base.Span sp, []const char8 message, []const char8 extra = ""):
+    diag.report_code(e^.diags, code, sp, message, "", "", extra)
+
+// The header of an at-rule (`@name prelude`) for messages, shortened.
+private ref []char8 rule_head(^Engine e, ^syntax.Stylesheet s, i32 rule):
+    syntax.Rule r = s.rules[rule]
+    base.Span sp = base.join(r.name_span, r.prelude_span)
+    return syntax.snippet(e^.sources^.slice(sp), 50)
+
+// Collects the sheet's `@namespace` rules (they must come before every
+// rule other than @charset, @import and @layer statements; misplaced ones
+// are reported by the walk).
+private void collect_namespaces(^Engine e, i32 sheet):
+    ^syntax.Stylesheet s = &e^.sheets[sheet].sheet
+    ref []i32 top = slices.clone(s.top)
+    for ri in top:
+        syntax.Rule r = s.rules[ri]
+        if r.kind != syntax.RuleKind.At:
+            break
+        []const char8 n = at_name(s, ri)
+        if equal_ci(n, "charset") || equal_ci(n, "import") || (equal_ci(n, "layer") && !r.has_block):
+            continue
+        if !equal_ci(n, "namespace"):
+            break
+        i32 i = s.skip_ws(r.prelude.begin, r.prelude.end)
+        []const char8 prefix = ""
+        if s.kind(i) == syntax.TokenKind.Ident:
+            prefix = s.text(i)
+            i = s.skip_ws(i + 1, r.prelude.end)
+        bool ok = (s.kind(i) == syntax.TokenKind.String || s.kind(i) == syntax.TokenKind.Url) && s.skip_ws(i + 1, r.prelude.end) >= r.prelude.end && !r.has_block
+        if !ok:
+            ref []char8 head = rule_head(e, s, ri)
+            ref []char8 m = #format("`", head, "`: expected an optional prefix and a namespace string")
+            report_rule(e, "CSS0602", r.span, m)
+            #delete(m)
+            #delete(head)
+            s = &e^.sheets[sheet].sheet
+            continue
+        ref []char8 pc = strings.clone(prefix)
+        ref []char8 uc = strings.clone(s.text(i))
+        e^.sheets[sheet].ns_prefixes = #append(e^.sheets[sheet].ns_prefixes, pc)
+        e^.sheets[sheet].ns_uris = #append(e^.sheets[sheet].ns_uris, uc)
+        s = &e^.sheets[sheet].sheet
+    #delete(top)
+
+// The state of walking one sheet.
+type Walk:
+    ^Engine e
+    i32 sheet
+    selectors.Parser sp
+    // A rule other than @charset, @import, @layer statements and
+    // @namespace has been seen at the top level.
+    bool seen_rule
+    bool seen_any
+
+// Walks every rule of sheet `sheet` into RuleRecs.
+void walk_sheet(^Engine e, i32 sheet):
+    collect_namespaces(e, sheet)
+    ref []selectors.NamespaceDecl nss = namespace_decls(&e^.sheets[sheet])
+    Walk w
+    w.e = e
+    w.sheet = sheet
+    w.sp = selectors.parser(&e^.sel, &e^.sheets[sheet].sheet, e^.sources, e^.diags, nss)
+    // CSS0510 says the host supplies no user-action state; this one does.
+    w.sp.user_action_noted = e^.opts.env.host_supplies_state
+    // UA-only selectors (`:-internal-list-box`) are accepted in the UA sheet alone.
+    w.sp.ua = e^.sheets[sheet].origin == Origin.UserAgent
+    ref []i32 top = slices.clone(e^.sheets[sheet].sheet.top)
+    walk_list(&w, top, root_layer(e, e^.sheets[sheet].origin), true)
+    #delete(top)
+    #delete(nss)
+
+// Walks a style="" block (its sheet was added with `block`): one Attribute
+// RuleRec; nested rules in it are CSS0506.
+i32 walk_attribute(^Engine e, i32 sheet):
+    ^syntax.Stylesheet s = &e^.sheets[sheet].sheet
+    if #len(s.top) > 0:
+        syntax.Rule r = s.rules[s.top[0]]
+        report_rule(e, "CSS0506", r.span, "a nested rule in a `style` attribute is out: nesting is out for now")
+    i32 begin = i32(#len(e^.vals.out))
+    values.Ctx ctx = values_ctx(e, sheet)
+    for d in s.top_decls.begin..<s.top_decls.end:
+        s = &e^.sheets[sheet].sheet
+        _ = values.parse_declaration(s, d, &e^.vals, e^.diags, ctx)
+    i32 count = i32(#len(e^.vals.out)) - begin
+    if count == 0:
+        return -1
+    RuleRec rr
+    rr.kind = RuleKind.Attribute
+    rr.origin = Origin.Author
+    rr.layer = root_layer(e, Origin.Author)
+    rr.selectors = -1
+    rr.decl_begin = begin
+    rr.decl_count = count
+    rr.order = e^.order
+    rr.sheet = sheet
+    e^.order += 1
+    e^.rules = #append(e^.rules, rr)
+    return i32(#len(e^.rules) - 1)
+
+private void walk_list(^Walk w, []i32 rules, i32 layer, bool top):
+    for ri in rules:
+        ^syntax.Stylesheet s = &w^.e^.sheets[w^.sheet].sheet
+        syntax.Rule r = s.rules[ri]
+        if r.kind == syntax.RuleKind.Style:
+            if top:
+                w^.seen_rule = true
+            w^.seen_any = true
+            walk_style(w, ri, layer)
+        else if r.kind == syntax.RuleKind.At:
+            walk_at(w, ri, layer, top)
+            w^.seen_any = true
+
+private void walk_style(^Walk w, i32 ri, i32 layer):
+    ^Engine e = w^.e
+    ^syntax.Stylesheet s = &e^.sheets[w^.sheet].sheet
+    syntax.Rule r = s.rules[ri]
+    if r.kids_count > 0:
+        i32 first = s.kids[r.kids_begin]
+        base.Span ks = s.rules[first].span
+        ref []char8 snip = syntax.snippet(e^.sources^.slice(ks), 40)
+        ref []char8 m = #format("nested rule `", snip, "` is out: CSS Nesting is out for now, so it is dropped")
+        report_rule(e, "CSS0506", ks, m)
+        #delete(m)
+        #delete(snip)
+    i32 l = w^.sp.parse_list(r.prelude)
+    if l < 0:
+        return
+    i32 begin = i32(#len(e^.vals.out))
+    values.Ctx ctx = values_ctx(e, w^.sheet)
+    for d in r.decls.begin..<r.decls.end:
+        s = &e^.sheets[w^.sheet].sheet
+        _ = values.parse_declaration(s, d, &e^.vals, e^.diags, ctx)
+    i32 count = i32(#len(e^.vals.out)) - begin
+    if count == 0:
+        return
+    RuleRec rr
+    rr.kind = RuleKind.Style
+    rr.origin = e^.sheets[w^.sheet].origin
+    rr.layer = layer
+    rr.selectors = l
+    rr.decl_begin = begin
+    rr.decl_count = count
+    rr.order = e^.order
+    rr.sheet = w^.sheet
+    e^.order += 1
+    e^.rules = #append(e^.rules, rr)
+    e^.index.add_list(l, i32(#len(e^.rules) - 1))
+
+private void walk_children(^Walk w, i32 ri, i32 layer):
+    ref []i32 kids = slices.clone(w^.e^.sheets[w^.sheet].sheet.children(ri))
+    walk_list(w, kids, layer, false)
+    #delete(kids)
+
+// The out at-rules: code and the standard name.
+private []const char8 out_code([]const char8 n):
+    if equal_ci(n, "import"):
+        return "CSS0611"
+    if equal_ci(n, "font-face"):
+        return "CSS0612"
+    if equal_ci(n, "keyframes"):
+        return "CSS0613"
+    if equal_ci(n, "page"):
+        return "CSS0614"
+    if equal_ci(n, "starting-style"):
+        return "CSS0615"
+    if equal_ci(n, "view-transition"):
+        return "CSS0616"
+    if equal_ci(n, "container"):
+        return "CSS0617"
+    if equal_ci(n, "scope"):
+        return "CSS0618"
+    if equal_ci(n, "property"):
+        return "CSS0619"
+    if equal_ci(n, "font-feature-values"):
+        return "CSS0620"
+    if equal_ci(n, "font-palette-values"):
+        return "CSS0621"
+    if equal_ci(n, "position-try"):
+        return "CSS0622"
+    return ""
+
+private bool is_out_at_rule([]const char8 n):
+    []const char8 c = out_code(n)
+    return #len(c) > 0
+
+private void walk_at(^Walk w, i32 ri, i32 layer, bool top):
+    ^Engine e = w^.e
+    ^syntax.Stylesheet s = &e^.sheets[w^.sheet].sheet
+    syntax.Rule r = s.rules[ri]
+    ref []char8 lname = strings.to_lower(at_name(s, ri))
+    []const char8 n = lname
+    ref []char8 head = rule_head(e, s, ri)
+    if n == "media":
+        w^.seen_rule = w^.seen_rule || top
+        if !r.has_block:
+            ref []char8 m = #format("`", head, "` has no block")
+            report_rule(e, "CSS0603", r.span, m)
+            #delete(m)
+        else if eval_media_list(e, s, r.prelude, true):
+            walk_children(w, ri, layer)
+    else if n == "supports":
+        w^.seen_rule = w^.seen_rule || top
+        if r.has_block && eval_supports(e, w^.sheet, r.prelude):
+            walk_children(w, ri, layer)
+    else if n == "layer":
+        walk_layer(w, ri, layer, top, head)
+    else if n == "namespace":
+        if !top || w^.seen_rule:
+            ref []char8 m = #format("`", head, "` must come before every other rule except `@charset`, `@import` and `@layer` statements; it is ignored")
+            report_rule(e, "CSS0602", r.span, m)
+            #delete(m)
+    else if n == "counter-style":
+        w^.seen_rule = w^.seen_rule || top
+        register_counter_style(e, s, ri)
+    else if n == "keyframes":
+        w^.seen_rule = w^.seen_rule || top
+        register_keyframes(e, w^.sheet, ri)
+    else if n == "font-face":
+        w^.seen_rule = w^.seen_rule || top
+        register_font_face(e, s, ri)
+    else if n == "charset":
+        ref []char8 m = #format("`", head, "` has no effect: the text is already decoded")
+        report_rule(e, "CSS0609", r.span, m)
+        #delete(m)
+    else if #len(n) > 1 && n[0] == '-':
+        w^.seen_rule = w^.seen_rule || top
+        []const char8 std = n
+        i32 dash = 1
+        for dash < i32(#len(n)) && n[dash] != '-':
+            dash += 1
+        if dash + 1 < i32(#len(n)):
+            std = n[dash + 1..<#len(n)]
+        ref []char8 m = #format("`@", n, "` is a vendor-prefixed at-rule")
+        ref []char8 extra
+        []const char8 std_code = out_code(std)
+        if #len(std_code) > 0 || in_list(std, "media supports layer namespace counter-style"):
+            extra = #format("its standard form is `@", std, "`")
+        report_rule(e, "CSS0610", r.name_span, m, extra)
+        #delete(m)
+        #delete(extra)
+    else if is_out_at_rule(n):
+        []const char8 code = out_code(n)
+        if code == "CSS0611" && w^.seen_rule:
+            // Misplaced too; the out-ness is the more useful thing to say.
+            code = "CSS0611"
+        w^.seen_rule = w^.seen_rule || (top && code != "CSS0611")
+        ref []char8 m = #format("`", head, "`: ", diag.code_at(diag.find_code(code)).title)
+        report_rule(e, code, r.span, m)
+        #delete(m)
+    else:
+        w^.seen_rule = w^.seen_rule || top
+        ref [][]const char8 cands
+        for k in KNOWN_AT_RULES:
+            cands = #append(cands, k)
+        ref []char8 dym = diag.did_you_mean(n, cands)
+        ref []char8 m = #format("unknown at-rule `@", n, "`")
+        report_rule(e, "CSS0601", r.name_span, m, dym)
+        #delete(m)
+        #delete(dym)
+        #delete(cands)
+    #delete(head)
+    #delete(lname)
+
+// `@layer` statements and blocks (Cascade 5 §6.4.2).
+private void walk_layer(^Walk w, i32 ri, i32 layer, bool top, []const char8 head):
+    ^Engine e = w^.e
+    ^syntax.Stylesheet s = &e^.sheets[w^.sheet].sheet
+    syntax.Rule r = s.rules[ri]
+    syntax.Range pre = s.trim(r.prelude)
+    if r.has_block:
+        w^.seen_rule = w^.seen_rule || top
+        i32 target = -1
+        if pre.end <= pre.begin:
+            target = layer_anonymous(e, layer)
+        else:
+            target = layer_from_tokens(e, layer, s, pre)
+        if target < 0:
+            ref []char8 m = #format("`", head, "`: a layer block takes one layer name (`a` or `a.b`), or none")
+            report_rule(e, "CSS0607", r.prelude_span, m)
+            #delete(m)
+            return
+        walk_children(w, ri, target)
+        return
+    // Statement: a comma list of names, all valid or none registered.
+    if pre.end <= pre.begin:
+        ref []char8 m = #format("`", head, "`: a layer statement names at least one layer")
+        report_rule(e, "CSS0607", r.span, m)
+        #delete(m)
+        return
+    ref []syntax.Range groups = s.split_commas(pre)
+    bool ok = true
+    for g in groups:
+        if !valid_layer_name(s, s.trim(g)):
+            ok = false
+    if !ok:
+        ref []char8 m = #format("`", head, "`: each layer name is an identifier or dotted identifiers (`a.b`), not a CSS-wide keyword")
+        report_rule(e, "CSS0607", r.prelude_span, m)
+        #delete(m)
+    else:
+        for g in groups:
+            s = &e^.sheets[w^.sheet].sheet
+            _ = layer_from_tokens(e, layer, s, g)
+    #delete(groups)
+
+private bool valid_layer_name(^syntax.Stylesheet s, syntax.Range t):
+    if t.end <= t.begin:
+        return false
+    bool want_ident = true
+    for i in t.begin..<t.end:
+        if want_ident:
+            if s.kind(i) != syntax.TokenKind.Ident || is_wide_keyword(s.text(i)):
+                return false
+        else if !s.is_delim(i, i32('.')):
+            return false
+        want_ident = !want_ident
+    return !want_ident

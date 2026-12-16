@@ -1,0 +1,515 @@
+package live
+
+// Scrolling on a live page: wheel and keyboard scrolling, `scroll` events,
+// overlay scrollbars (fade, hover, thumb drag), and the scroll part of the
+// layout queries (scrollTop/scrollLeft setters, scrollTo/scrollBy,
+// scrollIntoView).
+//
+// The offsets are the document's (`veneer.ScrollState` in `doc.scroll`,
+// keyed by element identity); paint and hit-testing apply them
+// (paint/scroll.dado, hit.dado). Scrolling never restyles or relays out:
+// it changes an offset, bumps the state's serial, and `frame` sets
+// `needs_paint` — the host repaints and nothing else runs.
+//
+// Wheel (UI Events + CSSOM View "scroll chaining", as Chrome does it): the
+// `wheel` event is dispatched first (passive: a listener cannot cancel the
+// scroll), then the delta goes to the innermost scroll container on the
+// containing-block chain of the box under the pointer that can still
+// scroll in that direction on an axis the user may scroll (overflow auto
+// or scroll; `hidden` scrolls only from script), else to the viewport. A
+// fixed-position box chains to the viewport. `wheel_target` answers that
+// container without scrolling (form controls ask it first).
+//
+// Keys (when keydown was not canceled, no Ctrl/Alt/Meta, and focus is not
+// in an editable control or on a button for Space): ArrowUp/Down/Left/Right
+// scroll 40 px, PageUp/PageDown and Space (Shift+Space up) 87.5% of the
+// scrollport, Home/End to either end — in the nearest scroll container of
+// the focused element (else of the element last pressed, else the
+// viewport) that can scroll that way, chaining outwards.
+//
+// `scroll` events (CSSOM View §13.1): at most one per container per frame,
+// fired by `frame` after input; at the element (not bubbling) or, for the
+// viewport, at the document (bubbling to window).
+//
+// Overlay scrollbars: a container's bar shows (opacity 1) while it is
+// hovered and for 1 s after the user scrolled it, then fades out over
+// 300 ms; script scrolling does not show it. The thumb can be dragged
+// (pressing it starts the drag; the page gets no pointer events for that
+// press).
+
+import "vendor:veneer/base"
+import "vendor:veneer/layout"
+import "vendor:veneer/paint"
+import "vendor:veneer"
+import "vendor:veneer/dom"
+import lexbor "vendor:lexbor"
+
+// Scroll steps (Chrome's): an arrow key, and a page as a fraction of the scrollport.
+const f32 LINE_SCROLL = 40.0
+const f32 PAGE_FRACTION = 0.875
+// Overlay scrollbar timing (ms): fully shown after a scroll, then fading.
+const f64 BAR_HOLD_MS = 1000.0
+const f64 BAR_FADE_MS = 300.0
+
+// When an element's scrollbar was last scrolled by the user.
+type BarTimer:
+    lexbor.Node dom
+    f64 at
+
+// The page's scrolling UI state (Page.sui).
+type ScrollUi:
+    // Heap: user scroll times per scroll container element.
+    ref []BarTimer timers
+    f64 viewport_at
+    bool viewport_shown
+    // The element of the innermost scrollable container under the pointer (nil: none).
+    lexbor.Node hover_el
+    // A thumb drag: the container (-1: the viewport), axis, where it started.
+    bool dragging
+    i32 drag_scroller
+    lexbor.Node drag_el
+    bool drag_vertical
+    f32 drag_from
+    f32 drag_offset
+    // The element of the last primary press (where keys scroll without focus).
+    dom.Node pressed
+    // The document's scroll serial the host last painted (frame sets needs_paint on a change).
+    i64 painted_serial
+
+void free_scroll_ui(^Page p):
+    using #heap:
+        #delete(p^.sui.timers)
+    p^.sui.timers = nil
+
+// ── who scrolls ─────────────────────────────────────────────────────────────
+
+// Whether scroller `k` (-1: the viewport) can move by (dx, dy) on an axis
+// the user may scroll.
+private bool can_scroll(^Page p, i32 k, f32 dx, f32 dy):
+    layout.ScrollBox sb = veneer.scroller_box(&p^.doc, k)
+    base.Point o = veneer.scroller_offset(&p^.doc, k)
+    if sb.user_y && ((dy > 0.0 && o.y < sb.max_y) || (dy < 0.0 && o.y > 0.0)):
+        return true
+    if sb.user_x && ((dx > 0.0 && o.x < sb.max_x) || (dx < 0.0 && o.x > 0.0)):
+        return true
+    return false
+
+// The scroll container (an index in the layout's scrollers; -1: the
+// viewport; -2: none can) that a scroll by (dx, dy) starting at fragment
+// `f` (included; -1: nothing under the pointer) goes to: the innermost on
+// its containing-block chain that can scroll that way, else the viewport.
+private i32 chain_target(^Page p, i32 f, f32 dx, f32 dy):
+    ^layout.Layout l = &p^.doc.frags
+    i32 x = f
+    for x >= 0:
+        if (l^.fragments[x].flags & layout.FRAG_SCROLL) != 0:
+            i32 k = l^.frag_scroller[x]
+            if can_scroll(p, k, dx, dy):
+                return k
+        x = layout.cb_parent(l, x)
+    if can_scroll(p, -1, dx, dy):
+        return -1
+    return -2
+
+// The element a wheel turn by (dx, dy) at viewport point `at` would
+// scroll: the innermost scroll container under the point that can scroll
+// in that direction (Node(0) when it is the viewport or nothing can);
+// `viewport` says the viewport would. Nothing is scrolled.
+(dom.Node el, bool viewport) wheel_target(^Page p, base.Point at, f32 dx, f32 dy):
+    if !p^.is_open || !p^.doc.laid_out:
+        return (dom.Node(0), false)
+    i32 k = chain_target(p, hit_fragment(p, at), dx, dy)
+    if k == -1:
+        return (dom.Node(0), true)
+    if k < 0:
+        return (dom.Node(0), false)
+    lexbor.Node el = veneer.scroller_element(&p^.doc, k)
+    if el == nil:
+        return (dom.Node(0), false)
+    return (dom.node_of(lexbor.Node(el)), false)
+
+// Scrolls scroller `k` by (dx, dy) on its user-scrollable axes, as the
+// user does (its scrollbar shows). Answers whether it moved.
+private bool user_scroll_by(^Page p, i32 k, f32 dx, f32 dy):
+    layout.ScrollBox sb = veneer.scroller_box(&p^.doc, k)
+    base.Point o = veneer.scroller_offset(&p^.doc, k)
+    base.Point to = o
+    if sb.user_x:
+        to.x += dx
+    if sb.user_y:
+        to.y += dy
+    if !veneer.set_scroller_offset(&p^.doc, k, to):
+        return false
+    touch_bar(p, k)
+    p^.needs_paint = true
+    return true
+
+// The wheel's default action (input.dado calls it after dispatching `wheel`).
+void wheel_scroll(^Page p, base.Point at, f32 dx, f32 dy):
+    if !p^.is_open || !p^.doc.laid_out:
+        return
+    i32 k = chain_target(p, hit_fragment(p, at), dx, dy)
+    if k >= -1:
+        _ = user_scroll_by(p, k, dx, dy)
+
+private bool is_html_tag(lexbor.Node el, []const char8 name):
+    if el == nil || !lexbor.is_element(el) || lexbor.namespace_of(el) != lexbor.Namespace.Html:
+        return false
+    return lexbor.local_name(el) == name
+
+// Whether keys typed at `el` edit text or choose a value (no key scrolling).
+private bool edits_keys(lexbor.Node el):
+    if el == nil:
+        return false
+    if is_html_tag(el, "textarea") || is_html_tag(el, "select"):
+        return true
+    if is_html_tag(el, "input"):
+        ([]const char8 ty, bool has) = lexbor.get_attr(el, "type")
+        if !has:
+            return true
+        return !(ty == "checkbox" || ty == "radio" || ty == "button" || ty == "submit" || ty == "reset" || ty == "image" || ty == "hidden" || ty == "color" || ty == "file")
+    ([]const char8 ce, bool has_ce) = lexbor.get_attr(el, "contenteditable")
+    if has_ce && ce != "false":
+        return true
+    return false
+
+// The keyboard's scrolling default action for `key` (keydown not canceled);
+// answers whether the key is a scrolling key that scrolled something.
+bool key_scroll(^Page p, []const char8 key, u8 mods):
+    if !p^.is_open || !p^.doc.laid_out:
+        return false
+    if (mods & (MOD_CTRL | MOD_ALT | MOD_META)) != 0:
+        return false
+    bool shift = (mods & MOD_SHIFT) != 0
+    // Direction: -1/+1 per axis; `page`, `edge` say how far.
+    f32 sx = 0.0
+    f32 sy = 0.0
+    bool page = false
+    bool edge = false
+    if key == "ArrowDown":
+        sy = 1.0
+    else if key == "ArrowUp":
+        sy = -1.0
+    else if key == "ArrowRight":
+        sx = 1.0
+    else if key == "ArrowLeft":
+        sx = -1.0
+    else if key == "PageDown" || (key == " " && !shift):
+        sy = 1.0
+        page = true
+    else if key == "PageUp" || (key == " " && shift):
+        sy = -1.0
+        page = true
+    else if key == "End":
+        sy = 1.0
+        edge = true
+    else if key == "Home":
+        sy = -1.0
+        edge = true
+    else:
+        return false
+    lexbor.Node fe = dom.lexbor_of(p^.focus) if i64(p^.focus) != 0 else nil
+    if edits_keys(fe):
+        return false
+    if key == " " && (is_html_tag(fe, "button") || is_html_tag(fe, "input") || is_html_tag(fe, "summary")):
+        return false
+    if (key == "ArrowLeft" || key == "ArrowRight" || key == "ArrowUp" || key == "ArrowDown") && is_html_tag(fe, "input"):
+        return false
+    // Where it starts: the focused element, else the last pressed one.
+    dom.Node from = p^.focus
+    if i64(from) == 0:
+        from = p^.sui.pressed
+    i32 f = -1
+    if i64(from) != 0 && dom.is_connected(from):
+        (i32 ff, base.Rect _) = veneer.element_box(&p^.doc, dom.lexbor_of(from))
+        f = ff
+    i32 k = chain_target(p, f, sx, sy)
+    if k < -1:
+        return false
+    layout.ScrollBox sb = veneer.scroller_box(&p^.doc, k)
+    f32 step = LINE_SCROLL
+    if page:
+        step = sb.port.h * PAGE_FRACTION
+    if edge:
+        step = sb.max_y + sb.max_x + 1.0
+    return user_scroll_by(p, k, sx * step, sy * step)
+
+// ── scroll events ───────────────────────────────────────────────────────────
+
+// Fires the due `scroll` events (frame calls it once per frame).
+void fire_scroll_events(^Page p):
+    if !p^.is_open:
+        return
+    ref []lexbor.Node due
+    using #heap:
+        for i in 0..<#len(p^.doc.scroll.entries):
+            if p^.doc.scroll.entries[i].pending:
+                p^.doc.scroll.entries[i].pending = false
+                due = #append(due, p^.doc.scroll.entries[i].dom)
+    bool vp = p^.doc.scroll.viewport_pending
+    p^.doc.scroll.viewport_pending = false
+    InputInfo info = info_at(p, p^.pointer, 0, 0)
+    for el in due:
+        _ = dom.select(p^.dom_id)
+        dom.Node n = dom.node_of(lexbor.Node(el))
+        if i64(n) != 0 && dom.is_connected(n):
+            _ = send(n, "scroll", false, false, info)
+    if vp:
+        _ = dom.select(p^.dom_id)
+        dom.Node d = dom.Node(0)
+        try d = dom.document_node() else:
+            d = dom.Node(0)
+        _ = send(d, "scroll", true, false, info)
+    using #heap:
+        #delete(due)
+
+// ── overlay scrollbars ──────────────────────────────────────────────────────
+
+// The user scrolled scroller `k` (-1: the viewport) now: show its bar.
+private void touch_bar(^Page p, i32 k):
+    if k < 0:
+        p^.sui.viewport_at = p^.now
+        p^.sui.viewport_shown = true
+        return
+    lexbor.Node el = veneer.scroller_element(&p^.doc, k)
+    if el == nil:
+        return
+    for i in 0..<#len(p^.sui.timers):
+        if p^.sui.timers[i].dom == el:
+            p^.sui.timers[i].at = p^.now
+            return
+    using #heap:
+        p^.sui.timers = #append(p^.sui.timers, BarTimer(el, p^.now))
+
+private f32 bar_alpha(f64 since):
+    if since < BAR_HOLD_MS:
+        return 1.0
+    if since < BAR_HOLD_MS + BAR_FADE_MS:
+        return f32(1.0 - (since - BAR_HOLD_MS) / BAR_FADE_MS)
+    return 0.0
+
+// Sets every scrollbar's opacity for this frame; answers whether one is
+// still showing or fading (the host should keep calling `frame`).
+bool update_scrollbars(^Page p):
+    if !p^.is_open || !p^.doc.laid_out:
+        return false
+    bool live_bars = false
+    ^veneer.Document d = &p^.doc
+    // The viewport.
+    f32 va = 0.0
+    if p^.sui.viewport_shown:
+        va = bar_alpha(p^.now - p^.sui.viewport_at)
+        if va <= 0.0:
+            p^.sui.viewport_shown = false
+    if va != d^.scroll.viewport_bar:
+        veneer.set_scrollbar_opacity(d, -1, va)
+        p^.needs_paint = true
+    if va > 0.0:
+        live_bars = true
+    // Each container with a timer or the hover, or a bar still showing.
+    for k in 0..<#len(d^.frags.scrollers):
+        lexbor.Node el = veneer.scroller_element(d, i32(k))
+        if el == nil:
+            continue
+        f32 a = 0.0
+        layout.ScrollBox sb = d^.frags.scrollers[k]
+        bool scrollable = (sb.user_x && sb.max_x > 0.0) || (sb.user_y && sb.max_y > 0.0)
+        if scrollable && (el == p^.sui.hover_el || (p^.sui.dragging && p^.sui.drag_el == el)):
+            a = 1.0
+        for t in p^.sui.timers:
+            if t.dom == el && scrollable:
+                f32 ta = bar_alpha(p^.now - t.at)
+                if ta > a:
+                    a = ta
+        f32 cur = 0.0
+        for e in d^.scroll.entries:
+            if e.dom == el:
+                cur = e.bar
+        if a != cur:
+            veneer.set_scrollbar_opacity(d, i32(k), a)
+            p^.needs_paint = true
+        if a > 0.0 && a < 1.0:
+            live_bars = true
+        if a >= 1.0 && el != p^.sui.hover_el:
+            live_bars = true
+    // Forget finished timers.
+    i32 keep = 0
+    for i in 0..<#len(p^.sui.timers):
+        if p^.now - p^.sui.timers[i].at < BAR_HOLD_MS + BAR_FADE_MS:
+            p^.sui.timers[keep] = p^.sui.timers[i]
+            keep += 1
+    #truncate(p^.sui.timers, keep)
+    return live_bars
+
+// The pointer moved to `at`: the innermost scrollable container under it
+// shows its bar; a thumb drag follows it. Answers whether a drag took the move.
+bool scroll_pointer_move(^Page p, base.Point at):
+    if !p^.is_open || !p^.doc.laid_out:
+        return false
+    if p^.sui.dragging:
+        drag_to(p, at)
+        return true
+    lexbor.Node h = nil
+    ^layout.Layout l = &p^.doc.frags
+    i32 x = hit_fragment(p, at)
+    for x >= 0:
+        if (l^.fragments[x].flags & layout.FRAG_SCROLL) != 0:
+            layout.ScrollBox sb = l^.scrollers[l^.frag_scroller[x]]
+            if (sb.user_x && sb.max_x > 0.0) || (sb.user_y && sb.max_y > 0.0):
+                h = veneer.scroller_element(&p^.doc, l^.frag_scroller[x])
+                break
+        x = layout.cb_parent(l, x)
+    p^.sui.hover_el = h
+    return false
+
+// The pointer left the window.
+void scroll_pointer_leave(^Page p):
+    p^.sui.hover_el = nil
+
+// Where scroller `k`'s scrollport is on screen (viewport coordinates).
+private base.Rect port_on_screen(^Page p, i32 k):
+    layout.ScrollBox sb = veneer.scroller_box(&p^.doc, k)
+    if k < 0:
+        return base.Rect(0.0, 0.0, sb.port.w, sb.port.h)
+    base.Point o = paint.box_offset(placement_now(p), sb.frag)
+    return base.translate(sb.port, o.x, o.y)
+
+private bool in_rect(base.Rect r, base.Point pt):
+    return pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h
+
+// A primary press at `at`: on a showing thumb it starts a drag (answers
+// true: the page gets no events for this press).
+bool scroll_pointer_down(^Page p, base.Point at):
+    if !p^.is_open || !p^.doc.laid_out:
+        return false
+    ^veneer.Document d = &p^.doc
+    // Innermost first: scrollers later in fragment order are nested deeper.
+    i32 n = i32(#len(d^.frags.scrollers))
+    i32 k = n - 1
+    for k >= -1:
+        f32 a = d^.scroll.viewport_bar
+        if k >= 0:
+            a = 0.0
+            lexbor.Node el = veneer.scroller_element(d, k)
+            for e in d^.scroll.entries:
+                if e.dom == el:
+                    a = e.bar
+        if a > 0.0:
+            layout.ScrollBox sb = veneer.scroller_box(d, k)
+            base.Rect port = port_on_screen(p, k)
+            base.Point o = veneer.scroller_offset(d, k)
+            for vertical in [true, false]:
+                base.Rect th = paint.thumb_rect(port, o.y if vertical else o.x, sb.max_y if vertical else sb.max_x, vertical)
+                // A little slack around the thin thumb.
+                base.Rect grab = base.outset(th, base.Edges(3.0, 3.0, 3.0, 3.0))
+                if !base.is_empty(th) && in_rect(grab, at):
+                    p^.sui.dragging = true
+                    p^.sui.drag_scroller = k
+                    p^.sui.drag_el = veneer.scroller_element(d, k)
+                    p^.sui.drag_vertical = vertical
+                    p^.sui.drag_from = at.y if vertical else at.x
+                    p^.sui.drag_offset = o.y if vertical else o.x
+                    return true
+        k -= 1
+    return false
+
+// Moves a dragged thumb with the pointer.
+private void drag_to(^Page p, base.Point at):
+    i32 k = p^.sui.drag_scroller
+    if k >= 0 && veneer.scroller_element(&p^.doc, k) != p^.sui.drag_el:
+        p^.sui.dragging = false
+        return
+    layout.ScrollBox sb = veneer.scroller_box(&p^.doc, k)
+    bool v = p^.sui.drag_vertical
+    f32 port_len = sb.port.h if v else sb.port.w
+    f32 max = sb.max_y if v else sb.max_x
+    f32 track = port_len - 2.0 * paint.BAR_INSET
+    base.Rect th = paint.thumb_rect(sb.port, 0.0, max, v)
+    f32 thumb = th.h if v else th.w
+    if track - thumb <= 0.0 || max <= 0.0:
+        return
+    f32 moved = (at.y if v else at.x) - p^.sui.drag_from
+    f32 off = p^.sui.drag_offset + moved * max / (track - thumb)
+    base.Point o = veneer.scroller_offset(&p^.doc, k)
+    if v:
+        o.y = off
+    else:
+        o.x = off
+    if veneer.set_scroller_offset(&p^.doc, k, o):
+        touch_bar(p, k)
+        p^.needs_paint = true
+
+// A release ends a drag (answers whether one was going on).
+bool scroll_pointer_up(^Page p):
+    if !p^.sui.dragging:
+        return false
+    p^.sui.dragging = false
+    touch_bar(p, p^.sui.drag_scroller)
+    return true
+
+// ── script scrolling (the layout provider's scroll methods) ─────────────────
+
+// Element.scrollTop/scrollLeft setters, scrollTo, scrollBy: `n`'s scroll
+// container (the root element: the viewport) to (`left`, `top`), clamped.
+void script_scroll_element(^Page p, dom.Node n, f64 left, f64 top):
+    flush_for_query(p)
+    _ = dom.select(p^.dom_id)
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil:
+        return
+    if veneer.set_scroll_offset(&p^.doc, el, base.Point(f32(left), f32(top))):
+        p^.needs_paint = true
+
+// window.scrollTo/scrollBy/scroll.
+void script_scroll_viewport(^Page p, f64 x, f64 y):
+    flush_for_query(p)
+    if veneer.set_viewport_scroll(&p^.doc, base.Point(f32(x), f32(y))):
+        p^.needs_paint = true
+
+// Element.scrollIntoView: `block`/`inline` are veneer.ScrollAlign values.
+void script_scroll_into_view(^Page p, dom.Node n, i32 block, i32 inline):
+    flush_for_query(p)
+    _ = dom.select(p^.dom_id)
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil:
+        return
+    if veneer.scroll_into_view(&p^.doc, el, veneer.ScrollAlign(block), veneer.ScrollAlign(inline)):
+        p^.needs_paint = true
+
+// ── host API for embedders and form controls ────────────────────────────────
+
+// The scroll offset of element `n`'s scroll container ((0, 0) when none;
+// the root element: the viewport's).
+base.Point scroll_offset(^Page p, dom.Node n):
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil:
+        return base.Point(0.0, 0.0)
+    dom.Node r = dom.Node(0)
+    try r = dom.document_element() else:
+        r = dom.Node(0)
+    if i64(r) == i64(n):
+        return veneer.viewport_scroll(&p^.doc)
+    return veneer.scroll_offset(&p^.doc, el)
+
+// Scrolls element `n`'s scroll container to `to` (clamped; no relayout).
+// Answers whether it moved.
+bool set_scroll_offset(^Page p, dom.Node n, base.Point to):
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil:
+        return false
+    bool moved = veneer.set_scroll_offset(&p^.doc, el, to)
+    if moved:
+        p^.needs_paint = true
+    return moved
+
+// Keeps rect `r` (layout coordinates of `n`'s content, scroll 0) visible,
+// scrolling `n` itself first when it is a scroll container (a caret in a
+// `<textarea>`), then every container around it and the viewport.
+bool scroll_caret_into_view(^Page p, dom.Node n, base.Rect r):
+    lexbor.Node el = dom.lexbor_of(n)
+    if el == nil:
+        return false
+    bool moved = veneer.scroll_caret_into_view(&p^.doc, el, r)
+    if moved:
+        p^.needs_paint = true
+    return moved

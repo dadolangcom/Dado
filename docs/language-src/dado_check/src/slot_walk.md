@@ -5,7 +5,7 @@
 //@ type was written with, in the order it declares them. It is not a loop:
 //@ the body is written out once per slot and each copy is checked on its
 //@ own, so `slot` has that slot's own type — no box, no tag, no dispatch at
-//@ run time — and `name` is that slot's name as a `string8` constant, the
+//@ run time — and `name` is that slot's name as a `[]const char8` constant, the
 //@ text `#names` gives for the same position.
 //@
 //@ ```dado
@@ -15,7 +15,7 @@
 //@
 //@ // Written out twice: once with `name` = "x" and `slot` = `p.x`, once
 //@ // with "y" and `p.y`.
-//@ public i32 sum_except(Point p, string8 skipped):
+//@ public i32 sum_except(Point p, []const char8 skipped):
 //@     i32 total = 0
 //@     for name, slot in #slots(p):
 //@         if name != skipped:

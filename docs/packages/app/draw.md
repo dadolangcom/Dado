@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-dev+1eb4a2567aaf.dirty -->
-<!-- commit 1eb4a2567aaf (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # app:draw
 
 app:draw — a retained 2D graphics server over `vendor:sokol/sokol_gp`.
@@ -323,7 +323,7 @@ to carry.
 * `void shutdown()` — Release everything `init` took, including every canvas, every item and every…
 * `bool ready()` — Whether `init` succeeded and the server will record.
 * `bool headless()` — Whether this server is the no-GPU one `init_headless` builds.
-* `string8 last_error()` — Why the last `init` answered false. Empty when nothing has failed.
+* `[]const char8 last_error()` — Why the last `init` answered false. Empty when nothing has failed.
 * `Canvas canvas_create()` — A fresh, empty canvas. Allocates nothing beyond its slot: `app:graph`'s own…
 * `void canvas_free(Canvas c)` — Free a canvas, every item on it and every node of its tree. Every handle…
 * `bool canvas_valid(Canvas c)` — Whether the handle still names a live canvas.

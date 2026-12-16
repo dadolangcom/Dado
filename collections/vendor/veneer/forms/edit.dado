@@ -1,0 +1,788 @@
+// The editing engine: commands over a control's editor text and selection
+// (FORMS.md *Editing*), undo with Chrome's typing coalescing, grapheme and
+// word boundaries, UTF-16 offsets for the IDL, password display mapping.
+//
+// Offsets are bytes into the editor text (UTF-8) and always on code point
+// boundaries; user moves land on grapheme cluster boundaries. Chrome
+// behaviours matched (read from Chrome 158 on Linux):
+//   * Backspace deletes the previous code point, except inside an emoji
+//     cluster (ZWJ sequence, flag, keycap, modifier, VS16), which goes whole;
+//     Delete removes the next grapheme cluster.
+//   * Word moves (Linux/mac): right skips whitespace, then goes to the end
+//     of the next segment; left skips whitespace back, then to the start of
+//     the segment. A segment is a word (letters, digits, marks, `_`, joined
+//     by an apostrophe between letters, or `.` `,` `'` between digits) or one
+//     other character. Word deletes reach the same targets.
+//   * Undo groups: typed text coalesces with an open group of any kind; a
+//     backward delete continues only a backward-delete group (likewise
+//     forward); any selection change closes the group.
+package forms
+
+import "core:strings"
+import unicode "vendor:veneer/unicode"
+import lexbor "vendor:lexbor"
+
+// HTML IndexSizeError (setRangeText with start > end).
+const i32 INDEX_SIZE = 609
+
+// Undo history steps kept per control.
+private const i32 UNDO_LIMIT = 100
+
+// ── boundaries ──
+
+// The start of the line holding byte `at` (after the last LF before it).
+private i32 line_start_of([]const char8 t, i32 at):
+    i32 i = at
+    for i > 0 && t[i - 1] != '\n':
+        i -= 1
+    return i
+
+private i32 line_end_of([]const char8 t, i32 at):
+    i32 n = i32(#len(t))
+    i32 i = at
+    for i < n && t[i] != '\n':
+        i += 1
+    return i
+
+// `at` moved back to a code point boundary.
+private i32 snap_cp([]const char8 t, i32 at):
+    i32 n = i32(#len(t))
+    i32 i = at
+    if i <= 0:
+        return 0
+    if i >= n:
+        return n
+    for i > 0 && (u8(t[i]) & 0xC0) == 0x80:
+        i -= 1
+    return i
+
+// The grapheme cluster boundary after `at`.
+private i32 next_cluster([]const char8 t, i32 at):
+    return unicode.next_grapheme_boundary(t, at)
+
+// The grapheme cluster boundary before `at` (scans from the line start: a
+// line feed is always a boundary).
+private i32 prev_cluster([]const char8 t, i32 at):
+    if at <= 0:
+        return 0
+    i32 b = line_start_of(t, at - 1)
+    i32 last = b
+    for b < at:
+        last = b
+        b = next_cluster(t, b)
+    return last
+
+// `at` moved back to a grapheme cluster boundary.
+private i32 snap_cluster([]const char8 t, i32 at):
+    i32 a = snap_cp(t, at)
+    if a <= 0 || a >= i32(#len(t)):
+        return a
+    i32 b = line_start_of(t, a)
+    for true:
+        i32 nb = next_cluster(t, b)
+        if nb > a:
+            return b
+        if nb == a:
+            return a
+        b = nb
+    return a
+
+// Whether the cluster is an emoji sequence Chrome deletes whole on Backspace.
+private bool emoji_cluster([]const char8 c):
+    i32 i = 0
+    i32 n = i32(#len(c))
+    bool multi = false
+    i32 count = 0
+    for i < n:
+        unicode.Decoded d = unicode.decode(c, i)
+        count += 1
+        i32 cp = d.cp
+        if cp == 0x200D || cp == 0xFE0F || cp == 0x20E3 || (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F):
+            multi = true
+        if unicode.grapheme_break_class(cp) == unicode.GCB_RI:
+            multi = true
+        if d.len <= 0:
+            break
+        i += d.len
+    return multi && count > 1
+
+// Where Backspace at `at` deletes from.
+private i32 backspace_from([]const char8 t, i32 at):
+    i32 g = prev_cluster(t, at)
+    []const char8 c = t[g..<at]
+    if c == "\r\n" || emoji_cluster(c):
+        return g
+    return unicode.prev_cp(t, at)
+
+// ── words ──
+
+private const u8 W_SPACE = 0
+private const u8 W_WORD = 1
+private const u8 W_OTHER = 2
+
+private bool is_space_cp(i32 cp):
+    return cp == 32 || (cp >= 9 && cp <= 13) || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000
+
+private u8 word_class(i32 cp):
+    if is_space_cp(cp):
+        return W_SPACE
+    if cp == 95 || cp == 0x200D || unicode.is_letter(cp) || unicode.is_number(cp) || unicode.is_mark(cp):
+        return W_WORD
+    return W_OTHER
+
+private bool is_digit_cp(i32 cp):
+    return unicode.is_number(cp)
+
+// The end of the segment that starts at `at`.
+private i32 segment_end([]const char8 t, i32 at):
+    i32 n = i32(#len(t))
+    if at >= n:
+        return n
+    unicode.Decoded d = unicode.decode(t, at)
+    u8 c = word_class(d.cp)
+    if c == W_OTHER:
+        return next_cluster(t, at)
+    i32 i = at
+    i32 prev_cp = -1
+    for i < n:
+        unicode.Decoded e = unicode.decode(t, i)
+        u8 ec = word_class(e.cp)
+        if c == W_SPACE:
+            if ec != W_SPACE:
+                break
+        else if ec != W_WORD:
+            // A joiner between two word characters: an apostrophe between
+            // letters, `.` `,` `'` between digits.
+            if i + e.len < n && prev_cp >= 0:
+                unicode.Decoded f = unicode.decode(t, i + e.len)
+                bool letters = (e.cp == 39 || e.cp == 0x2019) && unicode.is_letter(prev_cp) && unicode.is_letter(f.cp)
+                bool digits = (e.cp == 46 || e.cp == 44 || e.cp == 39 || e.cp == 0x2019) && is_digit_cp(prev_cp) && is_digit_cp(f.cp)
+                if letters || digits:
+                    prev_cp = e.cp
+                    i += e.len
+                    continue
+            break
+        prev_cp = e.cp
+        i += e.len
+    if i == at:
+        return next_cluster(t, at)
+    return i
+
+// The start of the segment holding byte `at` (at < len).
+private i32 segment_start([]const char8 t, i32 at):
+    i32 b = line_start_of(t, at)
+    for true:
+        i32 e = segment_end(t, b)
+        if e > at || e <= b:
+            return b
+        b = e
+    return b
+
+private bool space_at([]const char8 t, i32 at):
+    return word_class(unicode.decode(t, at).cp) == W_SPACE
+
+// Word move right: skip whitespace, then to the end of the next segment.
+private i32 word_right([]const char8 t, i32 at):
+    i32 n = i32(#len(t))
+    i32 i = at
+    for i < n && space_at(t, i):
+        i = unicode.next_cp(t, i)
+    if i >= n:
+        return n
+    return segment_end(t, i)
+
+// Word move left: skip whitespace back, then to the start of the segment.
+private i32 word_left([]const char8 t, i32 at):
+    i32 i = at
+    for i > 0:
+        i32 p = unicode.prev_cp(t, i)
+        if !space_at(t, p):
+            break
+        i = p
+    if i <= 0:
+        return 0
+    return segment_start(t, unicode.prev_cp(t, i))
+
+// ── selection ──
+
+// The selection clamped to the editor text and its code point boundaries.
+private void clamp_selection(^Store s, i32 i):
+    []const char8 t = s^.entries[i].value
+    i32 n = i32(#len(t))
+    i32 a = s^.entries[i].sel_start
+    i32 b = s^.entries[i].sel_end
+    if a > n:
+        a = n
+    if b > n:
+        b = n
+    if a < 0:
+        a = 0
+    if b < a:
+        b = a
+    s^.entries[i].sel_start = snap_cp(t, a)
+    s^.entries[i].sel_end = snap_cp(t, b)
+
+private void clear_undo(^Store s, i32 i):
+    if s^.ambient:
+        free_undo(&s^.entries[i])
+    else:
+        using #heap:
+            free_undo(&s^.entries[i])
+
+// Selection (bytes into the editor text).
+(i32 start, i32 end, Direction dir) selection(^Store s, lexbor.Node el):
+    Kind k = kind_of(el)
+    if s == nil || !is_editable_kind(k):
+        return (0, 0, Direction.None)
+    i32 i = find(s, el)
+    if i < 0:
+        return (0, 0, Direction.None)
+    []const char8 _ = editor_text(s, i, el, k)
+    return (s^.entries[i].sel_start, s^.entries[i].sel_end, s^.entries[i].dir)
+
+// Sets the selection (clamped; start > end makes start = end, §4.10.18.8).
+void set_selection(^Store s, lexbor.Node el, i32 start, i32 end, Direction dir):
+    Kind k = kind_of(el)
+    if s == nil || !is_editable_kind(k):
+        return
+    i32 i = entry_for(s, el)
+    []const char8 t = editor_text(s, i, el, k)
+    i32 n = i32(#len(t))
+    i32 b = end if end < n else n
+    if b < 0:
+        b = 0
+    i32 a = start if start < b else b
+    if a < 0:
+        a = 0
+    put_selection(s, i, el, snap_cp(t, a), snap_cp(t, b), dir)
+
+private bool put_selection(^Store s, i32 i, lexbor.Node el, i32 a, i32 b, Direction dir):
+    ^Entry e = &s^.entries[i]
+    e^.open_group = 0
+    e^.goal_x = -1.0
+    if e^.sel_start == a && e^.sel_end == b && e^.dir == dir:
+        return false
+    e^.sel_start = a
+    e^.sel_end = b
+    e^.dir = dir
+    mark(s, el, CHG_SELECTION)
+    return true
+
+// Selection from an anchor and a focus.
+private bool put_anchor_focus(^Store s, i32 i, lexbor.Node el, i32 anchor, i32 focus):
+    if focus > anchor:
+        return put_selection(s, i, el, anchor, focus, Direction.Forward)
+    if focus < anchor:
+        return put_selection(s, i, el, focus, anchor, Direction.Backward)
+    return put_selection(s, i, el, focus, focus, Direction.None)
+
+// The selected text. Caller owns.
+ref []char8 selected_text(^Store s, lexbor.Node el):
+    (i32 a, i32 b, Direction _) = selection(s, el)
+    i32 i = find(s, el)
+    if i < 0 || b <= a:
+        return strings.clone("")
+    []const char8 t = s^.entries[i].value
+    return strings.clone(t[a..<b])
+
+// ── replacing text ──
+
+// Replaces bytes [b, e) of the editor text with `ins`, caret after it;
+// records undo (`group`: 0 none, 1 typing, 2 delete backward, 3 forward).
+private void replace(^Store s, i32 i, lexbor.Node el, i32 b, i32 e, []const char8 ins, u8 group):
+    []const char8 t = s^.entries[i].value
+    ref []char8 before = strings.clone(t)
+    i32 sb = s^.entries[i].sel_start
+    i32 se = s^.entries[i].sel_end
+    ref []char8 nv
+    for c in t[0..<b]:
+        nv = #append(nv, c)
+    for c in ins:
+        nv = #append(nv, c)
+    for c in t[e..<#len(t)]:
+        nv = #append(nv, c)
+    []const char8 nvs = nv
+    put_text(s, &s^.entries[i].value, nvs)
+    i32 caret = b + i32(#len(ins))
+    []const char8 bs = before
+    record(s, i, bs, sb, se, nvs, caret, group)
+    s^.entries[i].dirty_value = true
+    s^.entries[i].user_edited = true
+    s^.entries[i].sel_start = caret
+    s^.entries[i].sel_end = caret
+    s^.entries[i].dir = Direction.None
+    s^.entries[i].goal_x = -1.0
+    mark(s, el, CHG_VALUE | CHG_SELECTION)
+    #delete(nv)
+    #delete(before)
+
+private void record(^Store s, i32 i, []const char8 before, i32 sb, i32 se, []const char8 after, i32 caret, u8 group):
+    if s^.ambient:
+        record_in(&s^.entries[i], before, sb, se, after, caret, group)
+    else:
+        using #heap:
+            record_in(&s^.entries[i], before, sb, se, after, caret, group)
+
+private void record_in(^Entry e, []const char8 before, i32 sb, i32 se, []const char8 after, i32 caret, u8 group):
+    // Drop the redo tail.
+    for j in e^.undo_at..<i32(#len(e^.undo)):
+        #delete(e^.undo[j].before)
+        #delete(e^.undo[j].after)
+    #truncate(e^.undo, e^.undo_at)
+    u8 open = e^.open_group
+    if group != 0 && open != 0 && e^.undo_at > 0 && (group == 1 || group == open):
+        ^UndoStep last = &e^.undo[e^.undo_at - 1]
+        #delete(last^.after)
+        last^.after = strings.clone(after)
+        last^.sel_after = caret
+        return
+    UndoStep st
+    st.before = strings.clone(before)
+    st.after = strings.clone(after)
+    st.sel_before = sb
+    st.sel_before_end = se
+    st.sel_after = caret
+    st.typing = group != 0
+    e^.undo = #append(e^.undo, st)
+    e^.undo_at += 1
+    e^.open_group = group
+    if i32(#len(e^.undo)) > UNDO_LIMIT:
+        #delete(e^.undo[0].before)
+        #delete(e^.undo[0].after)
+        for j in 1..<#len(e^.undo):
+            e^.undo[j - 1] = e^.undo[j]
+        #truncate(e^.undo, i32(#len(e^.undo)) - 1)
+        e^.undo_at -= 1
+
+// The text `text` as kind `k` accepts it: single-line kinds lose line
+// breaks, textarea normalizes them, number keeps `0-9 . e E + -` (Chrome).
+private ref []char8 filter_insert(Kind k, []const char8 text):
+    if k == Kind.TextArea:
+        return normalize_newlines(text)
+    ref []char8 out
+    for c in text:
+        if c == '\n' || c == '\r':
+            continue
+        if k == Kind.Number && !((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-'):
+            continue
+        out = #append(out, c)
+    return out
+
+// `ins` cut to `allowed` UTF-16 code units at a grapheme cluster boundary.
+private []const char8 fit_units([]const char8 ins, i32 allowed):
+    i32 n = i32(#len(ins))
+    i32 at = 0
+    i32 used = 0
+    for at < n:
+        i32 nx = next_cluster(ins, at)
+        i32 u = utf16_length(ins[at..<nx])
+        if used + u > allowed:
+            break
+        used += u
+        at = nx
+    return ins[0..<at]
+
+// The maxlength that limits user edits (-1 none; number has none).
+private i64 edit_maxlength(Kind k, lexbor.Node el):
+    if k == Kind.Number:
+        return -1
+    return nonneg_attr(el, "maxlength")
+
+// What InsertText / InsertLineBreak would insert at the current selection
+// ("" when nothing can be). A view into `buf` or `text`.
+private []const char8 insertable(Kind k, lexbor.Node el, []const char8 t, i32 a, i32 b, []const char8 filtered):
+    i64 maxl = edit_maxlength(k, el)
+    if maxl < 0:
+        return filtered
+    i64 room = maxl - i64(utf16_length(t)) + i64(utf16_length(t[a..<b]))
+    if room <= 0:
+        return ""
+    return fit_units(filtered, i32(room))
+
+// ── edit ──
+
+private EditResult rejected():
+    EditResult r
+    r.rejected = true
+    r.input_type = ""
+    return r
+
+// Applies `cmd` to the control's value and selection. `text`: the inserted
+// text (InsertText; live maps a paste to inputType "insertFromPaste");
+// `offset`: the target (MoveTo, SelectWord; a display offset, mapped back
+// for password); `extend`: Shift. Line moves in textarea use `line_start`/
+// `line_end` (value offsets of the visual line holding the caret, from
+// layout); without them, the logical line. Forgets the goal x.
+EditResult edit(^Store s, lexbor.Node el, Edit cmd, []const char8 text = "", i32 offset = 0, bool extend = false, i32 line_start = -1, i32 line_end = -1):
+    EditResult r
+    r.input_type = ""
+    Kind k = kind_of(el)
+    if s == nil || !is_editable_kind(k):
+        return rejected()
+    i32 i = entry_for(s, el)
+    []const char8 t0 = editor_text(s, i, el, k)
+    i32 n = i32(#len(t0))
+    i32 a = s^.entries[i].sel_start
+    i32 b = s^.entries[i].sel_end
+    Direction dir = s^.entries[i].dir
+    i32 anchor = b if dir == Direction.Backward else a
+    i32 focus = a if dir == Direction.Backward else b
+    bool mutable = mutable_text(s, el)
+    switch cmd:
+        case Edit.InsertText, Edit.InsertLineBreak:
+            if !mutable:
+                return rejected()
+            if cmd == Edit.InsertLineBreak && k != Kind.TextArea:
+                return rejected()
+            ref []char8 filtered = filter_insert(k, "\n" if cmd == Edit.InsertLineBreak else text)
+            []const char8 fs = filtered
+            []const char8 ins = insertable(k, el, t0, a, b, fs)
+            if #len(ins) == 0:
+                #delete(filtered)
+                return rejected()
+            ref []char8 data = strings.clone(ins)
+            replace(s, i, el, a, b, ins, 1)
+            #delete(filtered)
+            r.value_changed = true
+            r.selection_changed = true
+            r.input_type = "insertLineBreak" if cmd == Edit.InsertLineBreak else "insertText"
+            if cmd == Edit.InsertText:
+                r.data = data
+            else:
+                #delete(data)
+            return r
+        case Edit.DeleteBackward, Edit.DeleteForward, Edit.DeleteWordBackward, Edit.DeleteWordForward, Edit.DeleteSelection:
+            if !mutable:
+                return rejected()
+            i32 from = a
+            i32 to = b
+            // Character deletes coalesce with each other; a word delete
+            // (and a selection delete) is an undo step of its own.
+            u8 group = 0
+            if cmd == Edit.DeleteBackward:
+                group = 2
+            else if cmd == Edit.DeleteForward:
+                group = 3
+            if a == b:
+                if cmd == Edit.DeleteBackward:
+                    from = backspace_from(t0, a)
+                else if cmd == Edit.DeleteWordBackward:
+                    from = word_left(t0, a)
+                else if cmd == Edit.DeleteForward:
+                    to = next_cluster(t0, a)
+                else if cmd == Edit.DeleteWordForward:
+                    to = word_right(t0, a)
+            if to <= from:
+                return rejected()
+            replace(s, i, el, from, to, "", group)
+            r.value_changed = true
+            r.selection_changed = true
+            switch cmd:
+                case Edit.DeleteBackward:
+                    r.input_type = "deleteContentBackward"
+                case Edit.DeleteForward:
+                    r.input_type = "deleteContentForward"
+                case Edit.DeleteWordBackward:
+                    r.input_type = "deleteWordBackward"
+                case Edit.DeleteWordForward:
+                    r.input_type = "deleteWordForward"
+                case Edit.DeleteSelection, Edit.InsertText, Edit.InsertLineBreak, Edit.MoveLeft, Edit.MoveRight, Edit.MoveWordLeft, Edit.MoveWordRight, Edit.MoveLineStart, Edit.MoveLineEnd, Edit.MoveStart, Edit.MoveEnd, Edit.MoveTo, Edit.SelectAll, Edit.SelectWord, Edit.Undo, Edit.Redo:
+                    r.input_type = "deleteByCut"
+                else:
+                    r.input_type = "deleteByCut"
+            return r
+        case Edit.MoveLeft, Edit.MoveRight:
+            i32 target = focus
+            if !extend && a != b:
+                target = a if cmd == Edit.MoveLeft else b
+                r.selection_changed = put_selection(s, i, el, target, target, Direction.None)
+                return r
+            target = prev_cluster(t0, focus) if cmd == Edit.MoveLeft else next_cluster(t0, focus)
+            r.selection_changed = move(s, i, el, anchor, target, extend)
+            return r
+        case Edit.MoveWordLeft, Edit.MoveWordRight:
+            i32 target = word_left(t0, focus) if cmd == Edit.MoveWordLeft else word_right(t0, focus)
+            r.selection_changed = move(s, i, el, anchor, target, extend)
+            return r
+        case Edit.MoveLineStart, Edit.MoveLineEnd:
+            i32 target = 0
+            if cmd == Edit.MoveLineStart:
+                target = line_start if line_start >= 0 else (line_start_of(t0, focus) if k == Kind.TextArea else 0)
+            else:
+                target = line_end if line_end >= 0 else (line_end_of(t0, focus) if k == Kind.TextArea else n)
+            if target > n:
+                target = n
+            r.selection_changed = move(s, i, el, anchor, snap_cp(t0, target), extend)
+            return r
+        case Edit.MoveStart, Edit.MoveEnd:
+            r.selection_changed = move(s, i, el, anchor, 0 if cmd == Edit.MoveStart else n, extend)
+            return r
+        case Edit.MoveTo:
+            i32 target = snap_cluster(t0, value_offset(s, el, offset))
+            r.selection_changed = move(s, i, el, anchor, target, extend)
+            return r
+        case Edit.SelectAll:
+            r.selection_changed = put_selection(s, i, el, 0, n, Direction.None)
+            return r
+        case Edit.SelectWord:
+            if n == 0:
+                return r
+            if k == Kind.Password:
+                r.selection_changed = put_selection(s, i, el, 0, n, Direction.None)
+                return r
+            i32 at = snap_cp(t0, value_offset(s, el, offset))
+            if at >= n:
+                at = unicode.prev_cp(t0, n)
+            i32 ws = segment_start(t0, at)
+            i32 we = segment_end(t0, ws)
+            r.selection_changed = put_selection(s, i, el, ws, we, Direction.Forward)
+            return r
+        case Edit.Undo, Edit.Redo:
+            if !mutable:
+                return rejected()
+            ^Entry e = &s^.entries[i]
+            if cmd == Edit.Undo && e^.undo_at <= 0:
+                return rejected()
+            if cmd == Edit.Redo && e^.undo_at >= i32(#len(e^.undo)):
+                return rejected()
+            i32 sa = 0
+            i32 sb2 = 0
+            ref []char8 nv
+            if cmd == Edit.Undo:
+                UndoStep st = e^.undo[e^.undo_at - 1]
+                []const char8 bv = st.before
+                nv = strings.clone(bv)
+                sa = st.sel_before
+                sb2 = st.sel_before_end
+                e^.undo_at -= 1
+                r.input_type = "historyUndo"
+            else:
+                UndoStep st = e^.undo[e^.undo_at]
+                []const char8 av = st.after
+                nv = strings.clone(av)
+                sa = st.sel_after
+                sb2 = st.sel_after
+                e^.undo_at += 1
+                r.input_type = "historyRedo"
+            []const char8 nvs = nv
+            put_text(s, &s^.entries[i].value, nvs)
+            #delete(nv)
+            s^.entries[i].dirty_value = true
+            s^.entries[i].user_edited = true
+            s^.entries[i].open_group = 0
+            s^.entries[i].sel_start = sa
+            s^.entries[i].sel_end = sb2
+            s^.entries[i].dir = Direction.None
+            clamp_selection(s, i)
+            mark(s, el, CHG_VALUE | CHG_SELECTION)
+            r.value_changed = true
+            r.selection_changed = true
+            return r
+        else:
+            return rejected()
+    return r
+
+private bool move(^Store s, i32 i, lexbor.Node el, i32 anchor, i32 target, bool extend):
+    if extend:
+        return put_anchor_focus(s, i, el, anchor, target)
+    return put_selection(s, i, el, target, target, Direction.None)
+
+// Whether a `beforeinput` for `cmd` would change anything (so it is worth firing).
+bool would_edit(^Store s, lexbor.Node el, Edit cmd, []const char8 text = ""):
+    Kind k = kind_of(el)
+    if s == nil || !is_editable_kind(k) || !mutable_text(s, el):
+        return false
+    i32 i = entry_for(s, el)
+    []const char8 t = editor_text(s, i, el, k)
+    i32 a = s^.entries[i].sel_start
+    i32 b = s^.entries[i].sel_end
+    switch cmd:
+        case Edit.InsertText, Edit.InsertLineBreak:
+            if cmd == Edit.InsertLineBreak && k != Kind.TextArea:
+                return false
+            ref []char8 f = filter_insert(k, "\n" if cmd == Edit.InsertLineBreak else text)
+            []const char8 fs = f
+            []const char8 ins = insertable(k, el, t, a, b, fs)
+            bool ok = #len(ins) > 0
+            #delete(f)
+            return ok
+        case Edit.DeleteBackward, Edit.DeleteWordBackward:
+            return a != b || a > 0
+        case Edit.DeleteForward, Edit.DeleteWordForward:
+            return a != b || b < i32(#len(t))
+        case Edit.DeleteSelection:
+            return a != b
+        case Edit.Undo:
+            return s^.entries[i].undo_at > 0
+        case Edit.Redo:
+            return s^.entries[i].undo_at < i32(#len(s^.entries[i].undo))
+        case Edit.MoveLeft, Edit.MoveRight, Edit.MoveWordLeft, Edit.MoveWordRight, Edit.MoveLineStart, Edit.MoveLineEnd, Edit.MoveStart, Edit.MoveEnd, Edit.MoveTo, Edit.SelectAll, Edit.SelectWord:
+            return false
+        else:
+            return false
+    return false
+
+// setRangeText (§4.10.18.8), offsets in bytes: INVALID_STATE where the
+// selection APIs do not apply, INDEX_SIZE when start > end. `select_mode`:
+// "select", "start", "end", else "preserve".
+!void set_range_text(^Store s, lexbor.Node el, []const char8 text, i32 start, i32 end, []const char8 select_mode):
+    Kind k = kind_of(el)
+    if !selection_applies(k):
+        fail INVALID_STATE
+    if start > end:
+        fail INDEX_SIZE
+    if s == nil:
+        return
+    i32 i = entry_for(s, el)
+    []const char8 t = editor_text(s, i, el, k)
+    i32 n = i32(#len(t))
+    i32 a = snap_cp(t, start if start < n else n)
+    i32 b = snap_cp(t, end if end < n else n)
+    i32 os = s^.entries[i].sel_start
+    i32 oe = s^.entries[i].sel_end
+    ref []char8 f = filter_insert(k, text)
+    []const char8 fs = f
+    ref []char8 nv
+    for c in t[0..<a]:
+        nv = #append(nv, c)
+    for c in fs:
+        nv = #append(nv, c)
+    for c in t[b..<n]:
+        nv = #append(nv, c)
+    i32 nl = i32(#len(fs))
+    []const char8 nvs = nv
+    put_text(s, &s^.entries[i].value, nvs)
+    s^.entries[i].dirty_value = true
+    s^.entries[i].user_edited = false
+    clear_undo(s, i)
+    i32 ns = os
+    i32 ne = oe
+    if select_mode == "select":
+        ns = a
+        ne = a + nl
+    else if select_mode == "start":
+        ns = a
+        ne = a
+    else if select_mode == "end":
+        ns = a + nl
+        ne = a + nl
+    else:
+        i32 delta = nl - (b - a)
+        if os > b:
+            ns = os + delta
+        else if os > a:
+            ns = a
+        if oe > b:
+            ne = oe + delta
+        else if oe > a:
+            ne = a + nl
+    s^.entries[i].sel_start = ns
+    s^.entries[i].sel_end = ne
+    s^.entries[i].dir = Direction.None
+    clamp_selection(s, i)
+    mark(s, el, CHG_VALUE | CHG_SELECTION)
+    #delete(nv)
+    #delete(f)
+
+// ── UTF-16 offsets (the IDL's selectionStart etc.) ──
+
+// The UTF-16 offset of byte offset `byte_offset` of the editor text.
+i32 to_utf16(^Store s, lexbor.Node el, i32 byte_offset):
+    ref []char8 t = text_copy(s, el)
+    []const char8 ts = t
+    i32 at = byte_offset if byte_offset < i32(#len(ts)) else i32(#len(ts))
+    if at < 0:
+        at = 0
+    i32 u = utf16_length(ts[0..<at])
+    #delete(t)
+    return u
+
+// The byte offset of UTF-16 offset `unit_offset` (clamped; inside a
+// surrogate pair rounds down to the code point).
+i32 from_utf16(^Store s, lexbor.Node el, i32 unit_offset):
+    ref []char8 t = text_copy(s, el)
+    []const char8 ts = t
+    i32 n = i32(#len(ts))
+    i32 at = 0
+    i32 u = 0
+    for at < n:
+        unicode.Decoded d = unicode.decode(ts, at)
+        i32 w = 2 if d.len == 4 else 1
+        if u + w > unit_offset:
+            break
+        u += w
+        at += d.len if d.len > 0 else 1
+    #delete(t)
+    return at
+
+// The editor text of a text control, else the value. Caller owns.
+private ref []char8 text_copy(^Store s, lexbor.Node el):
+    Kind k = kind_of(el)
+    if is_editable_kind(k):
+        return editor_text_copy(s, el, k)
+    return value(s, el)
+
+// ── display ──
+
+private const []const char8 BULLET = "•"
+
+// What the control's editor shows: the editor text, masked for password
+// (one U+2022 per grapheme cluster, as Chrome); "" when empty (layout draws
+// the placeholder from the Control record). Caller owns.
+ref []char8 display_text(^Store s, lexbor.Node el):
+    Kind k = kind_of(el)
+    if !is_editable_kind(k):
+        return strings.clone("")
+    ref []char8 t = editor_text_copy(s, el, k)
+    if k != Kind.Password:
+        return t
+    []const char8 ts = t
+    i32 count = unicode.grapheme_count(ts)
+    ref []char8 out
+    for _ in 0..<count:
+        for c in BULLET:
+            out = #append(out, c)
+    #delete(t)
+    return out
+
+// The display offset of editor offset `value_offset` (password: 3 bytes per cluster).
+i32 display_offset(^Store s, lexbor.Node el, i32 value_offset):
+    if kind_of(el) != Kind.Password:
+        return value_offset
+    ref []char8 t = editor_text_copy(s, el, Kind.Password)
+    []const char8 ts = t
+    i32 n = i32(#len(ts))
+    i32 at = 0
+    i32 count = 0
+    for at < n && at < value_offset:
+        at = next_cluster(ts, at)
+        count += 1
+    #delete(t)
+    return count * i32(#len(BULLET))
+
+// The editor offset of display offset `display_offset`.
+i32 value_offset(^Store s, lexbor.Node el, i32 display_offset):
+    if kind_of(el) != Kind.Password:
+        return display_offset
+    ref []char8 t = editor_text_copy(s, el, Kind.Password)
+    []const char8 ts = t
+    i32 n = i32(#len(ts))
+    i32 want = (display_offset + i32(#len(BULLET)) / 2) / i32(#len(BULLET))
+    i32 at = 0
+    for _ in 0..<want:
+        if at >= n:
+            break
+        at = next_cluster(ts, at)
+    #delete(t)
+    return at
+
+// Whether the placeholder shows (§4.10.5.3.10: a `placeholder` on a kind it
+// applies to, and an empty value).
+bool placeholder_shown(^Store s, lexbor.Node el):
+    Kind k = kind_of(el)
+    if !(is_text_field(k) || k == Kind.TextArea) || !has_attr(el, "placeholder"):
+        return false
+    ref []char8 v = editor_text_copy(s, el, k)
+    bool empty = #len(v) == 0
+    #delete(v)
+    return empty

@@ -1,0 +1,279 @@
+// The window, frames, PNG output, and the calibration that measures how this
+// raylib build orients render textures, scissors and read-backs.
+package raylib_backend
+
+import "core:strings"
+import "vendor:raylib"
+import "vendor:veneer/base"
+
+void frame_init_window(^RaylibBackend b, i32 w, i32 h, []const char8 title):
+    if !b.opt.log_raylib:
+        raylib.SetTraceLogLevel(raylib.trace_log_level.WARNING)
+    // A title holding a NUL is cut there, as C would read it.
+    ref []char8 t = #format(title)
+    raylib.InitWindow(w, h, t)
+    #delete(t)
+    b.window_open = true
+    b.width = raylib.GetRenderWidth()
+    b.height = raylib.GetRenderHeight()
+    if b.width <= 0 || b.height <= 0:
+        b.width = w
+        b.height = h
+    if b.opt.scale <= 0.0:
+        b.opt.scale = f32(b.width) / f32(w)
+    if b.opt.auto_calibrate:
+        calibrate(b)
+
+bool frame_resize(^RaylibBackend b, i32 w, i32 h):
+    i32 rw = raylib.GetRenderWidth()
+    i32 rh = raylib.GetRenderHeight()
+    if rw <= 0 || rh <= 0:
+        rw = w
+        rh = h
+    bool changed = rw != b.width || rh != b.height
+    if changed:
+        if b.has_frame:
+            raylib.UnloadRenderTexture(b.frame)
+            b.has_frame = false
+            b.frame_valid = false
+        for rt in b.rts:
+            raylib.UnloadRenderTexture(rt)
+        #truncate(b.rts, 0)
+        tcache_clear(b)
+        #truncate(b.rt_busy, 0)
+        b.width = rw
+        b.height = rh
+    b.opt.scale = f32(rw) / f32(w)
+    return changed
+
+private void ensure_frame(^RaylibBackend b):
+    if b.has_frame:
+        return
+    b.frame = raylib.LoadRenderTexture(b.width, b.height)
+    b.has_frame = true
+    b.frame_valid = false
+
+// Bind the frame and reset the per-frame state (no clearing).
+private void frame_open(^RaylibBackend b):
+    ensure_frame(b)
+    masks_frame_start(b)
+    images_frame_start(b)
+    #truncate(b.clips, 0)
+    #truncate(b.layers, 0)
+    transforms_reset(b)
+    for i in 0..<#len(b.rt_busy):
+        b.rt_busy[i] = false
+    raylib.BeginTextureMode(b.frame)
+    if b.opt.clip == ClipMode.Scissor:
+        raylib.EndScissorMode()
+
+void frame_begin(^RaylibBackend b, base.Color bg):
+    if b.in_frame:
+        return
+    frame_open(b)
+    raylib.ClearBackground(premul(bg))
+    begin_state(b)
+    b.in_frame = true
+
+bool frame_begin_keep(^RaylibBackend b, base.Color bg, base.Rect dirty):
+    if b.in_frame:
+        return false
+    bool keep = b.has_frame && b.frame_valid
+    frame_open(b)
+    if !keep:
+        raylib.ClearBackground(premul(bg))
+    begin_state(b)
+    b.in_frame = true
+    if keep:
+        // The damage, snapped as clip_push snaps it, back to the background.
+        clip_push(b, dirty)
+        paint_device_fill(b, clip_top(b), bg)
+        clip_pop(b)
+    return keep
+
+void frame_end(^RaylibBackend b):
+    if !b.in_frame:
+        return
+    for #len(b.tlevels) > 0:
+        transform_pop(b)
+    for #len(b.layers) > 0:
+        layer_pop(b)
+    #truncate(b.clips, 0)
+    if b.opt.clip == ClipMode.Scissor:
+        raylib.EndScissorMode()
+    end_premultiplied()
+    raylib.EndTextureMode()
+    b.in_frame = false
+    b.frame_valid = true
+    if b.opt.present:
+        raylib.BeginDrawing()
+        raylib.ClearBackground(raylib.Color(0, 0, 0, 255))
+        begin_premultiplied()
+        f32 w = f32(b.width)
+        f32 h = f32(b.height)
+        raylib.Rectangle src = raylib.Rectangle(0.0, 0.0, w, 0.0 - h if b.opt.layer_flip else h)
+        raylib.Rectangle dst = raylib.Rectangle(0.0, 0.0, f32(raylib.GetScreenWidth()), f32(raylib.GetScreenHeight()))
+        raylib.DrawTexturePro(b.frame.texture, src, dst, raylib.Vector2(0.0, 0.0), 0.0, raylib.Color(255, 255, 255, 255))
+        end_premultiplied()
+        raylib.EndDrawing()
+    for t in b.graveyard:
+        raylib.UnloadTexture(t)
+    #truncate(b.graveyard, 0)
+
+// Read render texture `rt` back as raw pixels (not yet corrected).
+private raylib.Image read_back(^RaylibBackend b, raylib.RenderTexture2D rt):
+    if b.opt.readback == Readback.Texture:
+        return raylib.LoadImageFromTexture(rt.texture)
+    raylib.BeginTextureMode(rt)
+    raylib.Image img = raylib.LoadImageFromScreen()
+    raylib.EndTextureMode()
+    return img
+
+// Write `img` to `path` with the calibrated orientation and channel order.
+private bool export_fixed(^RaylibBackend b, raylib.Image img, []const char8 path):
+    try ref []char8 p = strings.clone_to_cstring(path) else:
+        return false
+    defer #delete(p)
+    if !b.opt.readback_swap_rb:
+        raylib.Image im = img
+        if b.opt.readback_flip:
+            raylib.ImageFlipVertical(&im)
+        bool ok = raylib.ExportImage(im, p)
+        raylib.UnloadImage(im)
+        return ok
+    i32 w = img.width
+    i32 h = img.height
+    ref []u8 px = #make([]u8, i64(w) * i64(h) * 4)
+    defer #delete(px)
+    for y in 0..<h:
+        i32 sy = h - 1 - y if b.opt.readback_flip else y
+        for x in 0..<w:
+            raylib.Color c = raylib.GetImageColor(img, x, sy)
+            i64 o = (i64(y) * i64(w) + i64(x)) * 4
+            px[o] = c.b
+            px[o + 1] = c.g
+            px[o + 2] = c.r
+            px[o + 3] = c.a
+    raylib.UnloadImage(img)
+    raylib.Image out = raylib.Image(rawptr(&px[0]), w, h, 1, i32(raylib.pixel_format.UNCOMPRESSED_R8G8B8A8))
+    return raylib.ExportImage(out, p)
+
+bool frame_save_png(^RaylibBackend b, []const char8 path):
+    if !b.has_frame || b.in_frame:
+        return false
+    raylib.Image img = read_back(b, b.frame)
+    if img.data == nil || img.width <= 0:
+        return false
+    return export_fixed(b, img, path)
+
+// ── calibration ─────────────────────────────────────────────────────────────
+
+private bool near(u8 v, i32 want):
+    i32 d = i32(v) - want
+    return d >= -40 && d <= 40
+
+private bool is_rgb(raylib.Color c, i32 r, i32 g, i32 bl):
+    return near(c.r, r) && near(c.g, g) && near(c.b, bl)
+
+// Measure, with three small test renders, whether read-backs come out upside
+// down or with red and blue swapped, whether layers need the flipped source
+// rectangle, and whether scissor y is mirrored. Sets the matching options.
+void calibrate(^RaylibBackend b):
+    i32 w = b.width
+    i32 h = b.height
+    raylib.RenderTexture2D ta = raylib.LoadRenderTexture(w, h)
+    raylib.RenderTexture2D tb = raylib.LoadRenderTexture(w, h)
+    // Layer content: top half red, bottom half green.
+    raylib.BeginTextureMode(tb)
+    raylib.ClearBackground(raylib.Color(0, 255, 0, 255))
+    raylib.DrawRectangle(0, 0, w, h / 2, raylib.Color(255, 0, 0, 255))
+    raylib.EndTextureMode()
+    // Target: the layer composited with the flip we assume, then a white
+    // marker drawn straight into the top-left quarter.
+    raylib.BeginTextureMode(ta)
+    raylib.ClearBackground(raylib.Color(0, 0, 0, 255))
+    begin_premultiplied()
+    composite(b, tb.texture, 1.0, b.opt.layer_flip)
+    raylib.DrawRectangle(0, 0, w / 4, h / 4, raylib.Color(255, 255, 255, 255))
+    end_premultiplied()
+    raylib.EndTextureMode()
+    raylib.Image img = read_back(b, ta)
+    b.calibrated = true
+    b.readback_ok = false
+    if img.data != nil && img.width == w && img.height == h:
+        raylib.Color top = raylib.GetImageColor(img, w / 8, h / 8)
+        raylib.Color bottom = raylib.GetImageColor(img, w / 8, h - 1 - h / 8)
+        bool white_top = is_rgb(top, 255, 255, 255)
+        bool white_bottom = is_rgb(bottom, 255, 255, 255)
+        if white_top != white_bottom:
+            b.readback_ok = true
+            bool flip = white_bottom
+            b.opt.readback_flip = flip
+            i32 yt = h / 4
+            i32 yb = h - 1 - h / 4
+            if flip:
+                yt = h - 1 - h / 4
+                yb = h / 4
+            raylib.Color tr = raylib.GetImageColor(img, (3 * w) / 4, yt)
+            if is_rgb(tr, 0, 255, 0):
+                // The layer came out upside down: the other source rectangle.
+                b.opt.layer_flip = !b.opt.layer_flip
+                tr = raylib.GetImageColor(img, (3 * w) / 4, yb)
+            b.opt.readback_swap_rb = is_rgb(tr, 0, 0, 255)
+        raylib.UnloadImage(img)
+    // Scissor: white through a scissor over the logical top-left quarter.
+    if b.readback_ok:
+        raylib.BeginTextureMode(ta)
+        raylib.ClearBackground(raylib.Color(0, 0, 0, 255))
+        raylib.BeginScissorMode(0, 0, w / 4, h / 4)
+        raylib.DrawRectangle(0, 0, w, h, raylib.Color(255, 255, 255, 255))
+        raylib.EndScissorMode()
+        raylib.EndTextureMode()
+        raylib.Image sc = read_back(b, ta)
+        if sc.data != nil && sc.width == w && sc.height == h:
+            i32 yt = h / 8
+            i32 yb = h - 1 - h / 8
+            if b.opt.readback_flip:
+                yt = h - 1 - h / 8
+                yb = h / 8
+            bool at_top = is_rgb(raylib.GetImageColor(sc, w / 8, yt), 255, 255, 255)
+            bool at_bottom = is_rgb(raylib.GetImageColor(sc, w / 8, yb), 255, 255, 255)
+            if at_bottom && !at_top:
+                b.opt.scissor_flip_y = true
+            else if at_top:
+                b.opt.scissor_flip_y = false
+            raylib.UnloadImage(sc)
+    raylib.UnloadRenderTexture(ta)
+    raylib.UnloadRenderTexture(tb)
+
+// ── shutdown ────────────────────────────────────────────────────────────────
+
+void backend_shutdown(^RaylibBackend b):
+    if b.in_frame:
+        frame_end(b)
+    for i in 0..<#len(b.atlases):
+        if b.atlases[i].has_tex:
+            raylib.UnloadTexture(b.atlases[i].tex)
+            b.atlases[i].has_tex = false
+        if b.atlases[i].pixels != nil:
+            #delete(b.atlases[i].pixels)
+    for e in b.ellipses:
+        raylib.UnloadTexture(e.tex)
+    #truncate(b.ellipses, 0)
+    masks_release(b)
+    images_release(b)
+    for t in b.graveyard:
+        raylib.UnloadTexture(t)
+    #truncate(b.graveyard, 0)
+    tcache_clear(b)
+    for rt in b.rts:
+        raylib.UnloadRenderTexture(rt)
+    #truncate(b.rts, 0)
+    #truncate(b.rt_busy, 0)
+    if b.has_frame:
+        raylib.UnloadRenderTexture(b.frame)
+        b.has_frame = false
+    if b.window_open:
+        raylib.CloseWindow()
+        b.window_open = false
+

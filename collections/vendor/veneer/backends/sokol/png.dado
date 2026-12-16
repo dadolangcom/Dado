@@ -1,0 +1,297 @@
+// PNG output without a C library: an RGBA8 image becomes filtered scanlines
+// (the per-row filter with the smallest sum of absolute differences, as
+// libpng's heuristic picks), compressed with zlib — one deflate block with the
+// fixed Huffman codes and greedy LZ77 matching over a 32 KiB window — and
+// wrapped in IHDR / IDAT / IEND chunks with CRC-32 from core:hash.
+// (raylib's backend writes PNGs with raylib's ExportImage; sokol has no image
+// writer and the vendored stb has only stb_truetype.)
+package sokol_backend
+
+import "core:hash"
+import "core:os/fs"
+
+// ── bits ────────────────────────────────────────────────────────────────────
+
+// Deflate's bit stream: bits are packed from the least significant end.
+type BitWriter:
+    ref []u8 out
+    u64 acc
+    i32 n
+
+// Append the low `count` bits of `v`, least significant first.
+void put_bits(^BitWriter w, u32 v, i32 count):
+    if count <= 0:
+        return
+    u64 mask = (u64(1) << u64(count)) - 1
+    w^.acc = w^.acc | ((u64(v) & mask) << u64(w^.n))
+    w^.n += count
+    for w^.n >= 8:
+        w^.out = #append(w^.out, u8(w^.acc & 0xFF))
+        w^.acc = w^.acc >> 8
+        w^.n -= 8
+
+// Pad the stream to a whole byte with zero bits.
+void flush_bits(^BitWriter w):
+    if w^.n > 0:
+        w^.out = #append(w^.out, u8(w^.acc & 0xFF))
+    w^.acc = 0
+    w^.n = 0
+
+// `code`'s low `len` bits in reverse order (Huffman codes are sent most
+// significant bit first).
+u32 reverse_bits(u32 code, i32 len):
+    u32 r = 0
+    u32 c = code
+    for i in 0..<len:
+        r = (r << 1) | (c & 1)
+        c = c >> 1
+    return r
+
+private void put_code(^BitWriter w, u32 code, i32 len):
+    put_bits(w, reverse_bits(code, len), len)
+
+// ── deflate, fixed Huffman codes ────────────────────────────────────────────
+
+// Base lengths and extra bits of length symbols 257..285, and base distances
+// and extra bits of distance codes 0..29 (RFC 1951 §3.2.5).
+const [29]i32 LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const [29]i32 LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const [30]i32 DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const [30]i32 DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+// The fixed literal/length code of symbol `sym` (0..287), RFC 1951 §3.2.6.
+(u32 code, i32 len) fixed_lit_code(i32 sym):
+    if sym < 144:
+        return (u32(0x30 + sym), 8)
+    if sym < 256:
+        return (u32(0x190 + sym - 144), 9)
+    if sym < 280:
+        return (u32(sym - 256), 7)
+    return (u32(0xC0 + sym - 280), 8)
+
+private void put_lit(^BitWriter w, i32 sym):
+    (u32 code, i32 len) = fixed_lit_code(sym)
+    put_code(w, code, len)
+
+// The index of the largest base in `bases[0..<n]` that is <= `v`.
+private i32 code_index(i32 v, bool lengths):
+    i32 n = 29 if lengths else 30
+    i32 i = n - 1
+    for i > 0:
+        i32 b = LEN_BASE[i] if lengths else DIST_BASE[i]
+        if b <= v:
+            return i
+        i -= 1
+    return 0
+
+private void put_match(^BitWriter w, i32 len, i32 dist):
+    i32 li = code_index(len, true)
+    put_lit(w, 257 + li)
+    put_bits(w, u32(len - LEN_BASE[li]), LEN_EXTRA[li])
+    i32 di = code_index(dist, false)
+    put_code(w, u32(di), 5)
+    put_bits(w, u32(dist - DIST_BASE[di]), DIST_EXTRA[di])
+
+private const i32 WSIZE = 32768
+private const i32 HASH_SIZE = 32768
+private const i32 MAX_CHAIN = 16
+private const i32 MIN_MATCH = 3
+private const i32 MAX_MATCH = 258
+
+private i32 hash3([]u8 d, i64 i):
+    return ((i32(d[i]) << 10) ~ (i32(d[i + 1]) << 5) ~ i32(d[i + 2])) & (HASH_SIZE - 1)
+
+// `data` as raw deflate (one final block, fixed Huffman codes, greedy LZ77).
+ref []u8 deflate_fixed([]u8 data):
+    BitWriter w
+    put_bits(&w, 1, 1)
+    put_bits(&w, 1, 2)
+    i64 n = #len(data)
+    ref []i32 head = #make([]i32, i64(HASH_SIZE))
+    ref []i32 prev = #make([]i32, i64(WSIZE))
+    for k in 0..<HASH_SIZE:
+        head[k] = -1
+    i64 i = 0
+    for i < n:
+        i32 best_len = 0
+        i32 best_dist = 0
+        if i + 2 < n:
+            i32 h = hash3(data, i)
+            i64 cand = i64(head[h])
+            i32 chain = 0
+            i64 maxl = n - i
+            if maxl > i64(MAX_MATCH):
+                maxl = i64(MAX_MATCH)
+            for cand >= 0 && i - cand <= i64(WSIZE) && chain < MAX_CHAIN:
+                i64 l = 0
+                for l < maxl && data[cand + l] == data[i + l]:
+                    l += 1
+                if l > i64(best_len):
+                    best_len = i32(l)
+                    best_dist = i32(i - cand)
+                    if l == maxl:
+                        break
+                i64 nxt = i64(prev[cand & i64(WSIZE - 1)])
+                if nxt >= cand:
+                    break
+                cand = nxt
+                chain += 1
+        i64 adv = 1
+        if best_len >= MIN_MATCH:
+            put_match(&w, best_len, best_dist)
+            adv = i64(best_len)
+        else:
+            put_lit(&w, i32(data[i]))
+        for k in 0..<adv:
+            i64 p = i + k
+            if p + 2 < n:
+                i32 h = hash3(data, p)
+                prev[p & i64(WSIZE - 1)] = head[h]
+                head[h] = i32(p)
+        i += adv
+    put_lit(&w, 256)
+    flush_bits(&w)
+    #delete(head)
+    #delete(prev)
+    return w.out
+
+// The Adler-32 checksum of `data` (zlib's trailer).
+u32 adler32([]u8 data):
+    u32 a = 1
+    u32 b = 0
+    for v in data:
+        a = (a + u32(v)) % 65521
+        b = (b + a) % 65521
+    return (b << 16) | a
+
+private ref []u8 put_be32(ref []u8 out, u32 v):
+    ref []u8 o = out
+    o = #append(o, u8((v >> 24) & 0xFF))
+    o = #append(o, u8((v >> 16) & 0xFF))
+    o = #append(o, u8((v >> 8) & 0xFF))
+    o = #append(o, u8(v & 0xFF))
+    return o
+
+// `data` as a zlib stream (RFC 1950): header, deflate, Adler-32.
+ref []u8 zlib_compress([]u8 data):
+    ref []u8 out
+    out = #append(out, 0x78)
+    out = #append(out, 0x01)
+    ref []u8 d = deflate_fixed(data)
+    for v in d:
+        out = #append(out, v)
+    #delete(d)
+    out = put_be32(out, adler32(data))
+    return out
+
+// ── scanline filters ────────────────────────────────────────────────────────
+
+i32 paeth(i32 a, i32 b, i32 c):
+    i32 p = a + b - c
+    i32 pa = p - a if p > a else a - p
+    i32 pb = p - b if p > b else b - p
+    i32 pc = p - c if p > c else c - p
+    if pa <= pb && pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+// Filter type `f` (0 none, 1 sub, 2 up, 3 average, 4 Paeth) of byte `x` of a
+// row, given row `cur`, the row above `up` (empty for the first row) and the
+// bytes per pixel `bpp`.
+u8 filter_byte(i32 f, []u8 cur, []u8 up, i64 x, i64 bpp):
+    i32 raw = i32(cur[x])
+    i32 a = i32(cur[x - bpp]) if x >= bpp else 0
+    i32 b = i32(up[x]) if #len(up) > 0 else 0
+    i32 c = i32(up[x - bpp]) if x >= bpp && #len(up) > 0 else 0
+    i32 pred = 0
+    if f == 1:
+        pred = a
+    else if f == 2:
+        pred = b
+    else if f == 3:
+        pred = (a + b) / 2
+    else if f == 4:
+        pred = paeth(a, b, c)
+    return u8((raw - pred) & 0xFF)
+
+// The image's scanlines, each led by the filter byte that minimises the sum
+// of its bytes taken as signed values.
+ref []u8 filter_rows([]u8 rgba, i32 w, i32 h):
+    i64 stride = i64(w) * 4
+    ref []u8 out = #make([]u8, i64(h) * (stride + 1))
+    i64 o = 0
+    for y in 0..<h:
+        []u8 cur = rgba[i64(y) * stride..<i64(y + 1) * stride]
+        []u8 up = rgba[0..<0]
+        if y > 0:
+            up = rgba[i64(y - 1) * stride..<i64(y) * stride]
+        i32 best = 0
+        i64 best_sum = -1
+        for f in 0..<5:
+            i64 sum = 0
+            for x in 0..<stride:
+                i32 v = i32(filter_byte(f, cur, up, x, 4))
+                sum += i64(v if v < 128 else 256 - v)
+                if best_sum >= 0 && sum >= best_sum:
+                    break
+            if best_sum < 0 || sum < best_sum:
+                best_sum = sum
+                best = f
+        out[o] = u8(best)
+        o += 1
+        for x in 0..<stride:
+            out[o + x] = filter_byte(best, cur, up, x, 4)
+        o += stride
+    return out
+
+// ── chunks ──────────────────────────────────────────────────────────────────
+
+private ref []u8 put_chunk(ref []u8 out, []const char8 kind, []u8 data):
+    ref []u8 o = put_be32(out, u32(#len(data)))
+    ref []u8 tk
+    for i in 0..<#len(kind):
+        tk = #append(tk, u8(kind[i]))
+        o = #append(o, u8(kind[i]))
+    for v in data:
+        o = #append(o, v)
+    u32 crc = hash.crc32_update(hash.crc32(tk[:]), data)
+    #delete(tk)
+    return put_be32(o, crc)
+
+// `rgba` (`w` × `h` pixels, 4 bytes each, rows top to bottom) as PNG bytes:
+// 8-bit RGBA, no interlacing.
+ref []u8 encode_png([]u8 rgba, i32 w, i32 h):
+    ref []u8 out
+    [8]u8 sig = [137, 80, 78, 71, 13, 10, 26, 10]
+    for v in sig:
+        out = #append(out, v)
+    ref []u8 ihdr
+    ihdr = put_be32(ihdr, u32(w))
+    ihdr = put_be32(ihdr, u32(h))
+    ihdr = #append(ihdr, 8)
+    ihdr = #append(ihdr, 6)
+    ihdr = #append(ihdr, 0)
+    ihdr = #append(ihdr, 0)
+    ihdr = #append(ihdr, 0)
+    out = put_chunk(out, "IHDR", ihdr[:])
+    #delete(ihdr)
+    ref []u8 rows = filter_rows(rgba, w, h)
+    ref []u8 z = zlib_compress(rows[:])
+    #delete(rows)
+    out = put_chunk(out, "IDAT", z[:])
+    #delete(z)
+    out = put_chunk(out, "IEND", rgba[0..<0])
+    return out
+
+// Write `rgba` (`w` × `h`, rows top to bottom) to `path` as a PNG; false on
+// failure.
+bool write_png([]const char8 path, []u8 rgba, i32 w, i32 h):
+    if w <= 0 || h <= 0 || i64(#len(rgba)) < i64(w) * i64(h) * 4:
+        return false
+    ref []u8 png = encode_png(rgba, w, h)
+    defer #delete(png)
+    try fs.write_bytes(path, png[:]) else:
+        return false
+    return true

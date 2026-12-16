@@ -1,0 +1,489 @@
+// package raster — the shared software rasterizer: paths, flattening,
+// anti-aliased coverage (nonzero and even-odd), strokes (caps, joins, miter
+// limit, dashes, hairlines), clip masks and compositing into a premultiplied
+// RGBA8 surface. It knows nothing of the DOM or CSS: inline <svg> (svg/) and
+// the <canvas> 2D context build on it.
+//
+// The pipeline:
+//
+//   Path (user space: move/line/quad/cubic/close; arcs, ellipses, rects and
+//   rounded rects become cubics as they are added)
+//     ── flatten(Transform, tolerance) ──▶ Polylines (device px)
+//     ── Rasterizer.fill(nonzero | evenodd, clip) ──▶ Mask (A8, exact area)
+//     ── composite(Surface, Mask, Paint, Op, alpha, clip Mask) ──▶ pixels
+//
+// A stroke is flattened in user space (the tolerance divided by the
+// transform's scale), outlined there by `stroke_outline` (Skia's stroker:
+// the offset sides joined, the inner side through the pivot, caps; filled
+// with nonzero it is the stroke's area with no union needed) and the outline
+// transformed to device px, so `scale(2, 1)` strokes are as wide as they
+// should be in each direction.
+//
+// Coverage is the exact area of the path in each pixel (signed area and cover
+// accumulated per cell, then one prefix sum per row: font-rs's scheme, which
+// is also what Skia's analytic AA computes), so a half-covered pixel is 50%.
+package raster
+
+import "core:math"
+
+// Path verbs.
+const u8 MOVE = 0
+const u8 LINE = 1
+const u8 QUAD = 2
+const u8 CUBIC = 3
+const u8 CLOSE = 4
+
+// A path: verbs and their points (x, y pairs; a move or line has one point, a
+// quad two, a cubic three, a close none). Coordinates are in the user space
+// the path is later flattened from. Zero value: an empty path.
+type Path:
+    ref []u8 verbs
+    ref []f32 pts
+    f32 cx
+    f32 cy
+    f32 sx
+    f32 sy
+    bool has_current
+
+// A 2×3 affine transform: x' = a·x + c·y + e, y' = b·x + d·y + f (the
+// canvas/SVG matrix(a, b, c, d, e, f)).
+type Transform:
+    f64 a
+    f64 b
+    f64 c
+    f64 d
+    f64 e
+    f64 f
+
+const Transform IDENTITY = Transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+// A point in f32.
+type Pt:
+    f32 x
+    f32 y
+
+// ---------------------------------------------------------------------------
+// Transforms
+
+Transform translate(f64 x, f64 y):
+    return Transform(1.0, 0.0, 0.0, 1.0, x, y)
+
+Transform scale(f64 sx, f64 sy):
+    return Transform(sx, 0.0, 0.0, sy, 0.0, 0.0)
+
+// A rotation by `radians` (clockwise on screen, y down).
+Transform rotate(f64 radians):
+    f64 c = math.cosine(radians)
+    f64 s = math.sine(radians)
+    return Transform(c, s, -s, c, 0.0, 0.0)
+
+Transform skew_x(f64 radians):
+    return Transform(1.0, 0.0, math.tangent(radians), 1.0, 0.0, 0.0)
+
+Transform skew_y(f64 radians):
+    return Transform(1.0, math.tangent(radians), 0.0, 1.0, 0.0, 0.0)
+
+// `m` then `n`: the transform that applies `n` first, then `m` (m × n, as SVG
+// and canvas compose: `m` is the outer, current transform).
+Transform mul(Transform m, Transform n):
+    return Transform(
+        m.a * n.a + m.c * n.b,
+        m.b * n.a + m.d * n.b,
+        m.a * n.c + m.c * n.d,
+        m.b * n.c + m.d * n.d,
+        m.a * n.e + m.c * n.f + m.e,
+        m.b * n.e + m.d * n.f + m.f)
+
+// The inverse of `m`, and whether it has one.
+(Transform inv, bool ok) invert(Transform m):
+    f64 det = m.a * m.d - m.b * m.c
+    if det == 0.0 || !math.is_finite(det):
+        return (IDENTITY, false)
+    f64 id = 1.0 / det
+    Transform r = Transform(m.d * id, -m.b * id, -m.c * id, m.a * id, 0.0, 0.0)
+    r.e = -(r.a * m.e + r.c * m.f)
+    r.f = -(r.b * m.e + r.d * m.f)
+    return (r, true)
+
+Pt apply(Transform m, f32 x, f32 y):
+    f64 fx = f64(x)
+    f64 fy = f64(y)
+    return Pt(f32(m.a * fx + m.c * fy + m.e), f32(m.b * fx + m.d * fy + m.f))
+
+bool is_identity(Transform m):
+    return m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0
+
+// The largest factor by which `m` stretches a length (the larger singular
+// value of its linear part).
+f64 max_scale(Transform m):
+    f64 p = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d
+    f64 q = m.a * m.d - m.b * m.c
+    f64 disc = p * p - 4.0 * q * q
+    if disc < 0.0:
+        disc = 0.0
+    return math.root((p + math.root(disc)) * 0.5)
+
+// The smallest factor by which `m` stretches a length.
+f64 min_scale(Transform m):
+    f64 p = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d
+    f64 q = m.a * m.d - m.b * m.c
+    f64 disc = p * p - 4.0 * q * q
+    if disc < 0.0:
+        disc = 0.0
+    f64 v = (p - math.root(disc)) * 0.5
+    if v < 0.0:
+        v = 0.0
+    return math.root(v)
+
+// ---------------------------------------------------------------------------
+// Building paths
+
+// Empties `p`, keeping its storage.
+void reset(^Path p):
+    if p^.verbs != nil:
+        #truncate(p^.verbs, 0)
+    if p^.pts != nil:
+        #truncate(p^.pts, 0)
+    p^.has_current = false
+    p^.cx = 0.0
+    p^.cy = 0.0
+    p^.sx = 0.0
+    p^.sy = 0.0
+
+// Frees `p`'s storage.
+void free_path(^Path p):
+    #delete(p^.verbs)
+    #delete(p^.pts)
+    p^.has_current = false
+
+bool is_empty_path(^Path p):
+    return p^.verbs == nil || #len(p^.verbs) == 0
+
+private void push_pt(^Path p, f32 x, f32 y):
+    p^.pts = #append(p^.pts, x)
+    p^.pts = #append(p^.pts, y)
+
+void move_to(^Path p, f32 x, f32 y):
+    p^.verbs = #append(p^.verbs, MOVE)
+    push_pt(p, x, y)
+    p^.cx = x
+    p^.cy = y
+    p^.sx = x
+    p^.sy = y
+    p^.has_current = true
+
+// Starts a subpath at the current point when there is none (canvas's
+// "ensure there is a subpath").
+private void ensure(^Path p, f32 x, f32 y):
+    if !p^.has_current:
+        move_to(p, x, y)
+
+void line_to(^Path p, f32 x, f32 y):
+    ensure(p, x, y)
+    p^.verbs = #append(p^.verbs, LINE)
+    push_pt(p, x, y)
+    p^.cx = x
+    p^.cy = y
+
+void quad_to(^Path p, f32 x1, f32 y1, f32 x, f32 y):
+    ensure(p, x1, y1)
+    p^.verbs = #append(p^.verbs, QUAD)
+    push_pt(p, x1, y1)
+    push_pt(p, x, y)
+    p^.cx = x
+    p^.cy = y
+
+void cubic_to(^Path p, f32 x1, f32 y1, f32 x2, f32 y2, f32 x, f32 y):
+    ensure(p, x1, y1)
+    p^.verbs = #append(p^.verbs, CUBIC)
+    push_pt(p, x1, y1)
+    push_pt(p, x2, y2)
+    push_pt(p, x, y)
+    p^.cx = x
+    p^.cy = y
+
+// Closes the current subpath; the current point goes back to its start.
+void close_path(^Path p):
+    if !p^.has_current:
+        return
+    int n = #len(p^.verbs)
+    if n > 0 && p^.verbs[n - 1] == CLOSE:
+        return
+    p^.verbs = #append(p^.verbs, CLOSE)
+    p^.cx = p^.sx
+    p^.cy = p^.sy
+
+// Appends `src` to `dst`, its points transformed by `m`.
+void add_path(^Path dst, ^Path src, Transform m):
+    if src^.verbs == nil:
+        return
+    int k = 0
+    for v in src^.verbs:
+        int n = verb_points(v)
+        if v == CLOSE:
+            close_path(dst)
+            continue
+        [3]Pt q
+        for i in 0..<n:
+            q[i] = apply(m, src^.pts[k], src^.pts[k + 1])
+            k += 2
+        if v == MOVE:
+            move_to(dst, q[0].x, q[0].y)
+        else if v == LINE:
+            line_to(dst, q[0].x, q[0].y)
+        else if v == QUAD:
+            quad_to(dst, q[0].x, q[0].y, q[1].x, q[1].y)
+        else:
+            cubic_to(dst, q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y)
+
+// How many points verb `v` carries.
+int verb_points(u8 v):
+    if v == MOVE || v == LINE:
+        return 1
+    if v == QUAD:
+        return 2
+    if v == CUBIC:
+        return 3
+    return 0
+
+// A closed rectangle subpath (canvas rect(): clockwise from (x, y)).
+void rect(^Path p, f32 x, f32 y, f32 w, f32 h):
+    move_to(p, x, y)
+    line_to(p, x + w, y)
+    line_to(p, x + w, y + h)
+    line_to(p, x, y + h)
+    close_path(p)
+    move_to(p, x, y)
+
+// The cubic control distance for a quarter circle of radius 1.
+const f32 KAPPA = 0.5522847498
+
+// A closed rounded rectangle with corner radii (rx, ry) per corner,
+// TL, TR, BR, BL; radii are scaled down together when they do not fit (CSS
+// Backgrounds 3 §5.5, as SVG and canvas roundRect do).
+void round_rect(^Path p, f32 x0, f32 y0, f32 w0, f32 h0, [4]f32 rx_in, [4]f32 ry_in):
+    f32 x = x0
+    f32 y = y0
+    f32 w = w0
+    f32 h = h0
+    if w < 0.0:
+        x += w
+        w = -w
+    if h < 0.0:
+        y += h
+        h = -h
+    [4]f32 rx = rx_in
+    [4]f32 ry = ry_in
+    f32 f = 1.0
+    f = fit(f, w, rx[0] + rx[1])
+    f = fit(f, w, rx[3] + rx[2])
+    f = fit(f, h, ry[0] + ry[3])
+    f = fit(f, h, ry[1] + ry[2])
+    for i in 0..<4:
+        rx[i] = math.max(rx[i], 0.0) * f
+        ry[i] = math.max(ry[i], 0.0) * f
+    f32 k = KAPPA
+    move_to(p, x + rx[0], y)
+    line_to(p, x + w - rx[1], y)
+    if rx[1] > 0.0 && ry[1] > 0.0:
+        cubic_to(p, x + w - rx[1] + rx[1] * k, y, x + w, y + ry[1] - ry[1] * k, x + w, y + ry[1])
+    line_to(p, x + w, y + h - ry[2])
+    if rx[2] > 0.0 && ry[2] > 0.0:
+        cubic_to(p, x + w, y + h - ry[2] + ry[2] * k, x + w - rx[2] + rx[2] * k, y + h, x + w - rx[2], y + h)
+    line_to(p, x + rx[3], y + h)
+    if rx[3] > 0.0 && ry[3] > 0.0:
+        cubic_to(p, x + rx[3] - rx[3] * k, y + h, x, y + h - ry[3] + ry[3] * k, x, y + h - ry[3])
+    line_to(p, x, y + ry[0])
+    if rx[0] > 0.0 && ry[0] > 0.0:
+        cubic_to(p, x, y + ry[0] - ry[0] * k, x + rx[0] - rx[0] * k, y, x + rx[0], y)
+    close_path(p)
+
+private f32 fit(f32 f, f32 len, f32 sum):
+    if sum > 0.0 && len < sum * f:
+        return len / sum
+    return f
+
+// A closed ellipse subpath centred at (cx, cy) with radii (rx, ry), as SVG's
+// <ellipse> and <circle> draw it: starting at (cx + rx, cy), clockwise.
+void ellipse_shape(^Path p, f32 cx, f32 cy, f32 rx, f32 ry):
+    f32 kx = rx * KAPPA
+    f32 ky = ry * KAPPA
+    move_to(p, cx + rx, cy)
+    cubic_to(p, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    cubic_to(p, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    cubic_to(p, cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    cubic_to(p, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    close_path(p)
+
+// Canvas's ellipse(): an arc of the ellipse centred (cx, cy), radii (rx, ry),
+// rotated by `rotation`, from angle `a0` to `a1` (radians), with a line from
+// the current point to its start when there is one.
+void ellipse(^Path p, f32 cx, f32 cy, f32 rx, f32 ry, f64 rotation, f64 a0_in, f64 a1_in, bool anticlockwise):
+    f64 a0 = a0_in
+    f64 a1 = a1_in
+    // canvas: normalise the sweep (HTML §4.12.5.1.4 "ellipse")
+    f64 sweep = a1 - a0
+    if !anticlockwise:
+        if sweep >= math.TAU:
+            sweep = math.TAU
+        else:
+            sweep = sweep - math.down(sweep / math.TAU) * math.TAU
+    else:
+        if -sweep >= math.TAU:
+            sweep = -math.TAU
+        else:
+            f64 s = (a0 - a1) - math.down((a0 - a1) / math.TAU) * math.TAU
+            sweep = -s
+    f64 cr = math.cosine(rotation)
+    f64 sr = math.sine(rotation)
+    Pt st = ellipse_point(cx, cy, rx, ry, cr, sr, a0)
+    if p^.has_current:
+        line_to(p, st.x, st.y)
+    else:
+        move_to(p, st.x, st.y)
+    arc_segments(p, cx, cy, rx, ry, cr, sr, a0, sweep)
+
+private Pt ellipse_point(f32 cx, f32 cy, f32 rx, f32 ry, f64 cr, f64 sr, f64 a):
+    f64 ex = f64(rx) * math.cosine(a)
+    f64 ey = f64(ry) * math.sine(a)
+    return Pt(f32(f64(cx) + ex * cr - ey * sr), f32(f64(cy) + ex * sr + ey * cr))
+
+// Cubics for the elliptical arc from angle `a0` sweeping `sweep` (at most a
+// quarter turn each), from the current point (which is the arc's start).
+private void arc_segments(^Path p, f32 cx, f32 cy, f32 rx, f32 ry, f64 cr, f64 sr, f64 a0, f64 sweep):
+    if sweep == 0.0:
+        return
+    int n = int(math.up(math.abs(sweep) / (math.PI * 0.5) - 1e-9))
+    if n < 1:
+        n = 1
+    f64 step = sweep / f64(n)
+    f64 kk = 4.0 / 3.0 * math.tangent(step / 4.0)
+    f64 a = a0
+    for _ in 0..<n:
+        f64 b = a + step
+        f64 ca = math.cosine(a)
+        f64 sa = math.sine(a)
+        f64 cb = math.cosine(b)
+        f64 sb = math.sine(b)
+        // unit-circle control points, then scaled, rotated, moved
+        f64 x1 = ca - kk * sa
+        f64 y1 = sa + kk * ca
+        f64 x2 = cb + kk * sb
+        f64 y2 = sb - kk * cb
+        Pt c1 = map_unit(cx, cy, rx, ry, cr, sr, x1, y1)
+        Pt c2 = map_unit(cx, cy, rx, ry, cr, sr, x2, y2)
+        Pt e = map_unit(cx, cy, rx, ry, cr, sr, cb, sb)
+        cubic_to(p, c1.x, c1.y, c2.x, c2.y, e.x, e.y)
+        a = b
+
+private Pt map_unit(f32 cx, f32 cy, f32 rx, f32 ry, f64 cr, f64 sr, f64 ux, f64 uy):
+    f64 ex = f64(rx) * ux
+    f64 ey = f64(ry) * uy
+    return Pt(f32(f64(cx) + ex * cr - ey * sr), f32(f64(cy) + ex * sr + ey * cr))
+
+// Canvas's arc(): a circular arc (ellipse with equal radii, no rotation).
+void arc(^Path p, f32 cx, f32 cy, f32 r, f64 a0, f64 a1, bool anticlockwise):
+    ellipse(p, cx, cy, r, r, 0.0, a0, a1, anticlockwise)
+
+// Canvas's arcTo(): a line towards (x1, y1) and an arc of radius `r` tangent
+// to both lines (x0,y0)→(x1,y1) and (x1,y1)→(x2,y2).
+void arc_to(^Path p, f32 x1, f32 y1, f32 x2, f32 y2, f32 r):
+    if !p^.has_current:
+        move_to(p, x1, y1)
+    f64 x0 = f64(p^.cx)
+    f64 y0 = f64(p^.cy)
+    f64 dx0 = x0 - f64(x1)
+    f64 dy0 = y0 - f64(y1)
+    f64 dx2 = f64(x2) - f64(x1)
+    f64 dy2 = f64(y2) - f64(y1)
+    f64 l0 = math.length(dx0, dy0)
+    f64 l2 = math.length(dx2, dy2)
+    f64 cross = dx0 * dy2 - dy0 * dx2
+    if (x0 == f64(x1) && y0 == f64(y1)) || (x1 == x2 && y1 == y2) || r == 0.0 || l0 == 0.0 || l2 == 0.0 || math.abs(cross) < 1e-9 * l0 * l2:
+        line_to(p, x1, y1)
+        return
+    // half the angle between the two lines
+    f64 cosang = (dx0 * dx2 + dy0 * dy2) / (l0 * l2)
+    f64 ang = math.arccosine(math.clamp(cosang, -1.0, 1.0))
+    f64 t = f64(r) / math.tangent(ang * 0.5)
+    f64 tx0 = f64(x1) + dx0 / l0 * t
+    f64 ty0 = f64(y1) + dy0 / l0 * t
+    f64 tx2 = f64(x1) + dx2 / l2 * t
+    f64 ty2 = f64(y1) + dy2 / l2 * t
+    // centre: from the tangent point along the normal towards the inside
+    f64 nx = -dy0 / l0
+    f64 ny = dx0 / l0
+    if cross > 0.0:
+        nx = -nx
+        ny = -ny
+    f64 ccx = tx0 + nx * f64(r)
+    f64 ccy = ty0 + ny * f64(r)
+    f64 a0 = math.angle(ty0 - ccy, tx0 - ccx)
+    f64 a1 = math.angle(ty2 - ccy, tx2 - ccx)
+    f64 sw = a1 - a0
+    // the shorter way round
+    for sw > math.PI:
+        sw -= math.TAU
+    for sw < -math.PI:
+        sw += math.TAU
+    line_to(p, f32(tx0), f32(ty0))
+    arc_segments(p, f32(ccx), f32(ccy), r, r, 1.0, 0.0, a0, sw)
+
+// SVG's elliptical arc command (SVG 1.1 Appendix F.6): from the current point
+// to (x, y) with radii (rx, ry), x-axis rotation `phi_deg`, and the large-arc
+// and sweep flags; out-of-range radii are scaled up and zero radii make a line.
+void svg_arc_to(^Path p, f32 rx_in, f32 ry_in, f32 phi_deg, bool large, bool sweep, f32 x, f32 y):
+    if !p^.has_current:
+        move_to(p, x, y)
+        return
+    f64 x1 = f64(p^.cx)
+    f64 y1 = f64(p^.cy)
+    f64 x2 = f64(x)
+    f64 y2 = f64(y)
+    if x1 == x2 && y1 == y2:
+        return
+    f64 rx = math.abs(f64(rx_in))
+    f64 ry = math.abs(f64(ry_in))
+    if rx == 0.0 || ry == 0.0:
+        line_to(p, x, y)
+        return
+    f64 phi = math.radians(f64(phi_deg))
+    f64 cp = math.cosine(phi)
+    f64 sp = math.sine(phi)
+    f64 hx = (x1 - x2) * 0.5
+    f64 hy = (y1 - y2) * 0.5
+    f64 x1p = cp * hx + sp * hy
+    f64 y1p = -sp * hx + cp * hy
+    f64 lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        f64 s = math.root(lam)
+        rx *= s
+        ry *= s
+    f64 num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+    f64 den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+    f64 co = 0.0
+    if den > 0.0 && num > 0.0:
+        co = math.root(num / den)
+    if large == sweep:
+        co = -co
+    f64 cxp = co * rx * y1p / ry
+    f64 cyp = -co * ry * x1p / rx
+    f64 ccx = cp * cxp - sp * cyp + (x1 + x2) * 0.5
+    f64 ccy = sp * cxp + cp * cyp + (y1 + y2) * 0.5
+    f64 ux = (x1p - cxp) / rx
+    f64 uy = (y1p - cyp) / ry
+    f64 vx = (-x1p - cxp) / rx
+    f64 vy = (-y1p - cyp) / ry
+    f64 th1 = math.angle(uy, ux)
+    f64 dth = math.angle(ux * vy - uy * vx, ux * vx + uy * vy)
+    if !sweep && dth > 0.0:
+        dth -= math.TAU
+    else if sweep && dth < 0.0:
+        dth += math.TAU
+    arc_segments(p, f32(ccx), f32(ccy), f32(rx), f32(ry), cp, sp, th1, dth)
+    // land exactly on the end point
+    int np = #len(p^.pts)
+    p^.pts[np - 2] = x
+    p^.pts[np - 1] = y
+    p^.cx = x
+    p^.cy = y

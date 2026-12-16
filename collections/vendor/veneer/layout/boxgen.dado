@@ -1,0 +1,424 @@
+package layout
+
+// Box tree generation: CSS Display 3 §2 and CSS 2.1 §9.2.
+
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+
+// The state of generating one block container's children (CSS 2.1 §9.2.1.1).
+private type GenCtx:
+    // The block container whose children are being generated.
+    i32 container
+    // Whether it has block-level content, so inline runs go in anonymous block boxes.
+    bool wrap
+    // The anonymous block box open for the current inline run (wrap mode), or -1.
+    i32 anon
+    // The inline elements open around the current position: styletree node,
+    // its box in the current run (-1: closed by a block-level box, reopened
+    // lazily), and whether it was split already.
+    ref []i32 chain_node
+    ref []i32 chain_box
+    ref []bool chain_split
+
+// Whether a `display` makes an inline-level box.
+private bool is_inline_level(computed.Display d):
+    return d.outer == computed.DisplayOuter.Inline
+
+private bool out_of_flow(^const computed.ComputedStyle s):
+    return s.box.position == computed.Position.Absolute || s.box.position == computed.Position.Fixed
+
+// Whether `node`'s text is all collapsible white space under its style (so a
+// run of it between blocks generates no anonymous block).
+bool collapsible_ws_only(^Ctx c, i32 node):
+    computed.WhiteSpace ws = st(c, c.tree.nodes[node].style).text.white_space
+    bool keep_nl = ws == computed.WhiteSpace.PreLine
+    if ws == computed.WhiteSpace.Pre || ws == computed.WhiteSpace.PreWrap || ws == computed.WhiteSpace.BreakSpaces:
+        return false
+    []const char8 t = styletree.text_of(c.tree, node)
+    for ch in t:
+        if ch == ' ' || ch == '\t' || ch == '\r':
+            continue
+        if ch == '\n' && !keep_nl:
+            continue
+        return false
+    return true
+
+// Appends a box as the last child of `parent` (unlinked when parent is -1); answers it.
+i32 new_box(^Ctx c, BoxKind kind, u32 flags, i32 node, i32 style, i32 parent):
+    Box b
+    b.kind = kind
+    b.flags = flags
+    b.node = node
+    b.style = style
+    b.parent = parent
+    b.first_child = -1
+    b.last_child = -1
+    b.next_sibling = -1
+    b.marker = -1
+    b.first_frag = -1
+    b.control = -1
+    b.tpart = 0
+    b.trow = 0
+    b.tcol = 0
+    b.trow_span = 0
+    b.tcol_span = 0
+    i32 id = i32(#len(c.out.boxes))
+    c.out.boxes = #append(c.out.boxes, b)
+    if parent >= 0:
+        i32 last = c.out.boxes[parent].last_child
+        if last >= 0:
+            c.out.boxes[last].next_sibling = id
+        else:
+            c.out.boxes[parent].first_child = id
+        c.out.boxes[parent].last_child = id
+    return id
+
+// A new style for an anonymous box inside a box styled `parent_style`:
+// inherited properties from it, the rest initial, `display: block`.
+i32 anon_style(^Ctx c, i32 parent_style):
+    computed.ComputedStyle p = st(c, parent_style)
+    computed.ComputedStyle s = computed.start_style(&p)
+    s.box.display = computed.DISPLAY_BLOCK
+    computed.apply_computed_rules(&s)
+    return computed.add_style(c.ss, &s)
+
+// Generates the box tree (Layout.boxes) from the styled tree.
+void generate_boxes(^Ctx c):
+    i32 r = c.tree.root
+    c.out.root_box = -1
+    if r < 0:
+        return
+    computed.ComputedStyle s = st(c, c.tree.nodes[r].style)
+    if s.box.display.box == computed.DisplayBox.None:
+        return
+    // The root is blockified (Display 3 §2.7); `contents` on the root computes to block.
+    c.out.root_box = gen_block_level(c, r, -1, BOX_ROOT | BOX_BFC_ROOT)
+
+// The principal box of block-level element `node` (or a blockified one),
+// with its children; answers it.
+i32 gen_block_level(^Ctx c, i32 node, i32 parent, u32 extra):
+    styletree.Node n = c.tree.nodes[node]
+    computed.ComputedStyle s = st(c, n.style)
+    u32 flags = extra | element_flags(c, node, &s)
+    if s.box.display.inner != computed.DisplayInner.Flow:
+        flags |= BOX_BFC_ROOT
+    if is_replaced_node(c, node):
+        // A replaced element (replaced.dado): no children.
+        return new_box(c, BoxKind.Block, flags | BOX_REPLACED | BOX_BFC_ROOT, node, n.style, parent)
+    i32 b = new_box(c, BoxKind.Block, flags, node, n.style, parent)
+    if is_control_node(c, node):
+        // A form control (controls.dado): an island, or `<button>`'s flow content.
+        if !mark_control(c, b, node):
+            return b
+    else if parent >= 0 && (flags & BOX_OUT_OF_FLOW) == 0 && (c.out.boxes[parent].flags & (BOX_FLEX | BOX_GRID)) == 0 && is_rendered_legend_node(c, node):
+        c.out.boxes[b].flags |= BOX_RENDERED_LEGEND
+        c.out.boxes[parent].flags |= BOX_HAS_LEGEND
+    gen_contents(c, b, node)
+    return b
+
+// Flags every principal box of `node` gets from its style.
+u32 element_flags(^Ctx c, i32 node, ^const computed.ComputedStyle s):
+    u32 f = 0
+    if out_of_flow(s):
+        f |= BOX_OUT_OF_FLOW | BOX_BFC_ROOT
+    // The element whose overflow went to the viewport uses `visible` (Overflow 3 §3.3).
+    bool own_overflow = node != c.out.overflow_node
+    if own_overflow && s.box.overflow_x != computed.Overflow.Visible:
+        f |= BOX_CLIP_X
+    if own_overflow && s.box.overflow_y != computed.Overflow.Visible:
+        f |= BOX_CLIP_Y
+    if own_overflow && (computed.is_scrollable(s.box.overflow_x) || computed.is_scrollable(s.box.overflow_y)):
+        // A scroll container establishes a BFC (CSS 2.1 §9.4.1); `clip` does not (Overflow 3 §3.1).
+        f |= BOX_SCROLL | BOX_BFC_ROOT
+    if s.box.display.list_item:
+        f |= BOX_LIST_ITEM
+    if s.box.display.inner == computed.DisplayInner.Flex:
+        f |= BOX_FLEX | BOX_BFC_ROOT
+    if s.box.display.inner == computed.DisplayInner.Grid:
+        f |= BOX_GRID | BOX_BFC_ROOT
+    if s.box.display.inner == computed.DisplayInner.FlowRoot:
+        f |= BOX_BFC_ROOT
+    if s.box.display.inner == computed.DisplayInner.Table:
+        // A table box (table.dado): its children are table parts.
+        f |= BOX_TABLE | BOX_BFC_ROOT
+    u16 nf = c.tree.nodes[node].flags
+    if (nf & styletree.FLAG_ROOT) != 0:
+        f |= BOX_ROOT | BOX_BFC_ROOT
+    if (nf & styletree.FLAG_BODY) != 0:
+        f |= BOX_BODY
+    return f
+
+// Generates the children of box `b` (a block container, flex container or
+// atomic inline) from `node`'s children, and its outside marker.
+void gen_contents(^Ctx c, i32 b, i32 node):
+    computed.ComputedStyle s = st(c, c.tree.nodes[node].style)
+    if (c.out.boxes[b].flags & BOX_TABLE) != 0:
+        // CSS 2.1 §17.2.1: table parts and anonymous table objects (table_boxgen.dado).
+        gen_table_children(c, b, node)
+        return
+    if s.box.display.list_item:
+        gen_outside_marker(c, b, node, &s)
+    if (c.out.boxes[b].flags & (BOX_FLEX | BOX_GRID)) != 0:
+        gen_flex_children(c, b, node)
+    else:
+        gen_block_children(c, b, node)
+
+// Lists 3 §3: an outside ::marker becomes a Marker box beside the list item.
+void gen_outside_marker(^Ctx c, i32 b, i32 node, ^const computed.ComputedStyle s):
+    if s.lists.list_style_position != computed.ListStylePosition.Outside:
+        return
+    i32 ch = c.tree.nodes[node].first_child
+    for ch >= 0:
+        if c.tree.nodes[ch].kind == styletree.NodeKind.Marker:
+            i32 st = c.tree.nodes[ch].style
+            i32 m = new_box(c, BoxKind.Marker, BOX_MARKER, ch, st, -1)
+            c.out.boxes[m].parent = b
+            new_box(c, BoxKind.Text, 0, ch, st, m)
+            c.out.boxes[b].marker = m
+            return
+        ch = c.tree.nodes[ch].next_sibling
+
+// Whether `node` has block-level in-flow content among its children
+// (through `contents` and inline boxes): CSS 2.1 §9.2.1.1.
+bool has_block_level(^Ctx c, i32 node):
+    i32 ch = c.tree.nodes[node].first_child
+    for ch >= 0:
+        if is_block_level_child(c, ch):
+            return true
+        ch = c.tree.nodes[ch].next_sibling
+    return false
+
+// Whether child `ch` is (or holds, through `contents` and inline boxes)
+// block-level in-flow content. Layout-internal table boxes are block-level
+// (their anonymous table is).
+private bool is_block_level_child(^Ctx c, i32 ch):
+    styletree.Node n = c.tree.nodes[ch]
+    if n.kind != styletree.NodeKind.Text && n.kind != styletree.NodeKind.Marker:
+        computed.ComputedStyle s = st(c, n.style)
+        computed.Display d = s.box.display
+        if d.box == computed.DisplayBox.Contents:
+            if has_block_level(c, ch):
+                return true
+        else if d.box == computed.DisplayBox.Normal && !out_of_flow(&s):
+            if !is_inline_level(d):
+                return true
+            if d.inner == computed.DisplayInner.Flow && has_block_level(c, ch):
+                return true
+    return false
+
+// Whether element `node` is an HTML `<wbr>` (the tree's tag names are lower case).
+private bool is_wbr(^Ctx c, i32 node):
+    return styletree.tag_of(c.tree, node) == "wbr"
+
+// A block container's children: inline runs and block-level boxes.
+void gen_block_children(^Ctx c, i32 b, i32 node):
+    GenCtx g
+    g.container = b
+    g.wrap = has_block_level(c, node)
+    g.anon = -1
+    if !g.wrap:
+        c.out.boxes[b].flags |= BOX_INLINE_CONTENT
+    gen_children_of(c, &g, node)
+
+private void gen_children_of(^Ctx c, ^GenCtx g, i32 node):
+    gen_sibling_run(c, g, c.tree.nodes[node].first_child, -1)
+
+// The siblings `first ..< stop` (stop -1: to the last one) as children of
+// the block container `g` generates into.
+private void gen_sibling_run(^Ctx c, ^GenCtx g, i32 first, i32 stop):
+    i32 ch = first
+    for ch >= 0 && ch != stop:
+        if is_table_internal_node(c, ch):
+            ch = gen_anon_table(c, g, ch, stop)
+            continue
+        gen_child(c, g, ch)
+        ch = c.tree.nodes[ch].next_sibling
+
+// The children of block container `b` from the sibling run `first ..< stop`
+// (stop -1: to the last sibling): an anonymous table cell's content
+// (table_boxgen.dado).
+void gen_block_children_run(^Ctx c, i32 b, i32 first, i32 stop):
+    GenCtx g
+    g.container = b
+    g.wrap = false
+    g.anon = -1
+    i32 ch = first
+    for ch >= 0 && ch != stop:
+        if is_block_level_child(c, ch):
+            g.wrap = true
+        ch = c.tree.nodes[ch].next_sibling
+    if !g.wrap:
+        c.out.boxes[b].flags |= BOX_INLINE_CONTENT
+    gen_sibling_run(c, &g, first, stop)
+
+// CSS 2.1 §17.2.1 rule 3: table parts outside a table (a run of them,
+// from `first`) get an anonymous table: block-level among block-level
+// content, an atomic inline (inline-table) in an inline run. Answers the
+// node after the run (-1 at the end).
+private i32 gen_anon_table(^Ctx c, ^GenCtx g, i32 first, i32 stop):
+    i32 end = table_run_end(c, first, stop)
+    i32 cs = c.out.boxes[g^.container].style
+    i32 t = -1
+    if g^.wrap:
+        break_inline_run(c, g)
+        t = new_box(c, BoxKind.Block, BOX_ANON | BOX_TABLE | BOX_BFC_ROOT, -1, anon_table_style(c, cs, computed.DisplayInner.Table, false), g^.container)
+    else:
+        i32 p = inline_parent(c, g)
+        t = new_box(c, BoxKind.Atomic, BOX_ANON | BOX_TABLE | BOX_BFC_ROOT, -1, anon_table_style(c, cs, computed.DisplayInner.Table, true), p)
+    gen_table_run(c, t, first, end)
+    return end
+
+// The box inline-level content goes into now: the innermost open inline
+// box, reopening split inline boxes and an anonymous block as needed.
+private i32 inline_parent(^Ctx c, ^GenCtx g):
+    i32 p = g^.container
+    if g^.wrap:
+        if g^.anon < 0:
+            i32 cs = c.out.boxes[g^.container].style
+            g^.anon = new_box(c, BoxKind.Block, BOX_ANON | BOX_INLINE_CONTENT, -1, anon_style(c, cs), g^.container)
+        p = g^.anon
+    for i in 0..<#len(g^.chain_node):
+        if g^.chain_box[i] < 0:
+            i32 n = g^.chain_node[i]
+            u32 f = BOX_NO_START if g^.chain_split[i] else 0
+            g^.chain_box[i] = new_box(c, BoxKind.Inline, f, n, c.tree.nodes[n].style, p)
+        p = g^.chain_box[i]
+    return p
+
+// A block-level box interrupts the inline run: close the anonymous block
+// and the open inline boxes (which lose their end edges).
+private void break_inline_run(^Ctx c, ^GenCtx g):
+    for i in 0..<#len(g^.chain_node):
+        i32 bx = g^.chain_box[i]
+        if bx >= 0:
+            c.out.boxes[bx].flags |= BOX_NO_END
+        g^.chain_box[i] = -1
+        g^.chain_split[i] = true
+    g^.anon = -1
+
+// One child of a block container (CSS 2.1 §9.2, Display 3 §2).
+private void gen_child(^Ctx c, ^GenCtx g, i32 ch):
+    styletree.Node n = c.tree.nodes[ch]
+    if n.kind == styletree.NodeKind.Text:
+        if n.text_len == 0:
+            return
+        if g^.wrap && g^.anon < 0 && collapsible_ws_only(c, ch):
+            return
+        i32 p = inline_parent(c, g)
+        new_box(c, BoxKind.Text, 0, ch, n.style, p)
+        return
+    if n.kind == styletree.NodeKind.Marker:
+        // Outside markers were made with the list item; an inside marker
+        // is an inline box at the start of the content (Lists 3 §3).
+        computed.ComputedStyle ps = st(c, c.tree.nodes[n.parent].style)
+        if ps.lists.list_style_position != computed.ListStylePosition.Inside:
+            return
+        i32 p = inline_parent(c, g)
+        i32 m = new_box(c, BoxKind.Inline, BOX_MARKER, ch, n.style, p)
+        new_box(c, BoxKind.Text, 0, ch, n.style, m)
+        return
+    computed.ComputedStyle s = st(c, n.style)
+    computed.Display d = s.box.display
+    if d.box == computed.DisplayBox.None:
+        return
+    if d.box == computed.DisplayBox.Contents:
+        // Display 3 §2.5: the element is replaced by its contents.
+        gen_children_of(c, g, ch)
+        return
+    if out_of_flow(&s):
+        // Out of flow: placed where it is for its static position; it does
+        // not split inline boxes or start anonymous blocks.
+        i32 p = g^.container
+        if !g^.wrap || g^.anon >= 0:
+            p = inline_parent(c, g)
+        gen_block_level(c, ch, p, 0)
+        return
+    if !is_inline_level(d):
+        // Block-level (block, flow-root, list-item, flex, run-in as block).
+        break_inline_run(c, g)
+        gen_block_level(c, ch, g^.container, 0)
+        return
+    if is_replaced_node(c, ch):
+        // A replaced element is an atomic inline with no children (replaced.dado).
+        new_box(c, BoxKind.Atomic, element_flags(c, ch, &s) | BOX_BFC_ROOT | BOX_REPLACED, ch, n.style, inline_parent(c, g))
+        return
+    if is_control_node(c, ch):
+        // A form control is an atomic inline whatever its inner display (controls.dado).
+        i32 cp = inline_parent(c, g)
+        i32 cb = new_box(c, BoxKind.Atomic, element_flags(c, ch, &s) | BOX_BFC_ROOT, ch, n.style, cp)
+        if mark_control(c, cb, ch):
+            gen_contents(c, cb, ch)
+        return
+    if d.inner != computed.DisplayInner.Flow:
+        // inline-block, inline-flex: an atomic inline.
+        i32 p = inline_parent(c, g)
+        u32 f = element_flags(c, ch, &s) | BOX_BFC_ROOT
+        if (n.flags & styletree.FLAG_REPLACED) != 0:
+            // An unavailable `<img>` sized as a box: its alt text is clipped to it (as Chrome's is).
+            f |= BOX_CLIP_X | BOX_CLIP_Y
+        i32 a = new_box(c, BoxKind.Atomic, f, ch, n.style, p)
+        gen_contents(c, a, ch)
+        return
+    if (n.flags & styletree.FLAG_BR) != 0:
+        // HTML §15.3.4 `br { display-outside: newline }`: an (empty) inline
+        // box holding a forced line break.
+        i32 bp = inline_parent(c, g)
+        i32 brb = new_box(c, BoxKind.Inline, 0, ch, n.style, bp)
+        new_box(c, BoxKind.Text, BOX_LINE_BREAK, ch, n.style, brb)
+        return
+    if is_wbr(c, ch):
+        // HTML §15.3.4 `wbr { display-outside: break-opportunity }`: no box
+        // of its own, only a soft wrap opportunity in the inline content.
+        new_box(c, BoxKind.Text, BOX_WBR, ch, n.style, inline_parent(c, g))
+        return
+    // An inline box: open it, generate its children, close it.
+    i32 p = inline_parent(c, g)
+    u32 f = element_flags(c, ch, &s) & (BOX_LIST_ITEM | BOX_BODY)
+    i32 ib = new_box(c, BoxKind.Inline, f, ch, n.style, p)
+    g^.chain_node = #append(g^.chain_node, ch)
+    g^.chain_box = #append(g^.chain_box, ib)
+    g^.chain_split = #append(g^.chain_split, false)
+    if (n.flags & styletree.FLAG_REPLACED) != 0:
+        // An unavailable `<img>`: its alt text after the broken-image icon (replaced.dado).
+        gen_broken_icon(c, ch, inline_parent(c, g))
+    gen_children_of(c, g, ch)
+    i32 top = i32(#len(g^.chain_node)) - 1
+    if g^.chain_box[top] < 0:
+        // Split by a block and nothing followed: its last piece (with the end edge) is empty.
+        inline_parent(c, g)
+    #truncate(g^.chain_node, top)
+    #truncate(g^.chain_box, top)
+    #truncate(g^.chain_split, top)
+
+// Flexbox 1 §4: every in-flow child is a flex item (blockified); each
+// contiguous run of text is wrapped in an anonymous flex item, and a run
+// that is only white space is not rendered. A grid container's children
+// are grid items the same way (Grid 1 §6).
+void gen_flex_children(^Ctx c, i32 b, i32 node):
+    i32 anon = -1
+    gen_flex_children_of(c, b, node, &anon)
+
+private void gen_flex_children_of(^Ctx c, i32 b, i32 node, ^i32 anon):
+    i32 ch = c.tree.nodes[node].first_child
+    for ch >= 0:
+        styletree.Node n = c.tree.nodes[ch]
+        if n.kind == styletree.NodeKind.Text:
+            if n.text_len > 0 && (anon^ >= 0 || !collapsible_ws_only(c, ch)):
+                if anon^ < 0:
+                    i32 cs = c.out.boxes[b].style
+                    anon^ = new_box(c, BoxKind.Block, BOX_ANON | BOX_INLINE_CONTENT | item_flag(c, b) | BOX_BFC_ROOT, -1, anon_style(c, cs), b)
+                new_box(c, BoxKind.Text, 0, ch, n.style, anon^)
+        else if n.kind != styletree.NodeKind.Marker:
+            computed.ComputedStyle s = st(c, n.style)
+            computed.Display d = s.box.display
+            if d.box == computed.DisplayBox.Contents:
+                gen_flex_children_of(c, b, ch, anon)
+            else if d.box == computed.DisplayBox.Normal:
+                anon^ = -1
+                u32 f = 0 if out_of_flow(&s) else item_flag(c, b) | BOX_BFC_ROOT
+                gen_block_level(c, ch, b, f)
+        ch = n.next_sibling
+
+// The item flag of a child of flex or grid container `b`.
+private u32 item_flag(^Ctx c, i32 b):
+    return BOX_GRID_ITEM if (c.out.boxes[b].flags & BOX_GRID) != 0 else BOX_FLEX_ITEM

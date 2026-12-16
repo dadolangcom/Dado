@@ -8,7 +8,7 @@
 //@ appending a `string` to a `[]any`, writes no conversion. **A value comes
 //@ out of one checked**: `int n = a`, returning `a` from a method that
 //@ answers an `int`, passing it where a `string` is taken, or writing
-//@ `int(a)` or `float(a)`, checks what it holds when the line runs and
+//@ `int(a)`, `float(a)` or `bool(a)`, checks what it holds when the line runs and
 //@ raises a fault — an `Error` of code 70, `any is not an int: "abc"` —
 //@ when it is something else. An array or a map is checked element by
 //@ element as it comes out, and an instance of a script's class, an
@@ -23,7 +23,9 @@
 //@ a member or an index. Each answers another `any`. Nothing computes with
 //@ one directly — no operator, no condition, no `for` over it, no map keyed
 //@ by it — so the conversion is written first, and that is the one place
-//@ its type is checked: `int(a) + 1`, not `a + 1`. `string(a)` and `print`
+//@ its type is checked: `int(a) + 1`, not `a + 1`, and `if bool(a):`, not
+//@ `if a:`. `bool(x)` takes only an `any` (or a `bool`): DadoScript has no
+//@ truthiness, so `bool(n)` of an `int` is refused, naming `n != 0`. `string(a)` and `print`
 //@ write whatever it holds.
 //@
 //@ **`globalThis` is an `any`**: the engine's global object, the door to

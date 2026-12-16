@@ -87,7 +87,7 @@
 //@ public void push_into(^ref []i32 out, i32 v):
 //@     out^ = #append(out^, v)
 //@
-//@ public ref []char8 greet(string8 name):
+//@ public ref []char8 greet([]const char8 name):
 //@     ref []char8 b = nil
 //@     b = #append(b, .."hello, ")
 //@     return #append(b, ..name)

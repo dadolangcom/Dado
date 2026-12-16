@@ -118,6 +118,8 @@ package script
 import "core:mem"
 import "core:io"
 import "core:strings"
+import "core:threads"
+import dadovm "vm:"
 
 // ── The engine's header ─────────────────────────────────────────────────────
 //
@@ -235,7 +237,7 @@ private foreign "quickjs.h":
     i32 JS_ToBigInt64(^JSContext ctx, ^i64 pres, JSValue val)
     ^const #c.char JS_ToCStringLen2(^JSContext ctx, ^#c.size_t plen, JSValue val1, bool cesu8)
     // `const char *` in the header, which is what a `cstring` is in C: a
-    // `string8` the engine made goes back as one.
+    // `[]const char8` the engine made goes back as one.
     void JS_FreeCString(^JSContext ctx, cstring ptr)
     // A string's UTF-16 code units, unmatched surrogates kept, and a string
     // made of them: how a `char16` crosses, exactly.
@@ -378,6 +380,10 @@ private type State:
     // The thunks running on the engine, and a script's error a call of its
     // function from Dado left for the innermost of them (`callbacks.dado`).
     Parking parking,
+    // The DadoVM this engine runs on instead of QuickJS-ng, when the program
+    // was built for it (`dvm_create`); nil for a QuickJS-ng engine, whose
+    // `rt` and `ctx` are then set. Exactly one of the two is.
+    rawptr dvm,
 
 // An engine, as the address of its state.
 private type Engine: ^State
@@ -460,6 +466,7 @@ private void destroy(Engine e):
         end_engine(e)
     // Every host handle on the engine is stale from here (`handles.dado`).
     slots_drop(e)
+    unpinned(e)
     stopper_close(e)
     release_state(e)
 
@@ -467,6 +474,9 @@ private void destroy(Engine e):
 // pending arguments and answer, the context and the runtime. What is left is
 // the engine's state, which `destroy` frees.
 private void end_engine(Engine e):
+    if e^.dvm != nil:
+        dvm_end(e)
+        return
     clear_args(e)
     clear_result(e)
     // The channels a script bound handlers to, let go of; a parked error with them.
@@ -561,9 +571,9 @@ private void arg_bool(Engine e, bool v):
 
 // The string's bytes, read as UTF-8 and copied into the engine: bytes out
 // of Dado, counted (`counters.dado`).
-private void arg_string(Engine e, string8 s):
-    e^.bytes_out += #len(s)
-    push(e, JS_NewStringLen(e^.ctx, cstring(rawptr(s)), #c.size_t(#len(s))))
+private void arg_string(Engine e, []const char8 s):
+    count_add(&e^.bytes_out, #len(s))
+    push(e, new_text(e^.ctx, s))
 
 // ── Calls ───────────────────────────────────────────────────────────────────
 
@@ -571,7 +581,7 @@ private void arg_string(Engine e, string8 s):
 // the answer is read with the `result_` functions.
 private !void call(Engine e, Handle module, cstring function):
     try JSValue f = member(e, module, function, "function")
-    e^.entries += 1
+    count_add(&e^.entries, 1)
     settle_lends(&e^.script_lends)
     [MAX_ARGS]JSValue argv
     i32 n = take_args(e, &argv)
@@ -584,7 +594,7 @@ private !void call(Engine e, Handle module, cstring function):
 // hold the object.
 private !Handle construct(Engine e, Handle module, cstring class):
     try JSValue k = member(e, module, class, "class")
-    e^.entries += 1
+    count_add(&e^.entries, 1)
     settle_lends(&e^.script_lends)
     [MAX_ARGS]JSValue argv
     i32 n = take_args(e, &argv)
@@ -609,7 +619,7 @@ private !void call_method(Engine e, Handle object, cstring method):
 // Call the method `method` of the object `obj` with the pushed arguments.
 private !void call_on(Engine e, JSValue obj, cstring method):
     try JSValue f = member_of(e, obj, method, "method")
-    e^.entries += 1
+    count_add(&e^.entries, 1)
     settle_lends(&e^.script_lends)
     [MAX_ARGS]JSValue argv
     i32 n = take_args(e, &argv)
@@ -652,6 +662,11 @@ private void release(Engine e, Handle h):
 
 // The last answer as an `int`, from whichever tier holds it.
 private !i64 result_i64(Engine e):
+    if e^.dvm != nil:
+        try i64 d = dvm_result_int(e) else:
+            wrong(e, "an int")
+            fail TYPE
+        return d
     JSValue r = e^.result
     i32 tag = i32(r.tag)
     if tag == JS_TAG_INT:
@@ -671,6 +686,11 @@ private !i64 result_i64(Engine e):
 
 // The last answer as a `float`; an `int` in its 32-bit tier is read as one.
 private !f64 result_f64(Engine e):
+    if e^.dvm != nil:
+        try f64 d = dvm_result_float(e) else:
+            wrong(e, "a float")
+            fail TYPE
+        return d
     JSValue r = e^.result
     i32 tag = i32(r.tag)
     if tag == JS_TAG_FLOAT64:
@@ -682,6 +702,11 @@ private !f64 result_f64(Engine e):
 
 // The last answer as a `bool`.
 private !bool result_bool(Engine e):
+    if e^.dvm != nil:
+        try bool d = dvm_result_bool(e) else:
+            wrong(e, "a bool")
+            fail TYPE
+        return d
     JSValue r = e^.result
     if i32(r.tag) == JS_TAG_BOOL:
         return r.u.int32 != 0
@@ -690,7 +715,13 @@ private !bool result_bool(Engine e):
 
 // The last answer as a string, borrowed: it is valid until the next call and
 // until `destroy`. Its bytes are counted into Dado once, as it is first read.
-private !string8 result_string(Engine e):
+private ![]const char8 result_string(Engine e):
+    if e^.dvm != nil:
+        try []const char8 d = dvm_result_string(e) else:
+            wrong(e, "a string")
+            fail TYPE
+        count_add(&e^.bytes_in, #len(d))
+        return d
     JSValue r = e^.result
     i32 tag = i32(r.tag)
     if tag != JS_TAG_STRING && tag != JS_TAG_STRING_ROPE:
@@ -698,14 +729,14 @@ private !string8 result_string(Engine e):
         fail TYPE
     if e^.result_text == nil:
         #c.size_t n = 0
-        e^.result_text = JS_ToCStringLen2(e^.ctx, &n, r, false)
+        e^.result_text = utf8_of(e^.ctx, r, &n)
         if e^.result_text == nil:
             report(e)
             fail THREW
         e^.result_len = i64(n)
-        e^.bytes_in += i64(n)
+        count_add(&e^.bytes_in, i64(n))
     Chars at = Chars(rawptr(e^.result_text))
-    return string8(at[0..<e^.result_len])
+    return at[0..<e^.result_len]
 
 // ── Runtime glue: what the verbs lower to ───────────────────────────────────
 //
@@ -757,6 +788,9 @@ private const i32 PUT = 2
 // deliberate:** it is the engine's whole heap, captured for the VM's life,
 // which outlives any `using` scope the VM was made in.
 !rawptr vm_create((mem.Proc proc, rawptr data) alloc, const rawptr table, const rawptr bound, const rawptr channels):
+    ^const u8 image = image_of(table)
+    if image != nil:
+        return dvm_vm_create(alloc, image)
     try Engine e = create(alloc) else code:
         text_begin(loose_err())
         err_put(loose_err(), "script: no memory for a VM\n")
@@ -791,8 +825,13 @@ private const i32 PUT = 2
 // it is asked for — which evaluates it — and the same one after. A module
 // that fails to evaluate fails with its code, its text on the error sink.
 private !Handle module_of(Engine e, cstring name):
+    if e^.dvm != nil:
+        if !dvm_has_class(e, name):
+            dvm_say_no(e, "class", name)
+            fail script_code(e, NO_SUCH)
+        return 0
     for i in 0..<e^.nloaded:
-        if string8(loaded_at(e, i)^.name) == string8(name):
+        if strings.from_cstring(loaded_at(e, i)^.name) == strings.from_cstring(name):
             return loaded_at(e, i)^.ns
     if !grow(e^.alloc, &e^.loaded, i64(e^.nloaded), #size(Loaded)):
         say(e, "script: no memory for the table of the modules a VM has loaded")
@@ -819,10 +858,11 @@ private !Handle module_of(Engine e, cstring name):
 // for a run another thread is in.
 void close(rawptr s):
     Slot at
-    if !slot_read(s, &at):
+    if !slot_pin(s, &at):
         return
     Engine e = at.engine
     if at.owner:
+        unpin(e)
         finish(e, 0)
         if delete_on_exit(e):
             return
@@ -831,10 +871,11 @@ void close(rawptr s):
     hold_lock(e)
     if slot_take(s, &at) && !e^.stop.ended:
         if e^.stop.running == 0:
-            JS_FreeValue(e^.ctx, at.value)
+            let_go(e, at.value)
         else:
             release_later(e, at.value)
     drop_lock(e)
+    unpin(e)
 
 // Runtime glue: `#script_new(vm, Class, ..args)` under `try`: an instance of
 // `class`, exported by `module`, in the VM — the module loaded the first time
@@ -844,7 +885,11 @@ void close(rawptr s):
     try Engine e = entering_new(vm, module)
     try Handle o = constructing(e, module, class) else code:
         fail leaving(e, code)
-    rawptr h = hold_object(e, o, class)
+    rawptr h = nil
+    if e^.dvm != nil:
+        h = dvm_hold(e, o, class)
+    else:
+        h = hold_object(e, o, class)
     if h == nil:
         fail leaving(e, NO_MEMORY)
     leave(e)
@@ -853,6 +898,10 @@ void close(rawptr s):
 // `class` of the loaded `module`, constructed in the entered engine with the
 // pushed arguments; a failure's code a verb's.
 private !Handle constructing(Engine e, cstring module, cstring class):
+    if e^.dvm != nil:
+        try Handle d = dvm_construct(e, module) else code:
+            fail script_code(e, code)
+        return d
     try Handle m = module_of(e, module) else code:
         clear_args(e)
         fail code
@@ -902,7 +951,7 @@ void push_bool(rawptr s, bool v):
     pend(3, n, 0.0, "")
 
 // Runtime glue: a `string` argument, borrowed until the run, as `push_int`.
-void push_string(rawptr s, string8 v):
+void push_string(rawptr s, []const char8 v):
     pend(4, 0, 0.0, v)
 
 // Runtime glue: an instance, by its handle: the run checks it once it has
@@ -1010,7 +1059,7 @@ private !bool bool_of(rawptr s, cstring name, i32 op):
 
 private !ref([]char8) string_of(rawptr s, cstring name, i32 op):
     try Engine e = performing(s, name, op)
-    try string8 text = result_string(e) else code:
+    try []const char8 text = result_string(e) else code:
         fail leaving(e, script_code(e, code))
     ref([]char8) out = #make([]char8, #len(text))
     if out == nil:
@@ -1168,7 +1217,9 @@ private !Engine performing(rawptr s, cstring name, i32 op):
     JSValue obj
     try Engine e = entering(s, &obj)
     i32 got = 0
-    if op == CALL:
+    if e^.dvm != nil:
+        got = dvm_perform(e, obj, name, op)
+    else if op == CALL:
         try call_on(e, obj, name) else code:
             got = code
     else if op == GET:
@@ -1187,23 +1238,18 @@ private !Engine performing(rawptr s, cstring name, i32 op):
 // failure having said why there is none: a nil or stale handle, an engine
 // loaded with no instance, or one stopped or busy.
 private !Engine entering(rawptr s, ^JSValue obj):
-    Slot at
-    if !slot_read(s, &at):
-        no_script(s)
-        drop_pending()
-        fail STALE
-    Engine e = at.engine
-    try enter(e) else code:
+    try Engine e = enter_through(s) else code:
         drop_pending()
         fail code
     take_sinks(e)
+    Slot at
     // Read again now that the run is counted: a `#delete` on another thread
     // before it may have let the instance go, and none can after it.
     if !slot_read(s, &at):
         no_script(s)
         drop_pending()
         fail leaving(e, STALE)
-    if i32(at.value.tag) != JS_TAG_OBJECT:
+    if !holds_instance(e, at.value):
         no_instance(e)
         drop_pending()
         fail leaving(e, STALE)
@@ -1217,16 +1263,11 @@ private !Engine entering(rawptr s, ^JSValue obj):
 // since loading it runs the engine's jobs — or a failure having said why
 // there is none.
 private !Engine entering_new(rawptr vm, cstring module):
-    Slot at
-    if !slot_read(vm, &at):
-        no_script(vm)
-        drop_pending()
-        fail STALE
-    Engine e = at.engine
-    try enter(e) else code:
+    try Engine e = enter_through(vm) else code:
         drop_pending()
         fail code
     take_sinks(e)
+    Slot at
     if !slot_read(vm, &at):
         no_script(vm)
         drop_pending()
@@ -1240,13 +1281,13 @@ private !Engine entering_new(rawptr vm, cstring module):
 
 // One argument waiting for its run: a kind (1 `int`, 2 `float`, 3 `bool`,
 // 4 `string`, 5 an instance's handle) and its value.
-private type Pending: (i32 kind, i64 whole, f64 real, string8 text)
+private type Pending: (i32 kind, i64 whole, f64 real, []const char8 text)
 
 private @thread_local [MAX_ARGS]Pending g_pending
 private @thread_local i32 g_npending
 private @thread_local bool g_pending_lost
 
-private void pend(i32 kind, i64 whole, f64 real, string8 text):
+private void pend(i32 kind, i64 whole, f64 real, []const char8 text):
     if g_npending >= MAX_ARGS:
         g_pending_lost = true
         return
@@ -1262,6 +1303,9 @@ private void drop_pending():
 // instance's handle that is stale, or holds an instance of another engine,
 // fails the run before anything is called.
 private !void take_pending(Engine e):
+    if e^.dvm != nil:
+        try dvm_take_pending(e)
+        return
     bool lost = g_pending_lost
     i32 refused = 0
     for i in 0..<g_npending:
@@ -1364,34 +1408,34 @@ private i32 arg_instance(Engine e, rawptr h, i32 n):
     mistyped(ctx, v, function, param, "a bool")
     fail TYPE
 
-// Runtime glue: argument `i` as a `string8`: the engine's UTF-8 copy, borrowed
+// Runtime glue: argument `i` as a `[]const char8`: the engine's UTF-8 copy, borrowed
 // until `drop_string` gives it back, which the thunk does once the call is
 // over.
-!string8 take_string(^JSContext ctx, ^JSValue argv, i32 i, cstring function, cstring param):
+![]const char8 take_string(^JSContext ctx, ^JSValue argv, i32 i, cstring function, cstring param):
     JSValue v = nth(argv, i)
     i32 tag = i32(v.tag)
     if tag != JS_TAG_STRING && tag != JS_TAG_STRING_ROPE:
         mistyped(ctx, v, function, param, "a string")
         fail TYPE
     #c.size_t n = 0
-    ^const #c.char text = JS_ToCStringLen2(ctx, &n, v, false)
+    ^const #c.char text = utf8_of(ctx, v, &n)
     if text == nil:
         fail THREW
     Engine e = Engine(JS_GetContextOpaque(ctx))
-    e^.bytes_in += i64(n)
+    count_add(&e^.bytes_in, i64(n))
     Chars at = Chars(rawptr(text))
-    return string8(at[0..<i64(n)])
+    return at[0..<i64(n)]
 
 // Runtime glue: gives back a string `take_string` or `read_string` borrowed
 // from the engine.
-void drop_string(^JSContext ctx, string8 s):
+void drop_string(^JSContext ctx, []const char8 s):
     JS_FreeCString(ctx, cstring(rawptr(s)))
 
 // Runtime glue: argument `i` as a `char32`: a string of exactly one code
 // point, which is how a Dado character reaches a script. Any other string
 // throws `Error`.
 !char32 take_char32(^JSContext ctx, ^JSValue argv, i32 i, cstring function, cstring param):
-    try string8 s = take_string(ctx, argv, i, function, param)
+    try []const char8 s = take_string(ctx, argv, i, function, param)
     u32 c = one_code_point(s)
     drop_string(ctx, s)
     if c == NOT_ONE:
@@ -1436,19 +1480,19 @@ JSValue give_bool(^JSContext ctx, bool v):
 
 // Runtime glue: a copy of `s`'s bytes, read as UTF-8: the Dado function's
 // string may be gone once the thunk returns.
-JSValue give_string(^JSContext ctx, string8 s):
+JSValue give_string(^JSContext ctx, []const char8 s):
     Engine e = Engine(JS_GetContextOpaque(ctx))
-    e^.bytes_out += #len(s)
-    return JS_NewStringLen(ctx, cstring(rawptr(s)), #c.size_t(#len(s)))
+    count_add(&e^.bytes_out, #len(s))
+    return new_text(ctx, s)
 
 // Runtime glue: a Dado function's new string, copied into the engine and then
 // ended on the ambient allocator it was made on: the script holds the copy,
 // and the Dado allocation does not outlive the call.
 JSValue give_owned_string(^JSContext ctx, ref([]char8) s):
-    string8 text = string8(s[0..<#len(s)])
+    []const char8 text = s[0..<#len(s)]
     Engine e = Engine(JS_GetContextOpaque(ctx))
-    e^.bytes_out += #len(text)
-    JSValue v = JS_NewStringLen(ctx, cstring(rawptr(text)), #c.size_t(#len(text)))
+    count_add(&e^.bytes_out, #len(text))
+    JSValue v = new_text(ctx, text)
     #delete(s)
     return v
 
@@ -1561,7 +1605,7 @@ JSValue failed(^JSContext ctx, cstring function, i32 code):
 // into the lender's storage each time control reaches the lender again — at
 // every call back into it, and when the call returns. The generated glue does
 // the copying; a lent array keeps its length (`read_same_length`), and a
-// `string8` lent inside one, a view, takes no new text (`read_same_string`).
+// `[]const char8` lent inside one, a view, takes no new text (`read_same_string`).
 //
 // **The lend lock.** While a structure is lent, its lender does not write it:
 // a write it makes from code the call reached back into raises. A lend is a
@@ -1583,7 +1627,7 @@ JSValue failed(^JSContext ctx, cstring function, i32 code):
 // copied back before Dado runs.
 void thunk_entered(^JSContext ctx):
     Engine e = Engine(JS_GetContextOpaque(ctx))
-    e^.thunks += 1
+    count_add(&e^.thunks, 1)
     e^.parking.active += 1
     settle_lends(&e^.host_lends)
 
@@ -1677,10 +1721,10 @@ i64 array_length(^JSContext ctx, JSValue v):
         _ = JS_ThrowTypeError(ctx, "`%s`'s %s%s was lent with %d elements and now holds %d: a lent array keeps its length, so grow a copy instead", function, what, cstring(rawptr(&text)), i32(n), i32(got))
         fail TYPE
 
-// Runtime glue: that the string at `v` is still `s`: a `string8` lent inside
+// Runtime glue: that the string at `v` is still `s`: a `[]const char8` lent inside
 // an array is a view of the lender's text, and takes no new text.
-!void read_same_string(^JSContext ctx, JSValue v, string8 s, cstring function, cstring what, ^i64 path, i32 depth):
-    try string8 t = read_string(ctx, v, function, what, path, depth)
+!void read_same_string(^JSContext ctx, JSValue v, []const char8 s, cstring function, cstring what, ^i64 path, i32 depth):
+    try []const char8 t = read_string(ctx, v, function, what, path, depth)
     bool same = #len(t) == #len(s)
     if same:
         for i in 0..<#len(s):
@@ -1689,7 +1733,7 @@ i64 array_length(^JSContext ctx, JSValue v):
                 break
     drop_string(ctx, t)
     if !same:
-        try refused_back(ctx, function, what, path, depth, "a `string8` (a view of its text)")
+        try refused_back(ctx, function, what, path, depth, "a `[]const char8` (a view of its text)")
 
 // Runtime glue: fails `TYPE` with a `TypeError` pending: the borrower wrote
 // the value at `path`, and what the lender holds there (`kind`) cannot take a
@@ -1709,9 +1753,9 @@ i32 lent_refused(^JSContext ctx, cstring label, cstring structure, i32 code):
     JSValue ex = JS_GetException(e^.ctx)
     text_begin(e^.err)
     err_put(e^.err, "script: what `")
-    err_put(e^.err, string8(label))
+    err_put(e^.err, strings.from_cstring(label))
     err_put(e^.err, "` wrote into `")
-    err_put(e^.err, string8(structure))
+    err_put(e^.err, strings.from_cstring(structure))
     err_put(e^.err, "` did not cross back: ")
     write_value(e, e^.err, ex, true)
     err_put(e^.err, "\n")
@@ -1734,9 +1778,9 @@ i32 lent_changed(^JSContext ctx, cstring label, cstring structure):
     Engine e = Engine(JS_GetContextOpaque(ctx))
     text_begin(e^.err)
     err_put(e^.err, "script: `")
-    err_put(e^.err, string8(label))
+    err_put(e^.err, strings.from_cstring(label))
     err_put(e^.err, "` was lent `")
-    err_put(e^.err, string8(structure))
+    err_put(e^.err, strings.from_cstring(structure))
     err_put(e^.err, "`, and a Dado function the script called back into wrote it during the run: a structure lent across is locked for its call, so don't write it from a Dado function the script calls, or pass the script a copy\n")
     return LENT
 
@@ -1782,26 +1826,26 @@ i32 lent_changed(^JSContext ctx, cstring label, cstring structure):
     mistyped_at(ctx, v, function, what, path, depth, "a bool")
     fail TYPE
 
-// Runtime glue: `v` as a `string8`: the engine's UTF-8 copy, borrowed until
+// Runtime glue: `v` as a `[]const char8`: the engine's UTF-8 copy, borrowed until
 // `drop_string`; its bytes counted into Dado.
-!string8 read_string(^JSContext ctx, JSValue v, cstring function, cstring what, ^i64 path, i32 depth):
+![]const char8 read_string(^JSContext ctx, JSValue v, cstring function, cstring what, ^i64 path, i32 depth):
     i32 tag = i32(v.tag)
     if tag != JS_TAG_STRING && tag != JS_TAG_STRING_ROPE:
         mistyped_at(ctx, v, function, what, path, depth, "a string")
         fail TYPE
     #c.size_t n = 0
-    ^const #c.char text = JS_ToCStringLen2(ctx, &n, v, false)
+    ^const #c.char text = utf8_of(ctx, v, &n)
     if text == nil:
         fail THREW
     Engine e = Engine(JS_GetContextOpaque(ctx))
-    e^.bytes_in += i64(n)
+    count_add(&e^.bytes_in, i64(n))
     Chars at = Chars(rawptr(text))
-    return string8(at[0..<i64(n)])
+    return at[0..<i64(n)]
 
 // Runtime glue: `v` as a new string a Dado host owns: a copy on the ambient
 // allocator.
 !ref([]char8) read_owned_string(^JSContext ctx, JSValue v, cstring function, cstring what, ^i64 path, i32 depth):
-    try string8 text = read_string(ctx, v, function, what, path, depth)
+    try []const char8 text = read_string(ctx, v, function, what, path, depth)
     ref([]char8) out = #make([]char8, #len(text))
     if out == nil:
         drop_string(ctx, text)
@@ -1814,7 +1858,7 @@ i32 lent_changed(^JSContext ctx, cstring label, cstring structure):
 
 // Runtime glue: `v` as a `char32`: a string of exactly one code point.
 !char32 read_char32(^JSContext ctx, JSValue v, cstring function, cstring what, ^i64 path, i32 depth):
-    try string8 s = read_string(ctx, v, function, what, path, depth)
+    try []const char8 s = read_string(ctx, v, function, what, path, depth)
     u32 c = one_code_point(s)
     drop_string(ctx, s)
     if c == NOT_ONE:
@@ -1933,7 +1977,7 @@ u64 mix_float(u64 h, f64 v):
 
 // Runtime glue: `mix` over a string's length and then each of its bytes.
 #assert_raises
-u64 mix_string(u64 h, string8 s):
+u64 mix_string(u64 h, []const char8 s):
     u64 out = mix(h, u64(#len(s)))
     for i in 0..<#len(s):
         out = mix(out, u64(s[i]))
@@ -2028,7 +2072,7 @@ void push_value(^JSContext ctx, JSValue v):
 // `run_string`'s.
 !ref([]char8) answer_string(^JSContext ctx):
     Engine e = Engine(JS_GetContextOpaque(ctx))
-    try string8 text = result_string(e) else code:
+    try []const char8 text = result_string(e) else code:
         fail script_code(e, code)
     ref([]char8) out = #make([]char8, #len(text))
     if out == nil:
@@ -2149,7 +2193,7 @@ private cstring kind_in(^JSContext ctx, JSValue v):
 
 // ── Inside ──────────────────────────────────────────────────────────────────
 
-private type Chars: ^char8
+private type Chars: ^const char8
 
 // What a run through a handle that holds no engine says before it fails
 // `STALE`, on the error sink the verb was given, or the one a scope put in
@@ -2206,17 +2250,17 @@ private void failed_member(Sink err, rawptr s, cstring entry, cstring verb):
     _ = io_write(err, "script: `")
     Slot at
     if slot_read(s, &at) && at.class != nil:
-        _ = io_write(err, string8(at.class))
+        _ = io_write(err, strings.from_cstring(at.class))
         _ = io_write(err, ".")
-    _ = io_write(err, string8(entry))
-    if string8(verb) == string8(FIELD):
+    _ = io_write(err, strings.from_cstring(entry))
+    if strings.from_cstring(verb) == strings.from_cstring(FIELD):
         _ = io_write(err, "` could not be read or written, and a field is reached with no `try`")
         return
-    if string8(verb) == string8(CALL_VERB):
+    if strings.from_cstring(verb) == strings.from_cstring(CALL_VERB):
         _ = io_write(err, "` failed, and the call is not under `try`")
         return
     _ = io_write(err, "` failed, and its `")
-    _ = io_write(err, string8(verb))
+    _ = io_write(err, strings.from_cstring(verb))
     _ = io_write(err, "` is not under `try`")
 
 // A number, 1 to 255, in decimal, written to the error sink and kept as the
@@ -2232,7 +2276,7 @@ private void err_status(Sink err, i32 n):
         k += 1
     digits[k] = char8(48 + n % 10)
     k += 1
-    err_put(err, string8(digits[0..<k]))
+    err_put(err, digits[0..<k])
 
 // A status, 1 to 255, in decimal.
 private void write_status(Sink out, i32 n):
@@ -2246,14 +2290,29 @@ private void write_status(Sink out, i32 n):
         k += 1
     digits[k] = char8(48 + n % 10)
     k += 1
-    _ = io_write(out, string8(digits[0..<k]))
+    _ = io_write(out, digits[0..<k])
 
-// The engine a handle holds, or nil: a nil or stale handle.
-private Engine engine_of(rawptr s):
+// The engine the handle `s` is on, pinned (`slot_pin`), or nil.
+private Engine engine_pinned(rawptr s):
     Slot at
-    if !slot_read(s, &at):
+    if !slot_pin(s, &at):
         return nil
     return at.engine
+
+// The engine the handle `s` is on, entered (`enter`). Any thread may call
+// through a handle, so the engine is pinned while `enter` reads it; once the
+// run is counted, a `#delete` of the VM waits for it to leave. A nil or stale
+// handle fails `STALE`.
+private !Engine enter_through(rawptr s):
+    Engine e = engine_pinned(s)
+    if e == nil:
+        no_script(s)
+        fail STALE
+    try enter(e) else code:
+        unpin(e)
+        fail code
+    unpin(e)
+    return e
 
 // What a run through a handle that holds no instance says before it fails
 // `STALE`: its VM was stopped, which released every instance in it.
@@ -2268,6 +2327,9 @@ private bool on_vm(Slot at, Engine e):
 
 // The last answer as an instance: the handle Dado holds it by (`adopt`).
 private !rawptr result_instance(Engine e, cstring class):
+    if e^.dvm != nil:
+        wrong(e, "an instance")
+        fail TYPE
     JSValue r = e^.result
     if i32(r.tag) != JS_TAG_OBJECT:
         wrong(e, "an instance")
@@ -2293,12 +2355,15 @@ private void release_later(Engine e, JSValue v):
     // C's heap refused more: a free slot of `handles` keeps it, and the heap's
     // end releases it. Never a new one: growing `handles` may move it under
     // the run in progress.
+    if e^.dvm != nil:
+        // DadoVM's own end releases it with every instance (`dvm_end`).
+        return
     if hold_free(e, v) == 0:
         JS_FreeValue(e^.ctx, v)
 
 private void release_waiting(Engine e):
     for i in 0..<e^.stop.nreleases:
-        JS_FreeValue(e^.ctx, release_at(e, i)^)
+        let_go(e, release_at(e, i)^)
         release_at(e, i)^ = undefined()
     e^.stop.nreleases = 0
 
@@ -2355,7 +2420,7 @@ private cstring kind_of(JSValue v):
 private const u32 NOT_ONE = 0xFFFFFFFF
 
 // The one Unicode scalar value `s` encodes in UTF-8, or `NOT_ONE`.
-private u32 one_code_point(string8 s):
+private u32 one_code_point([]const char8 s):
     i64 n = #len(s)
     if n == 0:
         return NOT_ONE
@@ -2395,11 +2460,11 @@ private Bound bound_of(const rawptr table, i64 i):
 
 // The scheme every native module's name starts with: `dado:<package>`, the
 // name the compiler's glue table files each exported function under.
-private const string8 NATIVE_SCHEME = "dado:"
+private const []const char8 NATIVE_SCHEME = "dado:"
 
 // Whether a module name is a native module's: the scheme, and a package after it.
-private bool is_native(string8 name):
-    string8 scheme = NATIVE_SCHEME
+private bool is_native([]const char8 name):
+    []const char8 scheme = NATIVE_SCHEME
     return #len(name) > #len(scheme) && strings.starts_with(name, scheme)
 
 // The native module `name`, `dado:<package>`: every row of the glue's table
@@ -2414,14 +2479,14 @@ private ^JSModuleDef native_module(Engine e, ^JSContext ctx, cstring name):
     ^JSModuleDef m = JS_NewCModule(ctx, name, init_native)
     if m == nil:
         return nil
-    string8 wanted = string8(name)
+    []const char8 wanted = strings.from_cstring(name)
     i64 first = 0 - 1
     i64 at = 0
     for:
         Bound row = bound_of(e^.bound, at)
         if row.module == nil:
             break
-        if string8(row.module) == wanted:
+        if strings.from_cstring(row.module) == wanted:
             if JS_AddModuleExport(ctx, m, row.name) < 0:
                 return nil
             if first < 0:
@@ -2441,13 +2506,13 @@ private i32 init_native(^JSContext ctx, ^JSModuleDef m):
         return 0 - 1
     if first < 0:
         return 0
-    string8 wanted = string8(bound_of(e^.bound, first).module)
+    []const char8 wanted = strings.from_cstring(bound_of(e^.bound, first).module)
     i64 at = first
     for:
         Bound row = bound_of(e^.bound, at)
         if row.module == nil:
             break
-        if string8(row.module) == wanted:
+        if strings.from_cstring(row.module) == wanted:
             JSValue f = JS_NewCFunction2(ctx, row.thunk, row.name, row.arity, JSCFunctionEnum.Generic, 0)
             if JS_SetModuleExport(ctx, m, row.name, f) < 0:
                 return 0 - 1
@@ -2565,9 +2630,9 @@ private !JSValue member_of(Engine e, JSValue holder, cstring name, cstring what)
         clear_args(e)
         text_begin(e^.err)
         err_put(e^.err, "script: no ")
-        err_put(e^.err, string8(what))
+        err_put(e^.err, strings.from_cstring(what))
         err_put(e^.err, " named `")
-        err_put(e^.err, string8(name))
+        err_put(e^.err, strings.from_cstring(name))
         err_put(e^.err, "`\n")
         fail NO_SUCH
     return f
@@ -2691,7 +2756,7 @@ private void forget_exception(Engine e, JSValue v):
 private void wrong(Engine e, cstring wanted):
     text_begin(e^.err)
     err_put(e^.err, "script: the answer is not ")
-    err_put(e^.err, string8(wanted))
+    err_put(e^.err, strings.from_cstring(wanted))
     err_put(e^.err, "\n")
 
 // A failure's one line, on the error sink and as the failure's text.
@@ -2701,7 +2766,7 @@ private void say(Engine e, cstring line):
 // `line` and a newline on `err`, kept as the failure's text.
 private void say_to(Sink err, cstring line):
     text_begin(err)
-    err_put(err, string8(line))
+    err_put(err, strings.from_cstring(line))
     err_put(err, "\n")
 
 // `v` as JavaScript's `String(v)` spells it, into `out`, and kept as the
@@ -2717,14 +2782,14 @@ private void write_value(Engine e, Sink out, JSValue v, bool keep):
             text_keep("<unprintable>")
         return
     Chars at = Chars(rawptr(s))
-    string8 text = string8(at[0..<i64(n)])
+    []const char8 text = at[0..<i64(n)]
     if n > 0 && out.proc != nil:
         _ = out.proc(out.data, rawptr(s), i64(n))
     if keep:
         text_keep(text)
     JS_FreeCString(e^.ctx, cstring(rawptr(s)))
 
-private i64 io_write(Sink out, string8 s):
+private i64 io_write(Sink out, []const char8 s):
     if out.proc == nil || #len(s) == 0:
         return 0
     return out.proc(out.data, rawptr(s), #len(s))
@@ -2853,15 +2918,15 @@ private JSValue emit(^JSContext ctx, i32 argc, ^JSValue argv, bool newline):
 
 private ^JSModuleDef load_embedded(^JSContext ctx, cstring name, rawptr opaque):
     Engine e = Engine(opaque)
-    string8 wanted = string8(name)
+    []const char8 wanted = strings.from_cstring(name)
     if e^.bound != nil && is_native(wanted):
         return native_module(e, ctx, name)
     if wanted == HOST_MODULE:
         return host_module(ctx, name)
     for i in 0..<e^.nmodules:
         Module m = module_at(e, i)^
-        if string8(m.name) == wanted:
-            string8 src = string8(m.source)
+        if strings.from_cstring(m.name) == wanted:
+            []const char8 src = strings.from_cstring(m.source)
             i32 flags = JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_DADOS
             JSValue v = JS_Eval(ctx, m.source, #c.size_t(#len(src)), m.name, flags)
             if is_exception(v):
@@ -2944,3 +3009,327 @@ private rawptr user_of(rawptr base):
 
 private rawptr base_of(const rawptr user):
     return rawptr(#c.uintptr_t(user) - #c.uintptr_t(HEADER))
+
+// ── DadoVM: the engine a covered program's VMs run on (rc.11 prototype) ─────
+//
+// A program built for DadoVM (`dadoc --engine`, `DADO_ENGINE`;
+// `lower.vm_image_c`) puts its image first in its module
+// table, as the row `dados:vm-image`. Every VM such a program makes runs on
+// DadoVM (`vm:`), never on QuickJS-ng, which stays linked: the
+// engine's state holds a `dadovm.Vm` in `dvm` and no runtime or context, and
+// the private engine layer branches on it — `create`, `end_engine`,
+// `module_of`, the arguments, `construct`, the calls and field reads and
+// writes, the answers and `report`. Everything above that layer — handles,
+// `STALE` and `THREAD`, sinks, the error policy, stops and `#delete` — is the
+// same code on both engines. An instance's handle holds its DadoVM index as
+// an `int`-tagged value, which nothing on the engine reads but this section.
+// The subset (`lower/vm.dado`) has no call from a script into Dado, so
+// nothing here runs while DadoVM does; a stop or pause from another thread
+// waits for the run to end (DadoVM has no poll: a recorded divergence).
+//
+// **DadoVM is compiled into a program only when it runs on it.** `dadoc`
+// sets `DADOVM` (`-D script.DADOVM=true`) for a build whose image it writes
+// (`lower.g_vm_image`); every other build takes the `else` arm below, whose
+// stubs never reach `vm:`, so none of the interpreter is in its C.
+
+// Set by `dadoc` for a build on DadoVM; never by hand.
+@const bool DADOVM = false
+
+when DADOVM:
+    // The row a program on DadoVM writes first in `dado_js__modules`.
+    private const []const char8 VM_IMAGE_ROW = "dados:vm-image"
+
+    // The image the module table's first row names, or nil: a QuickJS-ng program.
+    private ^const u8 image_of(const rawptr table):
+        Module row = row_of(table, 0)
+        if row.name == nil || strings.from_cstring(row.name) != VM_IMAGE_ROW:
+            return nil
+        // Its address: the image holds zero bytes, so its length is the header's,
+        // never the C string's.
+        return ^const u8(rawptr(strings.from_cstring(row.source)))
+
+    private ^dadovm.Vm dvm_of(Engine e):
+        return ^dadovm.Vm(e^.dvm)
+
+    // `vm_create` for a program on DadoVM: the engine's state with a DadoVM over
+    // `image` in it, and no QuickJS-ng runtime.
+    private !rawptr dvm_vm_create((mem.Proc proc, rawptr data) alloc, ^const u8 image):
+        try Engine e = dvm_create(alloc, image) else code:
+            text_begin(loose_err())
+            err_put(loose_err(), "script: no memory for a VM\n")
+            drop_sinks()
+            drop_policy()
+            fail code
+        take_sinks(e)
+        take_policy(e)
+        rawptr s = slot_new(e, undefined(), true, nil)
+        if s == nil:
+            destroy(e)
+            fail NO_MEMORY
+        return s
+
+    // `create`, on DadoVM: the state, its stop lock and condition (no interrupt
+    // hook: DadoVM has none), and the VM, which reads the image once.
+    private !Engine dvm_create((mem.Proc proc, rawptr data) alloc, ^const u8 image):
+        rawptr p = alloc.proc(alloc.data, mem.AllocatorMode.Alloc, #size(State), mem.MAX_ALIGN, nil, 0)
+        if p == nil:
+            fail NO_MEMORY
+        Engine e = Engine(p)
+        e^.alloc = alloc
+        e^.out = io.stdout_sink()
+        e^.err = io.stderr_sink()
+        e^.stop.lock = threads.mutex_new()
+        e^.stop.wake = threads.cond_new()
+        if e^.stop.lock == nil || e^.stop.wake == nil:
+            stopper_close(e)
+            release_state(e)
+            fail NO_MEMORY
+        stopper_made_here(e)
+        rawptr q = alloc.proc(alloc.data, mem.AllocatorMode.Alloc, #size(dadovm.Vm), mem.MAX_ALIGN, nil, 0)
+        if q == nil:
+            stopper_close(e)
+            release_state(e)
+            fail NO_MEMORY
+        // The image's size is its header's (format.dado: bytes 8..11, little-endian).
+        ^const u8 b = image
+        []const u8 head = b[0..<16]
+        i64 size = i64(head[8]) | i64(head[9]) << 8 | i64(head[10]) << 16 | i64(head[11]) << 24
+        dadovm.Host h
+        h.ctx = rawptr(e)
+        h.alloc = alloc
+        h.write_out = dvm_write_out
+        h.write_err = dvm_write_err
+        h.fault = dvm_fault
+        try dadovm.create(^dadovm.Vm(q), b[0..<size], h) else:
+            _ = alloc.proc(alloc.data, mem.AllocatorMode.Free, 0, 0, q, #size(dadovm.Vm))
+            stopper_close(e)
+            release_state(e)
+            fail NO_MEMORY
+        e^.dvm = q
+        return e
+
+    // `end_engine`, on DadoVM: the VM and every block it holds back to the
+    // allocator; the handles stay, holding nothing, as a stop leaves them.
+    private void dvm_end(Engine e):
+        // No JS value was ever made here, and QuickJS-ng's `JS_FreeValue` reads
+        // its context even for an `int`: the handles' values are dropped by hand
+        // (`slots_release`'s DadoVM twin), never freed.
+        table_lock()
+        for i in 1..<g_used:
+            ^Slot at = slot_at(i)
+            if at^.live && at^.engine == e:
+                at^.value = undefined()
+        table_unlock()
+        e^.stop.nreleases = 0
+        rawptr q = e^.dvm
+        e^.dvm = nil
+        dadovm.destroy(^dadovm.Vm(q))
+        _ = e^.alloc.proc(e^.alloc.data, mem.AllocatorMode.Free, 0, 0, q, #size(dadovm.Vm))
+        free_tables(e)
+
+    // What a handle holds for DadoVM's instance `k`.
+    private JSValue dvm_value(u32 k):
+        JSValue v
+        v.tag = i64(JS_TAG_INT)
+        v.u.int32 = i32(k)
+        return v
+
+    // Whether a handle's value is an instance: an object on QuickJS-ng, an index
+    // on DadoVM.
+    private bool holds_instance(Engine e, JSValue v):
+        if e^.dvm != nil:
+            return i32(v.tag) == JS_TAG_INT
+        return i32(v.tag) == JS_TAG_OBJECT
+
+    // A value `#delete` let go of, released: on DadoVM its instance.
+    private void let_go(Engine e, JSValue v):
+        if e^.dvm != nil:
+            if i32(v.tag) == JS_TAG_INT:
+                dadovm.release(dvm_of(e), u32(v.u.int32))
+            return
+        if e^.ctx != nil:
+            JS_FreeValue(e^.ctx, v)
+
+    // The instance DadoVM made, moved into a new handle; nil when the table is
+    // full, the instance released.
+    private rawptr dvm_hold(Engine e, Handle o, cstring class):
+        rawptr s = slot_new(e, dvm_value(u32(o)), false, class)
+        if s == nil:
+            dadovm.release(dvm_of(e), u32(o))
+        return s
+
+    // `construct`, on DadoVM: the class `module` names (`pkg/Class`, as the
+    // image's names are), made with the pushed arguments.
+    private !Handle dvm_construct(Engine e, cstring module):
+        ^dadovm.Vm v = dvm_of(e)
+        count_add(&e^.entries, 1)
+        try u32 k = dadovm.construct(v, dadovm.find_class(v, strings.from_cstring(module))) else code:
+            fail dvm_failed(e, code, module, "class")
+        return Handle(i32(k))
+
+    // A method called, a field read or written, on DadoVM; 0, or the code.
+    private i32 dvm_perform(Engine e, JSValue obj, cstring name, i32 op):
+        ^dadovm.Vm v = dvm_of(e)
+        u32 k = u32(obj.u.int32)
+        if op == CALL:
+            count_add(&e^.entries, 1)
+            try dadovm.call_method(v, k, strings.from_cstring(name)) else code:
+                return dvm_failed(e, code, name, "method")
+        else if op == GET:
+            try dadovm.get_field(v, k, strings.from_cstring(name)) else code:
+                return dvm_failed(e, code, name, "field")
+        else:
+            try dadovm.put_field(v, k, strings.from_cstring(name)) else code:
+                return dvm_failed(e, code, name, "field")
+        return 0
+
+    // A DadoVM call's failure as the engine layer's code: a script's fault is a
+    // throw (`dvm_fault` reported it and kept its code), the rest said here.
+    private i32 dvm_failed(Engine e, i32 code, cstring name, cstring what):
+        if code == dadovm.FAILED:
+            return THREW
+        if code == dadovm.STALE:
+            no_instance(e)
+            return STALE
+        if code == dadovm.NO_SUCH:
+            dvm_say_no(e, what, name)
+            return NO_SUCH
+        if code == dadovm.BAD_ARGS:
+            text_begin(e^.err)
+            err_put(e^.err, "script: the arguments do not fit `")
+            err_put(e^.err, strings.from_cstring(name))
+            err_put(e^.err, "`\n")
+            return TYPE
+        wrong(e, "of the kind asked for")
+        return TYPE
+
+    private void dvm_say_no(Engine e, cstring what, cstring name):
+        text_begin(e^.err)
+        err_put(e^.err, "script: no such ")
+        err_put(e^.err, strings.from_cstring(what))
+        err_put(e^.err, " `")
+        err_put(e^.err, strings.from_cstring(name))
+        err_put(e^.err, "`\n")
+
+    // `take_pending`, on DadoVM: each waiting argument handed to the VM, or none
+    // of them when the call is refused (DadoVM keeps what it is given until a
+    // call takes it).
+    private !void dvm_take_pending(Engine e):
+        ^dadovm.Vm v = dvm_of(e)
+        bool lost = g_pending_lost
+        for i in 0..<g_npending:
+            if g_pending[i].kind == 5:
+                drop_pending()
+                say(e, "script: an instance does not cross into a script on DadoVM")
+                fail STALE
+        if lost:
+            drop_pending()
+            say(e, "script: a call was given more than 16 arguments")
+            fail NO_MEMORY
+        for i in 0..<g_npending:
+            Pending p = g_pending[i]
+            if p.kind == 1:
+                dadovm.arg_int(v, p.whole)
+            else if p.kind == 2:
+                dadovm.arg_float(v, p.real)
+            else if p.kind == 3:
+                dadovm.arg_bool(v, p.whole != 0)
+            else:
+                count_add(&e^.bytes_out, #len(p.text))
+                dadovm.arg_string(v, p.text)
+        drop_pending()
+
+    // DadoVM's `Host`: `print` and `println` to the engine's output sink, as
+    // `emit` writes them, and its own lines to the error sink.
+    private void dvm_write_out(rawptr ctx, []const char8 text):
+        Engine e = Engine(ctx)
+        _ = io_write(e^.out, text)
+
+    private void dvm_write_err(rawptr ctx, []const char8 text):
+        Engine e = Engine(ctx)
+        _ = io_write(e^.err, text)
+
+    // `report`, on DadoVM: the text `runtime.js` writes for a DadoScript `Error`
+    // — `error <code>: <message>` and its `at` lines — on the error sink and
+    // kept as the failure's text, and the code kept in `thrown`.
+    private void dvm_fault(rawptr ctx, i32 code, []const char8 message, []const char8 location, []const char8 trace):
+        Engine e = Engine(ctx)
+        e^.thrown = code
+        ref []char8 text = dadovm.report_text(code, message, trace, e^.alloc)
+        text_begin(e^.err)
+        err_put(e^.err, text[:])
+        #delete(text)
+
+    // The answers, the class lookup: `vm:` reached only from this arm.
+    private bool dvm_has_class(Engine e, cstring name):
+        return dadovm.find_class(dvm_of(e), strings.from_cstring(name)) != dadovm.NONE
+
+    private !i64 dvm_result_int(Engine e):
+        try i64 v = dadovm.result_int(dvm_of(e))
+        return v
+
+    private !f64 dvm_result_float(Engine e):
+        try f64 v = dadovm.result_float(dvm_of(e))
+        return v
+
+    private !bool dvm_result_bool(Engine e):
+        try bool v = dadovm.result_bool(dvm_of(e))
+        return v
+
+    private ![]const char8 dvm_result_string(Engine e):
+        try []const char8 v = dadovm.result_string(dvm_of(e))
+        return v
+
+    private ![]const char16 dvm_result_units(Engine e):
+        try []const char16 v = dadovm.result_units(dvm_of(e))
+        return v
+else:
+    // A build on QuickJS-ng: no image, so `dvm` is never set and none of
+    // these runs but `holds_instance` and `let_go`, QuickJS-ng's alone.
+    private ^const u8 image_of(const rawptr table):
+        return nil
+
+    private !rawptr dvm_vm_create((mem.Proc proc, rawptr data) alloc, ^const u8 image):
+        fail NO_MEMORY
+
+    private void dvm_end(Engine e):
+        pass
+
+    private bool holds_instance(Engine e, JSValue v):
+        return i32(v.tag) == JS_TAG_OBJECT
+
+    private void let_go(Engine e, JSValue v):
+        JS_FreeValue(e^.ctx, v)
+
+    private rawptr dvm_hold(Engine e, Handle o, cstring class):
+        return nil
+
+    private !Handle dvm_construct(Engine e, cstring module):
+        fail NO_SUCH
+
+    private i32 dvm_perform(Engine e, JSValue obj, cstring name, i32 op):
+        return NO_SUCH
+
+    private void dvm_say_no(Engine e, cstring what, cstring name):
+        pass
+
+    private !void dvm_take_pending(Engine e):
+        fail NO_SUCH
+
+    private bool dvm_has_class(Engine e, cstring name):
+        return false
+
+    private !i64 dvm_result_int(Engine e):
+        fail TYPE
+
+    private !f64 dvm_result_float(Engine e):
+        fail TYPE
+
+    private !bool dvm_result_bool(Engine e):
+        fail TYPE
+
+    private ![]const char8 dvm_result_string(Engine e):
+        fail TYPE
+
+    private ![]const char16 dvm_result_units(Engine e):
+        fail TYPE

@@ -1,0 +1,1652 @@
+// Z-lane twins: each function that makes or carries a z is here twice, <name>_plain and
+// <name>_zon, written from one template with its lane tests folded, and <name> is a
+// dispatcher only where other code calls it. A change to one twin is made to both.
+// Output rings: OutRec and OutPt, joining and splitting them, horizontal joins,
+// CleanCollinear and FixSelfIntersects, building the solution's paths, and the owner
+// logic a polytree is built from. Transcribed from clipper.engine.cpp one function per
+// upstream function. **The order of the link mutations in every splice is upstream's**
+// a ring is rewired in exactly the sequence upstream writes it.
+//
+// OutPt and OutRec pools grow whenever a point or record is made, so ids are held
+// across calls, never `^OutPt` / `^OutRec`.
+package clipper2
+
+// ── making records ──────────────────────────────────────────────────────────
+
+// `new OutPt(pt, outrec)`: a ring of one; `z` is the point's (the Z lane).
+private OpId new_out_pt(^Engine E, $ZL lane, Point64 pt, VxId z, OrId outrec):
+    if ZL == ZOn:
+        return new_out_pt_zon(E, ZOn(0), pt, z, outrec)
+    return new_out_pt_plain(E, Plain(0), pt, z, outrec)
+
+// new_out_pt at Plain (generated from the template `new_out_pt`)
+private OpId new_out_pt_plain(^Engine E, Plain lane, Point64 pt, VxId z, OrId outrec):
+    if !id_room(E.n_ops):
+        set_oom(E)
+        return NO_OP
+    OpId id = OpId(i32(E.n_ops))
+    OutPt op = (pt, id, id, outrec, false)
+    if !put(&E.ops, &E.n_ops, op):
+        set_oom(E)
+        return NO_OP
+    return id
+
+// new_out_pt at ZOn (generated from the template `new_out_pt`)
+private OpId new_out_pt_zon(^Engine E, ZOn lane, Point64 pt, VxId z, OrId outrec):
+    if !id_room(E.n_ops):
+        set_oom(E)
+        return NO_OP
+    OpId id = OpId(i32(E.n_ops))
+    OutPt op = (pt, id, id, outrec, false)
+    if !put(&E.ops, &E.n_ops, op):
+        set_oom(E)
+        return NO_OP
+    if !put_at_i64(&E.op_z, i64(i32(id)), vz_zon(E, lane, z)):
+        set_oom(E)
+        return NO_OP
+    return id
+
+// `NewOutRec`: every link null; its idx is its id.
+private OrId new_out_rec(^Engine E):
+    OutRec r
+    if !id_room(E.n_outrecs) || !put(&E.outrecs, &E.n_outrecs, r):
+        set_oom(E)
+        return NO_OR
+    return OrId(i32(E.n_outrecs - 1))
+
+// ── small ring helpers ──────────────────────────────────────────────────────
+
+// `SetSides`
+private void set_sides(^Engine E, OrId outrec, AeId start_edge, AeId end_edge):
+    orc(E, outrec)^.front_edge = start_edge
+    orc(E, outrec)^.back_edge = end_edge
+
+// `SwapOutrecs`
+private void swap_outrecs(^Engine E, AeId e1, AeId e2):
+    OrId or1 = ae(E, e1).outrec
+    OrId or2 = ae(E, e2).outrec
+    if or1 == or2:
+        AeId e = orc(E, or1).front_edge
+        orc(E, or1)^.front_edge = orc(E, or1).back_edge
+        orc(E, or1)^.back_edge = e
+        return
+    if or1 != NO_OR:
+        if e1 == orc(E, or1).front_edge:
+            orc(E, or1)^.front_edge = e2
+        else:
+            orc(E, or1)^.back_edge = e2
+    if or2 != NO_OR:
+        if e2 == orc(E, or2).front_edge:
+            orc(E, or2)^.front_edge = e1
+        else:
+            orc(E, or2)^.back_edge = e1
+    ae(E, e1)^.outrec = or2
+    ae(E, e2)^.outrec = or1
+
+// `Area(OutPt*)`: the ring's signed area (shoelace), in upstream's term order.
+private f64 area_op(^Engine E, OpId op):
+    f64 result = 0.0
+    OpId op2 = op
+    for:
+        ^OutPt p = opt(E, op2)
+        Point64 prev = opt(E, p.prev).pt
+        result += f64(prev.y + p.pt.y) * f64(prev.x - p.pt.x)
+        op2 = p.next
+        if op2 == op:
+            break
+    return result * 0.5
+
+// `AreaTriangle`
+private f64 area_triangle(Point64 pt1, Point64 pt2, Point64 pt3):
+    return f64(pt3.y + pt1.y) * f64(pt3.x - pt1.x) + f64(pt1.y + pt2.y) * f64(pt1.x - pt2.x) + f64(pt2.y + pt3.y) * f64(pt2.x - pt3.x)
+
+// `SwapFrontBackSides` (upstream also has an identical `SwapSides`)
+private void swap_front_back_sides(^Engine E, OrId outrec):
+    AeId tmp = orc(E, outrec).front_edge
+    orc(E, outrec)^.front_edge = orc(E, outrec).back_edge
+    orc(E, outrec)^.back_edge = tmp
+    orc(E, outrec)^.pts = opt(E, orc(E, outrec).pts).next
+
+// `GetRealOutRec`: the first record up the owner chain that still has points.
+private OrId get_real_out_rec(^Engine E, OrId outrec):
+    OrId r = outrec
+    for r != NO_OR && orc(E, r).pts == NO_OP:
+        r = orc(E, r).owner
+    return r
+
+// `IsValidOwner`: prevents outrec owning itself either directly or indirectly.
+private bool is_valid_owner(^Engine E, OrId outrec, OrId test_owner):
+    OrId t = test_owner
+    for t != NO_OR && t != outrec:
+        t = orc(E, t).owner
+    return t == NO_OR
+
+// `UncoupleOutRec`
+private void uncouple_out_rec(^Engine E, AeId e):
+    OrId outrec = ae(E, e).outrec
+    if outrec == NO_OR:
+        return
+    ae(E, orc(E, outrec).front_edge)^.outrec = NO_OR
+    ae(E, orc(E, outrec).back_edge)^.outrec = NO_OR
+    orc(E, outrec)^.front_edge = NO_AE
+    orc(E, outrec)^.back_edge = NO_AE
+
+// `PtsReallyClose`: `llabs(d) < 2` on each axis. `llabs(INT64_MIN)` is INT64_MIN on
+// the oracle's machine (and so "close"); the wrapping negation below gives the same.
+private bool pts_really_close(Point64 pt1, Point64 pt2):
+    i64 dx = pt1.x - pt2.x
+    i64 dy = pt1.y - pt2.y
+    i64 ax = 0 - dx if dx < 0 else dx
+    i64 ay = 0 - dy if dy < 0 else dy
+    return ax < 2 && ay < 2
+
+// `IsVerySmallTriangle`
+private bool is_very_small_triangle(^Engine E, OpId op):
+    ^OutPt o = opt(E, op)
+    Point64 prev = opt(E, o.prev).pt
+    Point64 next = opt(E, o.next).pt
+    return opt(E, o.next).next == o.prev && (pts_really_close(prev, next) || pts_really_close(o.pt, next) || pts_really_close(o.pt, prev))
+
+// `IsValidClosedPath`
+private bool is_valid_closed_path(^Engine E, OpId op):
+    return op != NO_OP && opt(E, op).next != op && opt(E, op).next != opt(E, op).prev && !is_very_small_triangle(E, op)
+
+// `SetOwner` (precondition: new_owner is never null)
+private void set_owner(^Engine E, OrId outrec, OrId new_owner):
+    orc(E, new_owner)^.owner = get_real_out_rec(E, orc(E, new_owner).owner)
+    OrId tmp = new_owner
+    for tmp != NO_OR && tmp != outrec:
+        tmp = orc(E, tmp).owner
+    if tmp != NO_OR:
+        orc(E, new_owner)^.owner = orc(E, outrec).owner
+    orc(E, outrec)^.owner = new_owner
+
+// `DisposeOutPt`: unlinks op; answers its successor.
+private OpId dispose_out_pt(^Engine E, OpId op):
+    OpId result = opt(E, op).next
+    opt(E, opt(E, op).prev)^.next = opt(E, op).next
+    opt(E, opt(E, op).next)^.prev = opt(E, op).prev
+    return result
+
+// `DisposeOutPts`
+private void dispose_out_pts(^Engine E, OrId outrec):
+    orc(E, outrec)^.pts = NO_OP
+
+// ── adding points ───────────────────────────────────────────────────────────
+
+// `AddOutPt`: adds pt at the front or the back of e's ring, as e is the outrec's front
+// or back edge; a point equal to that end is not added again (and keeps its own z).
+// add_out_pt at Plain (generated from the template `add_out_pt`)
+private OpId add_out_pt_plain(^Engine E, Plain lane, AeId e, Point64 pt, VxId z):
+    // Outrec.OutPts: a circular doubly-linked-list of POutPt where ...
+    // op_front[.Prev]* ~~~> op_back & op_back == op_front.Next
+    OrId outrec = ae(E, e).outrec
+    bool to_front = is_front(E, e)
+    OpId op_front = orc(E, outrec).pts
+    OpId op_back = opt(E, op_front).next
+
+    if to_front:
+        if pt == opt(E, op_front).pt:
+            return op_front
+    else if pt == opt(E, op_back).pt:
+        return op_back
+
+    OpId new_op = new_out_pt_plain(E, lane, pt, z, outrec)
+    if new_op == NO_OP:
+        return NO_OP
+    opt(E, op_back)^.prev = new_op
+    opt(E, new_op)^.prev = op_front
+    opt(E, new_op)^.next = op_back
+    opt(E, op_front)^.next = new_op
+    if to_front:
+        orc(E, outrec)^.pts = new_op
+    return new_op
+
+// add_out_pt at ZOn (generated from the template `add_out_pt`)
+private OpId add_out_pt_zon(^Engine E, ZOn lane, AeId e, Point64 pt, VxId z):
+    // Outrec.OutPts: a circular doubly-linked-list of POutPt where ...
+    // op_front[.Prev]* ~~~> op_back & op_back == op_front.Next
+    OrId outrec = ae(E, e).outrec
+    bool to_front = is_front(E, e)
+    OpId op_front = orc(E, outrec).pts
+    OpId op_back = opt(E, op_front).next
+
+    if to_front:
+        if pt == opt(E, op_front).pt:
+            return op_front
+    else if pt == opt(E, op_back).pt:
+        return op_back
+
+    OpId new_op = new_out_pt_zon(E, lane, pt, z, outrec)
+    if new_op == NO_OP:
+        return NO_OP
+    opt(E, op_back)^.prev = new_op
+    opt(E, new_op)^.prev = op_front
+    opt(E, new_op)^.next = op_back
+    opt(E, op_front)^.next = new_op
+    if to_front:
+        orc(E, outrec)^.pts = new_op
+    return new_op
+
+// `StartOpenPath`
+// start_open_path at Plain (generated from the template `start_open_path`)
+private OpId start_open_path_plain(^Engine E, Plain lane, AeId e, Point64 pt, VxId z):
+    OrId outrec = new_out_rec(E)
+    if outrec == NO_OR:
+        return NO_OP
+    orc(E, outrec)^.is_open = true
+
+    if ae(E, e).wind_dx > 0:
+        orc(E, outrec)^.front_edge = e
+        orc(E, outrec)^.back_edge = NO_AE
+    else:
+        orc(E, outrec)^.front_edge = NO_AE
+        orc(E, outrec)^.back_edge = e
+
+    ae(E, e)^.outrec = outrec
+
+    OpId op = new_out_pt_plain(E, lane, pt, z, outrec)
+    orc(E, outrec)^.pts = op
+    return op
+
+// start_open_path at ZOn (generated from the template `start_open_path`)
+private OpId start_open_path_zon(^Engine E, ZOn lane, AeId e, Point64 pt, VxId z):
+    OrId outrec = new_out_rec(E)
+    if outrec == NO_OR:
+        return NO_OP
+    orc(E, outrec)^.is_open = true
+
+    if ae(E, e).wind_dx > 0:
+        orc(E, outrec)^.front_edge = e
+        orc(E, outrec)^.back_edge = NO_AE
+    else:
+        orc(E, outrec)^.front_edge = NO_AE
+        orc(E, outrec)^.back_edge = e
+
+    ae(E, e)^.outrec = outrec
+
+    OpId op = new_out_pt_zon(E, lane, pt, z, outrec)
+    orc(E, outrec)^.pts = op
+    return op
+
+// `AddLocalMinPoly`: starts an output ring for two edges that meet at a local minimum
+// (or cross into the solution).
+// add_local_min_poly at Plain (generated from the template `add_local_min_poly`)
+private OpId add_local_min_poly_plain(^Engine E, Plain lane, AeId e1, AeId e2, Point64 pt, VxId z, bool is_new):
+    OrId outrec = new_out_rec(E)
+    if outrec == NO_OR:
+        return NO_OP
+    ae(E, e1)^.outrec = outrec
+    ae(E, e2)^.outrec = outrec
+
+    if is_open_ae(E, e1):
+        orc(E, outrec)^.owner = NO_OR
+        orc(E, outrec)^.is_open = true
+        if ae(E, e1).wind_dx > 0:
+            set_sides(E, outrec, e1, e2)
+        else:
+            set_sides(E, outrec, e2, e1)
+    else:
+        AeId prev_hot_edge = get_prev_hot_edge(E, e1)
+        // e.windDx is the winding direction of the **input** paths
+        // and unrelated to the winding direction of output polygons.
+        // Output orientation is determined by e.outrec.frontE which is
+        // the ascending edge (see AddLocalMinPoly).
+        if prev_hot_edge != NO_AE:
+            if E.using_polytree:
+                set_owner(E, outrec, ae(E, prev_hot_edge).outrec)
+            // `OutrecIsAscending(prevHotEdge)`
+            bool ascending = prev_hot_edge == orc(E, ae(E, prev_hot_edge).outrec).front_edge
+            if ascending == is_new:
+                set_sides(E, outrec, e2, e1)
+            else:
+                set_sides(E, outrec, e1, e2)
+        else:
+            orc(E, outrec)^.owner = NO_OR
+            if is_new:
+                set_sides(E, outrec, e1, e2)
+            else:
+                set_sides(E, outrec, e2, e1)
+
+    OpId op = new_out_pt_plain(E, lane, pt, z, outrec)
+    orc(E, outrec)^.pts = op
+    return op
+
+// add_local_min_poly at ZOn (generated from the template `add_local_min_poly`)
+private OpId add_local_min_poly_zon(^Engine E, ZOn lane, AeId e1, AeId e2, Point64 pt, VxId z, bool is_new):
+    OrId outrec = new_out_rec(E)
+    if outrec == NO_OR:
+        return NO_OP
+    ae(E, e1)^.outrec = outrec
+    ae(E, e2)^.outrec = outrec
+
+    if is_open_ae(E, e1):
+        orc(E, outrec)^.owner = NO_OR
+        orc(E, outrec)^.is_open = true
+        if ae(E, e1).wind_dx > 0:
+            set_sides(E, outrec, e1, e2)
+        else:
+            set_sides(E, outrec, e2, e1)
+    else:
+        AeId prev_hot_edge = get_prev_hot_edge(E, e1)
+        // e.windDx is the winding direction of the **input** paths
+        // and unrelated to the winding direction of output polygons.
+        // Output orientation is determined by e.outrec.frontE which is
+        // the ascending edge (see AddLocalMinPoly).
+        if prev_hot_edge != NO_AE:
+            if E.using_polytree:
+                set_owner(E, outrec, ae(E, prev_hot_edge).outrec)
+            // `OutrecIsAscending(prevHotEdge)`
+            bool ascending = prev_hot_edge == orc(E, ae(E, prev_hot_edge).outrec).front_edge
+            if ascending == is_new:
+                set_sides(E, outrec, e2, e1)
+            else:
+                set_sides(E, outrec, e1, e2)
+        else:
+            orc(E, outrec)^.owner = NO_OR
+            if is_new:
+                set_sides(E, outrec, e1, e2)
+            else:
+                set_sides(E, outrec, e2, e1)
+
+    OpId op = new_out_pt_zon(E, lane, pt, z, outrec)
+    orc(E, outrec)^.pts = op
+    return op
+
+// `AddLocalMaxPoly`: two edges meet at a local maximum: close their ring, or join
+// their two rings.
+// add_local_max_poly at Plain (generated from the template `add_local_max_poly`)
+private OpId add_local_max_poly_plain(^Engine E, Plain lane, AeId e1, AeId e2, Point64 pt, VxId z):
+    if is_joined(E, e1):
+        split_plain(E, lane, e1, pt, z)
+    if is_joined(E, e2):
+        split_plain(E, lane, e2, pt, z)
+
+    if is_front(E, e1) == is_front(E, e2):
+        if is_open_end(E, e1):
+            swap_front_back_sides(E, ae(E, e1).outrec)
+        else if is_open_end(E, e2):
+            swap_front_back_sides(E, ae(E, e2).outrec)
+        else:
+            E.succeeded = false
+            return NO_OP
+
+    OpId result = add_out_pt_plain(E, lane, e1, pt, z)
+    if ae(E, e1).outrec == ae(E, e2).outrec:
+        OrId outrec = ae(E, e1).outrec
+        orc(E, outrec)^.pts = result
+
+        if E.using_polytree:
+            AeId e = get_prev_hot_edge(E, e1)
+            if e == NO_AE:
+                orc(E, outrec)^.owner = NO_OR
+            else:
+                set_owner(E, outrec, ae(E, e).outrec)
+            // nb: outRec.owner here is likely NOT the real
+            // owner but this will be checked in RecursiveCheckOwners()
+
+        uncouple_out_rec(E, e1)
+        result = orc(E, outrec).pts
+        OrId owner = orc(E, outrec).owner
+        if owner != NO_OR && orc(E, owner).front_edge == NO_AE:
+            orc(E, outrec)^.owner = get_real_out_rec(E, owner)
+    // and to preserve the winding orientation of outrec ...
+    else if is_open_ae(E, e1):
+        if ae(E, e1).wind_dx < 0:
+            join_outrec_paths(E, e1, e2)
+        else:
+            join_outrec_paths(E, e2, e1)
+    else if ae(E, e1).outrec < ae(E, e2).outrec:
+        join_outrec_paths(E, e1, e2)
+    else:
+        join_outrec_paths(E, e2, e1)
+    return result
+
+// add_local_max_poly at ZOn (generated from the template `add_local_max_poly`)
+private OpId add_local_max_poly_zon(^Engine E, ZOn lane, AeId e1, AeId e2, Point64 pt, VxId z):
+    if is_joined(E, e1):
+        split_zon(E, lane, e1, pt, z)
+    if is_joined(E, e2):
+        split_zon(E, lane, e2, pt, z)
+
+    if is_front(E, e1) == is_front(E, e2):
+        if is_open_end(E, e1):
+            swap_front_back_sides(E, ae(E, e1).outrec)
+        else if is_open_end(E, e2):
+            swap_front_back_sides(E, ae(E, e2).outrec)
+        else:
+            E.succeeded = false
+            return NO_OP
+
+    OpId result = add_out_pt_zon(E, lane, e1, pt, z)
+    if ae(E, e1).outrec == ae(E, e2).outrec:
+        OrId outrec = ae(E, e1).outrec
+        orc(E, outrec)^.pts = result
+
+        if E.using_polytree:
+            AeId e = get_prev_hot_edge(E, e1)
+            if e == NO_AE:
+                orc(E, outrec)^.owner = NO_OR
+            else:
+                set_owner(E, outrec, ae(E, e).outrec)
+            // nb: outRec.owner here is likely NOT the real
+            // owner but this will be checked in RecursiveCheckOwners()
+
+        uncouple_out_rec(E, e1)
+        result = orc(E, outrec).pts
+        OrId owner = orc(E, outrec).owner
+        if owner != NO_OR && orc(E, owner).front_edge == NO_AE:
+            orc(E, outrec)^.owner = get_real_out_rec(E, owner)
+    // and to preserve the winding orientation of outrec ...
+    else if is_open_ae(E, e1):
+        if ae(E, e1).wind_dx < 0:
+            join_outrec_paths(E, e1, e2)
+        else:
+            join_outrec_paths(E, e2, e1)
+    else if ae(E, e1).outrec < ae(E, e2).outrec:
+        join_outrec_paths(E, e1, e2)
+    else:
+        join_outrec_paths(E, e2, e1)
+    return result
+
+// `JoinOutrecPaths`: joins e2's ring onto e1's and empties e2's record.
+// (NB Only very rarely do the joining ends share the same coords.)
+private void join_outrec_paths(^Engine E, AeId e1, AeId e2):
+    OrId or1 = ae(E, e1).outrec
+    OrId or2 = ae(E, e2).outrec
+    OpId p1_st = orc(E, or1).pts
+    OpId p2_st = orc(E, or2).pts
+    OpId p1_end = opt(E, p1_st).next
+    OpId p2_end = opt(E, p2_st).next
+    if is_front(E, e1):
+        opt(E, p2_end)^.prev = p1_st
+        opt(E, p1_st)^.next = p2_end
+        opt(E, p2_st)^.next = p1_end
+        opt(E, p1_end)^.prev = p2_st
+        orc(E, or1)^.pts = p2_st
+        orc(E, or1)^.front_edge = orc(E, or2).front_edge
+        if orc(E, or1).front_edge != NO_AE:
+            ae(E, orc(E, or1).front_edge)^.outrec = or1
+    else:
+        opt(E, p1_end)^.prev = p2_st
+        opt(E, p2_st)^.next = p1_end
+        opt(E, p1_st)^.next = p2_end
+        opt(E, p2_end)^.prev = p1_st
+        orc(E, or1)^.back_edge = orc(E, or2).back_edge
+        if orc(E, or1).back_edge != NO_AE:
+            ae(E, orc(E, or1).back_edge)^.outrec = or1
+
+    // after joining, the e2.OutRec must contains no vertices ...
+    orc(E, or2)^.front_edge = NO_AE
+    orc(E, or2)^.back_edge = NO_AE
+    orc(E, or2)^.pts = NO_OP
+
+    if is_open_end(E, e1):
+        orc(E, or2)^.pts = orc(E, or1).pts
+        orc(E, or1)^.pts = NO_OP
+    else:
+        set_owner(E, or2, or1)
+
+    // and e1 and e2 are maxima and are about to be dropped from the Actives list.
+    ae(E, e1)^.outrec = NO_OR
+    ae(E, e2)^.outrec = NO_OR
+
+// `GetLastOp`
+private OpId get_last_op(^Engine E, AeId hot_edge):
+    OrId outrec = ae(E, hot_edge).outrec
+    OpId result = orc(E, outrec).pts
+    if hot_edge != orc(E, outrec).front_edge:
+        result = opt(E, result).next
+    return result
+
+// ── horizontal joins ────────────────────────────────────────────────────────
+
+// `AddTrialHorzJoin`
+private void add_trial_horz_join(^Engine E, OpId op):
+    if orc(E, opt(E, op).outrec).is_open:
+        return
+    HorzSegment hs = (op, NO_OP, true)
+    if E.n_hsegs < #len(E.horz_segs):
+        E.horz_segs[E.n_hsegs] = hs
+    else:
+        E.horz_segs = #append(E.horz_segs, hs)
+    E.n_hsegs += 1
+
+// `SetHorzSegHeadingForward`
+private bool set_horz_seg_heading_forward(^Engine E, i64 i, OpId op_p, OpId op_n):
+    if opt(E, op_p).pt.x == opt(E, op_n).pt.x:
+        return false
+    if opt(E, op_p).pt.x < opt(E, op_n).pt.x:
+        E.horz_segs[i].left_op = op_p
+        E.horz_segs[i].right_op = op_n
+        E.horz_segs[i].left_to_right = true
+    else:
+        E.horz_segs[i].left_op = op_n
+        E.horz_segs[i].right_op = op_p
+        E.horz_segs[i].left_to_right = false
+    return true
+
+// `UpdateHorzSegment`: extends segment i over its ring's run of points at its y.
+private bool update_horz_segment(^Engine E, i64 i):
+    OpId op = E.horz_segs[i].left_op
+    OrId outrec = get_real_out_rec(E, opt(E, op).outrec)
+    bool outrec_has_edges = orc(E, outrec).front_edge != NO_AE
+    i64 curr_y = opt(E, op).pt.y
+    OpId op_p = op
+    OpId op_n = op
+    if outrec_has_edges:
+        OpId op_a = orc(E, outrec).pts
+        OpId op_z = opt(E, op_a).next
+        for op_p != op_z && opt(E, opt(E, op_p).prev).pt.y == curr_y:
+            op_p = opt(E, op_p).prev
+        for op_n != op_a && opt(E, opt(E, op_n).next).pt.y == curr_y:
+            op_n = opt(E, op_n).next
+    else:
+        for opt(E, op_p).prev != op_n && opt(E, opt(E, op_p).prev).pt.y == curr_y:
+            op_p = opt(E, op_p).prev
+        for opt(E, op_n).next != op_p && opt(E, opt(E, op_n).next).pt.y == curr_y:
+            op_n = opt(E, op_n).next
+    bool result = set_horz_seg_heading_forward(E, i, op_p, op_n) && !opt(E, E.horz_segs[i].left_op).horz
+
+    if result:
+        opt(E, E.horz_segs[i].left_op)^.horz = true
+    else:
+        E.horz_segs[i].right_op = NO_OP // (for sorting)
+    return result
+
+// `DuplicateOp`
+private OpId duplicate_op(^Engine E, $ZL lane, OpId op, bool insert_after):
+    if ZL == ZOn:
+        return duplicate_op_zon(E, ZOn(0), op, insert_after)
+    return duplicate_op_plain(E, Plain(0), op, insert_after)
+
+// duplicate_op at Plain (generated from the template `duplicate_op`)
+private OpId duplicate_op_plain(^Engine E, Plain lane, OpId op, bool insert_after):
+    OpId result = new_out_pt_plain(E, lane, opt(E, op).pt, NO_VX, opt(E, op).outrec)
+    if result == NO_OP:
+        return NO_OP
+    set_oz_plain(E, lane, result, oz_plain(E, lane, op))
+    if insert_after:
+        opt(E, result)^.next = opt(E, op).next
+        opt(E, opt(E, result).next)^.prev = result
+        opt(E, result)^.prev = op
+        opt(E, op)^.next = result
+    else:
+        opt(E, result)^.prev = opt(E, op).prev
+        opt(E, opt(E, result).prev)^.next = result
+        opt(E, result)^.next = op
+        opt(E, op)^.prev = result
+    return result
+
+// duplicate_op at ZOn (generated from the template `duplicate_op`)
+private OpId duplicate_op_zon(^Engine E, ZOn lane, OpId op, bool insert_after):
+    OpId result = new_out_pt_zon(E, lane, opt(E, op).pt, NO_VX, opt(E, op).outrec)
+    if result == NO_OP:
+        return NO_OP
+    set_oz_zon(E, lane, result, oz_zon(E, lane, op))
+    if insert_after:
+        opt(E, result)^.next = opt(E, op).next
+        opt(E, opt(E, result).next)^.prev = result
+        opt(E, result)^.prev = op
+        opt(E, op)^.next = result
+    else:
+        opt(E, result)^.prev = opt(E, op).prev
+        opt(E, opt(E, result).prev)^.next = result
+        opt(E, result)^.next = op
+        opt(E, op)^.prev = result
+    return result
+
+// `ConvertHorzSegsToJoins`: pairs overlapping horizontal segments heading opposite
+// ways, and records a join for each pair.
+// convert_horz_segs_to_joins at Plain (generated from the template `convert_horz_segs_to_joins`)
+private void convert_horz_segs_to_joins_plain(^Engine E, Plain lane):
+    i64 j = 0
+    for i in 0..<E.n_hsegs:
+        if update_horz_segment(E, i):
+            j += 1
+    if j < 2:
+        return
+
+    sort_horz_segs(E)
+
+    for i1 in 0..<(j - 1):
+        for i2 in (i1 + 1)..<j:
+            HorzSegment hs1 = E.horz_segs[i1]
+            HorzSegment hs2 = E.horz_segs[i2]
+            if opt(E, hs2.left_op).pt.x >= opt(E, hs1.right_op).pt.x || hs2.left_to_right == hs1.left_to_right || opt(E, hs2.right_op).pt.x <= opt(E, hs1.left_op).pt.x:
+                continue
+            i64 curr_y = opt(E, hs1.left_op).pt.y
+            OpId l1 = hs1.left_op
+            OpId l2 = hs2.left_op
+            HorzJoin join = (NO_OP, NO_OP)
+            if hs1.left_to_right:
+                for opt(E, opt(E, l1).next).pt.y == curr_y && opt(E, opt(E, l1).next).pt.x <= opt(E, l2).pt.x:
+                    l1 = opt(E, l1).next
+                for opt(E, opt(E, l2).prev).pt.y == curr_y && opt(E, opt(E, l2).prev).pt.x <= opt(E, l1).pt.x:
+                    l2 = opt(E, l2).prev
+                E.horz_segs[i1].left_op = l1
+                E.horz_segs[i2].left_op = l2
+                OpId a = duplicate_op_plain(E, lane, l1, true)
+                OpId b = duplicate_op_plain(E, lane, l2, false)
+                join = (a, b)
+            else:
+                for opt(E, opt(E, l1).prev).pt.y == curr_y && opt(E, opt(E, l1).prev).pt.x <= opt(E, l2).pt.x:
+                    l1 = opt(E, l1).prev
+                for opt(E, opt(E, l2).next).pt.y == curr_y && opt(E, opt(E, l2).next).pt.x <= opt(E, l1).pt.x:
+                    l2 = opt(E, l2).next
+                E.horz_segs[i1].left_op = l1
+                E.horz_segs[i2].left_op = l2
+                OpId a = duplicate_op_plain(E, lane, l2, true)
+                OpId b = duplicate_op_plain(E, lane, l1, false)
+                join = (a, b)
+            if !put(&E.horz_joins, &E.n_hjoins, join):
+                set_oom(E)
+
+// convert_horz_segs_to_joins at ZOn (generated from the template `convert_horz_segs_to_joins`)
+private void convert_horz_segs_to_joins_zon(^Engine E, ZOn lane):
+    i64 j = 0
+    for i in 0..<E.n_hsegs:
+        if update_horz_segment(E, i):
+            j += 1
+    if j < 2:
+        return
+
+    sort_horz_segs(E)
+
+    for i1 in 0..<(j - 1):
+        for i2 in (i1 + 1)..<j:
+            HorzSegment hs1 = E.horz_segs[i1]
+            HorzSegment hs2 = E.horz_segs[i2]
+            if opt(E, hs2.left_op).pt.x >= opt(E, hs1.right_op).pt.x || hs2.left_to_right == hs1.left_to_right || opt(E, hs2.right_op).pt.x <= opt(E, hs1.left_op).pt.x:
+                continue
+            i64 curr_y = opt(E, hs1.left_op).pt.y
+            OpId l1 = hs1.left_op
+            OpId l2 = hs2.left_op
+            HorzJoin join = (NO_OP, NO_OP)
+            if hs1.left_to_right:
+                for opt(E, opt(E, l1).next).pt.y == curr_y && opt(E, opt(E, l1).next).pt.x <= opt(E, l2).pt.x:
+                    l1 = opt(E, l1).next
+                for opt(E, opt(E, l2).prev).pt.y == curr_y && opt(E, opt(E, l2).prev).pt.x <= opt(E, l1).pt.x:
+                    l2 = opt(E, l2).prev
+                E.horz_segs[i1].left_op = l1
+                E.horz_segs[i2].left_op = l2
+                OpId a = duplicate_op_zon(E, lane, l1, true)
+                OpId b = duplicate_op_zon(E, lane, l2, false)
+                join = (a, b)
+            else:
+                for opt(E, opt(E, l1).prev).pt.y == curr_y && opt(E, opt(E, l1).prev).pt.x <= opt(E, l2).pt.x:
+                    l1 = opt(E, l1).prev
+                for opt(E, opt(E, l2).next).pt.y == curr_y && opt(E, opt(E, l2).next).pt.x <= opt(E, l1).pt.x:
+                    l2 = opt(E, l2).next
+                E.horz_segs[i1].left_op = l1
+                E.horz_segs[i2].left_op = l2
+                OpId a = duplicate_op_zon(E, lane, l2, true)
+                OpId b = duplicate_op_zon(E, lane, l1, false)
+                join = (a, b)
+            if !put(&E.horz_joins, &E.n_hjoins, join):
+                set_oom(E)
+
+// `FixOutRecPts`
+private void fix_out_rec_pts(^Engine E, OrId outrec):
+    OpId op = orc(E, outrec).pts
+    for:
+        opt(E, op)^.outrec = outrec
+        op = opt(E, op).next
+        if op == orc(E, outrec).pts:
+            break
+
+// Appends `split` to `outrec`'s splits list.
+private void add_split(^Engine E, OrId outrec, OrId split):
+    if !id_room(E.n_split):
+        set_oom(E)
+        return
+    i32 node = i32(E.n_split)
+    SplitNode n = (split, 0)
+    if !put(&E.split_nodes, &E.n_split, n):
+        set_oom(E)
+        return
+    if orc(E, outrec).splits_last == 0:
+        orc(E, outrec)^.splits_first = node
+    else:
+        E.split_nodes[orc(E, outrec).splits_last].next = node
+    orc(E, outrec)^.splits_last = node
+
+// `MoveSplits`
+private void move_splits(^Engine E, OrId from_or, OrId to_or):
+    i32 n = orc(E, from_or).splits_first
+    for n != 0:
+        OrId s = E.split_nodes[n].outrec
+        if to_or != s: // #987
+            add_split(E, to_or, s)
+        n = E.split_nodes[n].next
+    orc(E, from_or)^.splits_first = 0
+    orc(E, from_or)^.splits_last = 0
+
+// `ProcessHorzJoins`: splices each joined pair of rings; a join within one ring splits
+// it in two.
+private void process_horz_joins(^Engine E):
+    for k in 0..<E.n_hjoins:
+        HorzJoin j = E.horz_joins[k]
+        OrId or1 = get_real_out_rec(E, opt(E, j.op1).outrec)
+        OrId or2 = get_real_out_rec(E, opt(E, j.op2).outrec)
+
+        OpId op1b = opt(E, j.op1).next
+        OpId op2b = opt(E, j.op2).prev
+        opt(E, j.op1)^.next = j.op2
+        opt(E, j.op2)^.prev = j.op1
+        opt(E, op1b)^.prev = op2b
+        opt(E, op2b)^.next = op1b
+
+        if or1 == or2: // 'join' is really a split
+            or2 = new_out_rec(E)
+            if or2 == NO_OR:
+                return
+            orc(E, or2)^.pts = op1b
+            fix_out_rec_pts(E, or2)
+
+            // if or1->pts has moved to or2 then update or1->pts!!
+            if opt(E, orc(E, or1).pts).outrec == or2:
+                orc(E, or1)^.pts = j.op1
+                opt(E, orc(E, or1).pts)^.outrec = or1
+
+            if E.using_polytree: // #498, #520, #584, D#576, #618
+                if path2_contains_path1_op(E, orc(E, or1).pts, orc(E, or2).pts):
+                    // swap or1's & or2's pts
+                    OpId tmp = orc(E, or1).pts
+                    orc(E, or1)^.pts = orc(E, or2).pts
+                    orc(E, or2)^.pts = tmp
+                    fix_out_rec_pts(E, or1)
+                    fix_out_rec_pts(E, or2)
+                    // or2 is now inside or1
+                    orc(E, or2)^.owner = or1
+                else if path2_contains_path1_op(E, orc(E, or2).pts, orc(E, or1).pts):
+                    orc(E, or2)^.owner = or1
+                else:
+                    orc(E, or2)^.owner = orc(E, or1).owner
+
+                add_split(E, or1, or2)
+            else:
+                orc(E, or2)^.owner = or1
+        else: // joining, not splitting
+            orc(E, or2)^.pts = NO_OP
+            if E.using_polytree:
+                set_owner(E, or2, or1)
+                if orc(E, or2).splits_first != 0:
+                    move_splits(E, or2, or1) // #618
+            else:
+                orc(E, or2)^.owner = or1
+
+// ── cleaning a finished ring ────────────────────────────────────────────────
+
+// `CleanCollinear`: removes collinear vertices (only 180° spikes when
+// preserve_collinear), then splits self-intersections.
+private void clean_collinear(^Engine E, $ZL lane, OrId outrec_in):
+    if ZL == ZOn:
+        clean_collinear_zon(E, ZOn(0), outrec_in)
+    else:
+        clean_collinear_plain(E, Plain(0), outrec_in)
+
+// clean_collinear at Plain (generated from the template `clean_collinear`)
+private void clean_collinear_plain(^Engine E, Plain lane, OrId outrec_in):
+    OrId outrec = get_real_out_rec(E, outrec_in)
+    if outrec == NO_OR || orc(E, outrec).is_open:
+        return
+    if !is_valid_closed_path(E, orc(E, outrec).pts):
+        dispose_out_pts(E, outrec)
+        return
+
+    OpId start_op = orc(E, outrec).pts
+    OpId op2 = start_op
+    for:
+        // NB if preserveCollinear == true, then only remove 180 deg. spikes
+        Point64 prev = opt(E, opt(E, op2).prev).pt
+        Point64 cur = opt(E, op2).pt
+        Point64 next = opt(E, opt(E, op2).next).pt
+        if is_collinear(prev, cur, next) && (cur == prev || cur == next || !E.preserve_collinear || dot_product(prev, cur, next) < 0.0):
+            if op2 == orc(E, outrec).pts:
+                orc(E, outrec)^.pts = opt(E, op2).prev
+
+            op2 = dispose_out_pt(E, op2)
+            if !is_valid_closed_path(E, op2):
+                dispose_out_pts(E, outrec)
+                return
+            start_op = op2
+            continue
+        op2 = opt(E, op2).next
+        if op2 == start_op:
+            break
+    fix_self_intersects_plain(E, lane, outrec)
+
+// clean_collinear at ZOn (generated from the template `clean_collinear`)
+private void clean_collinear_zon(^Engine E, ZOn lane, OrId outrec_in):
+    OrId outrec = get_real_out_rec(E, outrec_in)
+    if outrec == NO_OR || orc(E, outrec).is_open:
+        return
+    if !is_valid_closed_path(E, orc(E, outrec).pts):
+        dispose_out_pts(E, outrec)
+        return
+
+    OpId start_op = orc(E, outrec).pts
+    OpId op2 = start_op
+    for:
+        // NB if preserveCollinear == true, then only remove 180 deg. spikes
+        Point64 prev = opt(E, opt(E, op2).prev).pt
+        Point64 cur = opt(E, op2).pt
+        Point64 next = opt(E, opt(E, op2).next).pt
+        if is_collinear(prev, cur, next) && (cur == prev || cur == next || !E.preserve_collinear || dot_product(prev, cur, next) < 0.0):
+            if op2 == orc(E, outrec).pts:
+                orc(E, outrec)^.pts = opt(E, op2).prev
+
+            op2 = dispose_out_pt(E, op2)
+            if !is_valid_closed_path(E, op2):
+                dispose_out_pts(E, outrec)
+                return
+            start_op = op2
+            continue
+        op2 = opt(E, op2).next
+        if op2 == start_op:
+            break
+    fix_self_intersects_zon(E, lane, outrec)
+
+// `DoSplitOp`: splitOp.prev → splitOp and splitOp.next → splitOp.next.next intersect;
+// cut the small loop they make off the ring, keeping it as its own ring when it has area.
+// do_split_op at Plain (generated from the template `do_split_op`)
+private void do_split_op_plain(^Engine E, Plain lane, OrId outrec, OpId split_op):
+    OpId prev_op = opt(E, split_op).prev
+    OpId next_op = opt(E, split_op).next
+    OpId next_next_op = opt(E, next_op).next
+    orc(E, outrec)^.pts = prev_op
+
+    (i32 _, Point64 ip) = line_intersect_how(opt(E, prev_op).pt, opt(E, split_op).pt, opt(E, next_op).pt, opt(E, next_next_op).pt)
+    // the Z lane: `ip` is ln1a or ln1b whole (their z), else computed (z 0), or, for a
+    // parallel pair, upstream's default-constructed point (z 0); then upstream calls the
+    // callback itself, with the four ring points (no preset rule here)
+    i64 ipz = 0
+
+    f64 area1 = area_op(E, orc(E, outrec).pts)
+    f64 abs_area1 = abs_f64(area1)
+    if abs_area1 < 2.0:
+        dispose_out_pts(E, outrec)
+        return
+
+    f64 area2 = area_triangle(ip, opt(E, split_op).pt, opt(E, next_op).pt)
+    f64 abs_area2 = abs_f64(area2)
+
+    // de-link splitOp and splitOp.next from the path
+    // while inserting the intersection point
+    if ip == opt(E, prev_op).pt || ip == opt(E, next_next_op).pt:
+        opt(E, next_next_op)^.prev = prev_op
+        opt(E, prev_op)^.next = next_next_op
+    else:
+        OpId new_op2 = new_out_pt_plain(E, lane, ip, NO_VX, opt(E, prev_op).outrec)
+        if new_op2 == NO_OP:
+            return
+        set_oz_plain(E, lane, new_op2, ipz)
+        opt(E, new_op2)^.prev = prev_op
+        opt(E, new_op2)^.next = next_next_op
+        opt(E, next_next_op)^.prev = new_op2
+        opt(E, prev_op)^.next = new_op2
+
+    // area1 is the path's area *before* splitting, whereas area2 is
+    // the area of the triangle containing splitOp & splitOp.next.
+    // So the only way for these areas to have the same sign is if
+    // the split triangle is larger than the path containing prevOp or
+    // if there's more than one self-intersection.
+    if abs_area2 >= 1.0 && (abs_area2 > abs_area1 || (area2 > 0.0) == (area1 > 0.0)):
+        OrId new_or = new_out_rec(E)
+        if new_or == NO_OR:
+            return
+        orc(E, new_or)^.owner = orc(E, outrec).owner
+
+        opt(E, split_op)^.outrec = new_or
+        opt(E, next_op)^.outrec = new_or
+        OpId new_op = new_out_pt_plain(E, lane, ip, NO_VX, new_or)
+        if new_op == NO_OP:
+            return
+        set_oz_plain(E, lane, new_op, ipz)
+        opt(E, new_op)^.prev = next_op
+        opt(E, new_op)^.next = split_op
+        orc(E, new_or)^.pts = new_op
+        opt(E, split_op)^.prev = new_op
+        opt(E, next_op)^.next = new_op
+
+        if E.using_polytree:
+            if path2_contains_path1_op(E, prev_op, new_op):
+                add_split(E, new_or, outrec)
+            else:
+                add_split(E, outrec, new_or)
+    // else upstream deletes splitOp.next and splitOp, which are no longer linked
+
+// do_split_op at ZOn (generated from the template `do_split_op`)
+private void do_split_op_zon(^Engine E, ZOn lane, OrId outrec, OpId split_op):
+    OpId prev_op = opt(E, split_op).prev
+    OpId next_op = opt(E, split_op).next
+    OpId next_next_op = opt(E, next_op).next
+    orc(E, outrec)^.pts = prev_op
+
+    (i32 how, Point64 ip) = line_intersect_how(opt(E, prev_op).pt, opt(E, split_op).pt, opt(E, next_op).pt, opt(E, next_next_op).pt)
+    // the Z lane: `ip` is ln1a or ln1b whole (their z), else computed (z 0), or, for a
+    // parallel pair, upstream's default-constructed point (z 0); then upstream calls the
+    // callback itself, with the four ring points (no preset rule here)
+    i64 ipz = 0
+    ipz = intersect_z(how, oz_zon(E, lane, prev_op), oz_zon(E, lane, split_op), 0)
+    if E.has_zcb:
+        ipz = E.zfn.proc(E.zfn.data, pz(opt(E, prev_op).pt, oz_zon(E, lane, prev_op)), pz(opt(E, split_op).pt, oz_zon(E, lane, split_op)), pz(opt(E, next_op).pt, oz_zon(E, lane, next_op)), pz(opt(E, next_next_op).pt, oz_zon(E, lane, next_next_op)), pz(ip, ipz))
+
+    f64 area1 = area_op(E, orc(E, outrec).pts)
+    f64 abs_area1 = abs_f64(area1)
+    if abs_area1 < 2.0:
+        dispose_out_pts(E, outrec)
+        return
+
+    f64 area2 = area_triangle(ip, opt(E, split_op).pt, opt(E, next_op).pt)
+    f64 abs_area2 = abs_f64(area2)
+
+    // de-link splitOp and splitOp.next from the path
+    // while inserting the intersection point
+    if ip == opt(E, prev_op).pt || ip == opt(E, next_next_op).pt:
+        opt(E, next_next_op)^.prev = prev_op
+        opt(E, prev_op)^.next = next_next_op
+    else:
+        OpId new_op2 = new_out_pt_zon(E, lane, ip, NO_VX, opt(E, prev_op).outrec)
+        if new_op2 == NO_OP:
+            return
+        set_oz_zon(E, lane, new_op2, ipz)
+        opt(E, new_op2)^.prev = prev_op
+        opt(E, new_op2)^.next = next_next_op
+        opt(E, next_next_op)^.prev = new_op2
+        opt(E, prev_op)^.next = new_op2
+
+    // area1 is the path's area *before* splitting, whereas area2 is
+    // the area of the triangle containing splitOp & splitOp.next.
+    // So the only way for these areas to have the same sign is if
+    // the split triangle is larger than the path containing prevOp or
+    // if there's more than one self-intersection.
+    if abs_area2 >= 1.0 && (abs_area2 > abs_area1 || (area2 > 0.0) == (area1 > 0.0)):
+        OrId new_or = new_out_rec(E)
+        if new_or == NO_OR:
+            return
+        orc(E, new_or)^.owner = orc(E, outrec).owner
+
+        opt(E, split_op)^.outrec = new_or
+        opt(E, next_op)^.outrec = new_or
+        OpId new_op = new_out_pt_zon(E, lane, ip, NO_VX, new_or)
+        if new_op == NO_OP:
+            return
+        set_oz_zon(E, lane, new_op, ipz)
+        opt(E, new_op)^.prev = next_op
+        opt(E, new_op)^.next = split_op
+        orc(E, new_or)^.pts = new_op
+        opt(E, split_op)^.prev = new_op
+        opt(E, next_op)^.next = new_op
+
+        if E.using_polytree:
+            if path2_contains_path1_op(E, prev_op, new_op):
+                add_split(E, new_or, outrec)
+            else:
+                add_split(E, outrec, new_or)
+    // else upstream deletes splitOp.next and splitOp, which are no longer linked
+
+// `FixSelfIntersects`
+// fix_self_intersects at Plain (generated from the template `fix_self_intersects`)
+private void fix_self_intersects_plain(^Engine E, Plain lane, OrId outrec):
+    OpId op2 = orc(E, outrec).pts
+    if opt(E, op2).prev == opt(E, opt(E, op2).next).next:
+        return // because triangles can't self-intersect
+    for:
+        OpId next = opt(E, op2).next
+        if segments_intersect(opt(E, opt(E, op2).prev).pt, opt(E, op2).pt, opt(E, next).pt, opt(E, opt(E, next).next).pt):
+            if op2 == orc(E, outrec).pts || next == orc(E, outrec).pts:
+                orc(E, outrec)^.pts = opt(E, orc(E, outrec).pts).prev
+            do_split_op_plain(E, lane, outrec, op2)
+            if orc(E, outrec).pts == NO_OP || E.oom:
+                break
+            op2 = orc(E, outrec).pts
+            if opt(E, op2).prev == opt(E, opt(E, op2).next).next:
+                break // again, because triangles can't self-intersect
+            continue
+        else:
+            op2 = next
+
+        if op2 == orc(E, outrec).pts:
+            break
+
+// fix_self_intersects at ZOn (generated from the template `fix_self_intersects`)
+private void fix_self_intersects_zon(^Engine E, ZOn lane, OrId outrec):
+    OpId op2 = orc(E, outrec).pts
+    if opt(E, op2).prev == opt(E, opt(E, op2).next).next:
+        return // because triangles can't self-intersect
+    for:
+        OpId next = opt(E, op2).next
+        if segments_intersect(opt(E, opt(E, op2).prev).pt, opt(E, op2).pt, opt(E, next).pt, opt(E, opt(E, next).next).pt):
+            if op2 == orc(E, outrec).pts || next == orc(E, outrec).pts:
+                orc(E, outrec)^.pts = opt(E, orc(E, outrec).pts).prev
+            do_split_op_zon(E, lane, outrec, op2)
+            if orc(E, outrec).pts == NO_OP || E.oom:
+                break
+            op2 = orc(E, outrec).pts
+            if opt(E, op2).prev == opt(E, opt(E, op2).next).next:
+                break // again, because triangles can't self-intersect
+            continue
+        else:
+            op2 = next
+
+        if op2 == orc(E, outrec).pts:
+            break
+
+// ── building the solution ───────────────────────────────────────────────────
+
+// `BuildPath64`: appends the ring at `op` to `out` as a path, consecutive duplicates
+// dropped; forward from op.next, or backward from op when `reverse`. Answers false (and
+// appends nothing) for a ring with no path: under 2 points, or under 3 when closed, or a
+// closed "very small triangle" (an open one too under `E.small_tri_open`: `BuildPathD`).
+// When `zout` is not nil, each point's z goes to it, at the point's index (the Z lane:
+// of a run of equal points, the first is kept, z and all).
+private bool build_path64(^Engine E, $ZL lane, OpId op_in, bool reverse, bool is_open, ^ref []Point64 out, ^ref []i64 zout, ^i64 n):
+    if ZL == ZOn:
+        return build_path64_zon(E, ZOn(0), op_in, reverse, is_open, out, zout, n)
+    return build_path64_plain(E, Plain(0), op_in, reverse, is_open, out, zout, n)
+
+// build_path64 at Plain (generated from the template `build_path64`)
+private bool build_path64_plain(^Engine E, Plain lane, OpId op_in, bool reverse, bool is_open, ^ref []Point64 out, ^ref []i64 zout, ^i64 n):
+    OpId op = op_in
+    if op == NO_OP || opt(E, op).next == op || (!is_open && opt(E, op).next == opt(E, op).prev):
+        return false
+
+    i64 start = n^
+    Point64 last_pt = (0, 0)
+    OpId op2 = NO_OP
+    if reverse:
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).prev
+    else:
+        op = opt(E, op).next
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).next
+    if !put_pz(out, zout, n, last_pt, oz_plain(E, lane, op)):
+        set_oom(E)
+        return false
+
+    for op2 != op:
+        if opt(E, op2).pt != last_pt:
+            last_pt = opt(E, op2).pt
+            if !put_pz(out, zout, n, last_pt, oz_plain(E, lane, op2)):
+                set_oom(E)
+                return false
+        if reverse:
+            op2 = opt(E, op2).prev
+        else:
+            op2 = opt(E, op2).next
+
+    if (!is_open || E.small_tri_open) && n^ - start == 3 && is_very_small_triangle(E, op2):
+        n^ = start
+        return false
+    return true
+
+// build_path64 at ZOn (generated from the template `build_path64`)
+private bool build_path64_zon(^Engine E, ZOn lane, OpId op_in, bool reverse, bool is_open, ^ref []Point64 out, ^ref []i64 zout, ^i64 n):
+    OpId op = op_in
+    if op == NO_OP || opt(E, op).next == op || (!is_open && opt(E, op).next == opt(E, op).prev):
+        return false
+
+    i64 start = n^
+    Point64 last_pt = (0, 0)
+    OpId op2 = NO_OP
+    if reverse:
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).prev
+    else:
+        op = opt(E, op).next
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).next
+    if !put_pz(out, zout, n, last_pt, oz_zon(E, lane, op)):
+        set_oom(E)
+        return false
+
+    for op2 != op:
+        if opt(E, op2).pt != last_pt:
+            last_pt = opt(E, op2).pt
+            if !put_pz(out, zout, n, last_pt, oz_zon(E, lane, op2)):
+                set_oom(E)
+                return false
+        if reverse:
+            op2 = opt(E, op2).prev
+        else:
+            op2 = opt(E, op2).next
+
+    if (!is_open || E.small_tri_open) && n^ - start == 3 && is_very_small_triangle(E, op2):
+        n^ = start
+        return false
+    return true
+
+// `put` of a point at `n`, and of its z at the same index of `zout` when it is not nil.
+private bool put_pz(^ref []Point64 out, ^ref []i64 zout, ^i64 n, Point64 pt, i64 z):
+    if zout != nil:
+        i64 k = n^
+        if !put_at_i64(zout, k, z):
+            return false
+    return put(out, n, pt)
+
+// `BuildPath64` into a result being filled (`result.dado`): as `build_path64`, but written
+// through `fill_point`, so a fixed target is only filled within its capacity. A result
+// cannot be cut back inside the frame (`#resize` calls its allocator), so the first three
+// points wait in `head` until the path is known not to be a dropped "very small
+// triangle"; nothing written is ever taken back. Answers whether a path was written
+// (closed with `fill_end`). A fill with a z target (`f.zt`) is given each point's z.
+// fill_path64 at Plain (generated from the template `fill_path64`)
+private bool fill_path64_plain(^Engine E, Plain lane, OpId op_in, bool reverse, bool is_open, ^PathSet64 out, ^Fill f):
+    OpId op = op_in
+    if op == NO_OP || opt(E, op).next == op || (!is_open && opt(E, op).next == opt(E, op).prev):
+        return false
+
+    [3]Point64 head = [(0, 0), (0, 0), (0, 0)]
+    [3]i64 head_z = [0, 0, 0]
+    i64 n = 0
+    Point64 last_pt = (0, 0)
+    OpId op2 = NO_OP
+    if reverse:
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).prev
+    else:
+        op = opt(E, op).next
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).next
+    head[0] = last_pt
+    head_z[0] = oz_plain(E, lane, op)
+    n = 1
+
+    for op2 != op:
+        if opt(E, op2).pt != last_pt:
+            last_pt = opt(E, op2).pt
+            if n < 3:
+                head[n] = last_pt
+                head_z[n] = oz_plain(E, lane, op2)
+            else:
+                if n == 3 && !fill_head_plain(E, lane, out, f, head, head_z, 3):
+                    set_oom(E)
+                    return false
+                if !fill_pz_of_plain(E, lane, out, f, last_pt, oz_plain(E, lane, op2)):
+                    set_oom(E)
+                    return false
+            n += 1
+        if reverse:
+            op2 = opt(E, op2).prev
+        else:
+            op2 = opt(E, op2).next
+
+    if n <= 3:
+        if (!is_open || E.small_tri_open) && n == 3 && is_very_small_triangle(E, op2):
+            return false
+        if !fill_head_plain(E, lane, out, f, head, head_z, n):
+            set_oom(E)
+            return false
+    if !fill_end(out, f):
+        set_oom(E)
+        return false
+    return true
+
+// fill_path64 at ZOn (generated from the template `fill_path64`)
+private bool fill_path64_zon(^Engine E, ZOn lane, OpId op_in, bool reverse, bool is_open, ^PathSet64 out, ^Fill f):
+    OpId op = op_in
+    if op == NO_OP || opt(E, op).next == op || (!is_open && opt(E, op).next == opt(E, op).prev):
+        return false
+
+    [3]Point64 head = [(0, 0), (0, 0), (0, 0)]
+    [3]i64 head_z = [0, 0, 0]
+    i64 n = 0
+    Point64 last_pt = (0, 0)
+    OpId op2 = NO_OP
+    if reverse:
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).prev
+    else:
+        op = opt(E, op).next
+        last_pt = opt(E, op).pt
+        op2 = opt(E, op).next
+    head[0] = last_pt
+    head_z[0] = oz_zon(E, lane, op)
+    n = 1
+
+    for op2 != op:
+        if opt(E, op2).pt != last_pt:
+            last_pt = opt(E, op2).pt
+            if n < 3:
+                head[n] = last_pt
+                head_z[n] = oz_zon(E, lane, op2)
+            else:
+                if n == 3 && !fill_head_zon(E, lane, out, f, head, head_z, 3):
+                    set_oom(E)
+                    return false
+                if !fill_pz_of_zon(E, lane, out, f, last_pt, oz_zon(E, lane, op2)):
+                    set_oom(E)
+                    return false
+            n += 1
+        if reverse:
+            op2 = opt(E, op2).prev
+        else:
+            op2 = opt(E, op2).next
+
+    if n <= 3:
+        if (!is_open || E.small_tri_open) && n == 3 && is_very_small_triangle(E, op2):
+            return false
+        if !fill_head_zon(E, lane, out, f, head, head_z, n):
+            set_oom(E)
+            return false
+    if !fill_end(out, f):
+        set_oom(E)
+        return false
+    return true
+
+// The first `n` points of a path (and their z), held back by `fill_path64`.
+// fill_head at Plain (generated from the template `fill_head`)
+private bool fill_head_plain(^Engine E, Plain lane, ^PathSet64 out, ^Fill f, [3]Point64 head, [3]i64 head_z, i64 n):
+    for k in 0..<n:
+        if !fill_pz_of_plain(E, lane, out, f, head[k], head_z[k]):
+            return false
+    return true
+
+// fill_head at ZOn (generated from the template `fill_head`)
+private bool fill_head_zon(^Engine E, ZOn lane, ^PathSet64 out, ^Fill f, [3]Point64 head, [3]i64 head_z, i64 n):
+    for k in 0..<n:
+        if !fill_pz_of_zon(E, lane, out, f, head[k], head_z[k]):
+            return false
+    return true
+
+// A point of the solution: with its z in the Z copy (`fill_pz`), else as ever.
+// fill_pz_of at Plain (generated from the template `fill_pz_of`)
+private bool fill_pz_of_plain(^Engine E, Plain lane, ^PathSet64 out, ^Fill f, Point64 pt, i64 z):
+    return fill_point(out, f, pt)
+
+// fill_pz_of at ZOn (generated from the template `fill_pz_of`)
+private bool fill_pz_of_zon(^Engine E, ZOn lane, ^PathSet64 out, ^Fill f, Point64 pt, i64 z):
+    return fill_pz(out, f, pt, z)
+
+// `Clipper64::BuildPaths64`: every record's ring into `closed` or `open`, through their
+// fills (`result.dado`). CleanCollinear may add records (splitting a ring), so the list's
+// length is read at every step. What does not fit a fixed target is spilled, in order.
+private void build_paths64(^Engine E, $ZL lane, ^PathSet64 closed, ^Fill cf, ^PathSet64 open, ^Fill of):
+    if ZL == ZOn:
+        build_paths64_zon(E, ZOn(0), closed, cf, open, of)
+    else:
+        build_paths64_plain(E, Plain(0), closed, cf, open, of)
+
+// build_paths64 at Plain (generated from the template `build_paths64`)
+private void build_paths64_plain(^Engine E, Plain lane, ^PathSet64 closed, ^Fill cf, ^PathSet64 open, ^Fill of):
+    i32 i = 1
+    for i32(E.n_outrecs) > i:
+        OrId outrec = OrId(i)
+        i += 1
+        if orc(E, outrec).pts == NO_OP:
+            continue
+        if orc(E, outrec).is_open:
+            _ = fill_path64_plain(E, lane, orc(E, outrec).pts, E.reverse_solution, true, open, of)
+        else:
+            // nb: CleanCollinear can add to outrec_list_
+            clean_collinear_plain(E, lane, outrec)
+            // closed paths should always return a Positive orientation
+            _ = fill_path64_plain(E, lane, orc(E, outrec).pts, E.reverse_solution, false, closed, cf)
+        if E.oom:
+            return
+
+// build_paths64 at ZOn (generated from the template `build_paths64`)
+private void build_paths64_zon(^Engine E, ZOn lane, ^PathSet64 closed, ^Fill cf, ^PathSet64 open, ^Fill of):
+    i32 i = 1
+    for i32(E.n_outrecs) > i:
+        OrId outrec = OrId(i)
+        i += 1
+        if orc(E, outrec).pts == NO_OP:
+            continue
+        if orc(E, outrec).is_open:
+            _ = fill_path64_zon(E, lane, orc(E, outrec).pts, E.reverse_solution, true, open, of)
+        else:
+            // nb: CleanCollinear can add to outrec_list_
+            clean_collinear_zon(E, lane, outrec)
+            // closed paths should always return a Positive orientation
+            _ = fill_path64_zon(E, lane, orc(E, outrec).pts, E.reverse_solution, false, closed, cf)
+        if E.oom:
+            return
+
+// ── owners (the polytree's structure) ───────────────────────────────────────
+
+// `PointInOpPolygon`: upstream's point-in-polygon over a ring.
+private PointInPolygonResult point_in_op_polygon(^Engine E, Point64 pt, OpId op_in):
+    OpId op = op_in
+    if op == opt(E, op).next || opt(E, op).prev == opt(E, op).next:
+        return PointInPolygonResult.IsOutside
+
+    OpId op2 = op
+    for:
+        if opt(E, op).pt.y != pt.y:
+            break
+        op = opt(E, op).next
+        if op == op2:
+            break
+    if opt(E, op).pt.y == pt.y: // not a proper polygon
+        return PointInPolygonResult.IsOutside
+
+    bool is_above = opt(E, op).pt.y < pt.y
+    bool starting_above = is_above
+    i32 val = 0
+    op2 = opt(E, op).next
+    for op2 != op:
+        if is_above:
+            for op2 != op && opt(E, op2).pt.y < pt.y:
+                op2 = opt(E, op2).next
+        else:
+            for op2 != op && opt(E, op2).pt.y > pt.y:
+                op2 = opt(E, op2).next
+        if op2 == op:
+            break
+
+        // must have touched or crossed the pt.Y horizontal
+        // and this must happen an even number of times
+        Point64 cur = opt(E, op2).pt
+        Point64 prev = opt(E, opt(E, op2).prev).pt
+        if cur.y == pt.y: // touching the horizontal
+            if cur.x == pt.x || (cur.y == prev.y && ((pt.x < prev.x) != (pt.x < cur.x))):
+                return PointInPolygonResult.IsOn
+            op2 = opt(E, op2).next
+            if op2 == op:
+                break
+            continue
+
+        if pt.x < cur.x && pt.x < prev.x:
+            // do nothing because
+            // we're only interested in edges crossing on the left
+            pass
+        else if pt.x > prev.x && pt.x > cur.x:
+            val = 1 - val // toggle val
+        else:
+            i32 d = cross_product_sign(prev, cur, pt)
+            if d == 0:
+                return PointInPolygonResult.IsOn
+            if (d < 0) == is_above:
+                val = 1 - val
+        is_above = !is_above
+        op2 = opt(E, op2).next
+
+    if is_above != starting_above:
+        i32 d = cross_product_sign(opt(E, opt(E, op2).prev).pt, opt(E, op2).pt, pt)
+        if d == 0:
+            return PointInPolygonResult.IsOn
+        if (d < 0) == is_above:
+            val = 1 - val
+
+    if val == 0:
+        return PointInPolygonResult.IsOutside
+    return PointInPolygonResult.IsInside
+
+// `GetCleanPath`: the ring as a path without its axis-aligned collinear points, into
+// the engine's buffer `buf` (a counted slab, `clean_a` or `clean_b`, reused).
+private i64 get_clean_path(^Engine E, OpId op, ^ref []Point64 buf):
+    i64 n = 0
+    OpId op2 = op
+    for opt(E, op2).next != op && ((opt(E, op2).pt.x == opt(E, opt(E, op2).next).pt.x && opt(E, op2).pt.x == opt(E, opt(E, op2).prev).pt.x) || (opt(E, op2).pt.y == opt(E, opt(E, op2).next).pt.y && opt(E, op2).pt.y == opt(E, opt(E, op2).prev).pt.y)):
+        op2 = opt(E, op2).next
+    if !put(buf, &n, opt(E, op2).pt):
+        set_oom(E)
+    OpId prev_op = op2
+    op2 = opt(E, op2).next
+    for op2 != op:
+        Point64 p = opt(E, op2).pt
+        Point64 nx = opt(E, opt(E, op2).next).pt
+        Point64 q = opt(E, prev_op).pt
+        if (p.x != nx.x || p.x != q.x) && (p.y != nx.y || p.y != q.y):
+            if !put(buf, &n, p):
+                set_oom(E)
+            prev_op = op2
+        op2 = opt(E, op2).next
+    return n
+
+// `Path2ContainsPath1(const Path64&, const Path64&)` (clipper.h).
+private bool path2_contains_path1(^Engine E, []Point64 path1, []Point64 path2):
+    // precondition: paths must not intersect, except for
+    // transient (and presumed 'micro') path intersections
+    PointInPolygonResult pip = PointInPolygonResult.IsOn
+    for pt in path1:
+        PointInPolygonResult r = point_in_polygon(pt, path2)
+        if r == PointInPolygonResult.IsOutside:
+            if pip == PointInPolygonResult.IsOutside:
+                return false
+            pip = PointInPolygonResult.IsOutside
+        else if r == PointInPolygonResult.IsInside:
+            if pip == PointInPolygonResult.IsInside:
+                return true
+            pip = PointInPolygonResult.IsInside
+    if pip != PointInPolygonResult.IsInside:
+        return false
+    // result is likely true but check midpoint
+    Point64 mp1 = rect_mid_point(path_bounds(path1))
+    return point_in_polygon(mp1, path2) == PointInPolygonResult.IsInside
+
+// `Path2ContainsPath1(OutPt*, OutPt*)`: accommodates rounding errors that can cause
+// path micro intersections.
+private bool path2_contains_path1_op(^Engine E, OpId op1, OpId op2):
+    PointInPolygonResult pip = PointInPolygonResult.IsOn
+    OpId op = op1
+    for:
+        PointInPolygonResult r = point_in_op_polygon(E, opt(E, op).pt, op2)
+        if r == PointInPolygonResult.IsOutside:
+            if pip == PointInPolygonResult.IsOutside:
+                return false
+            pip = PointInPolygonResult.IsOutside
+        else if r == PointInPolygonResult.IsInside:
+            if pip == PointInPolygonResult.IsInside:
+                return true
+            pip = PointInPolygonResult.IsInside
+        op = opt(E, op).next
+        if op == op1:
+            break
+    // result unclear, so try again using cleaned paths
+    i64 n1 = get_clean_path(E, op1, &E.clean_a)
+    i64 n2 = get_clean_path(E, op2, &E.clean_b)
+    if E.oom:
+        return false
+    []Point64 c1 = E.clean_a
+    []Point64 c2 = E.clean_b
+    return path2_contains_path1(E, c1[0..<n1], c2[0..<n2]) // (#973)
+
+// The path CheckBounds built for `outrec`.
+private []Point64 outrec_path(^Engine E, OrId outrec):
+    i64 s = orc(E, outrec).path_start
+    i64 n = orc(E, outrec).path_len
+    []Point64 all = E.bound_pts
+    return all[s..<(s + n)]
+
+// That path's z run (the Z copy's only).
+private []i64 outrec_path_z(^Engine E, OrId outrec):
+    i64 s = orc(E, outrec).path_start
+    i64 n = orc(E, outrec).path_len
+    []i64 all = E.bound_z
+    return all[s..<(s + n)]
+
+// `CheckBounds`: cleans the ring and builds its path and bounds, once.
+// check_bounds at Plain (generated from the template `check_bounds`)
+private bool check_bounds_plain(^Engine E, Plain lane, OrId outrec):
+    if orc(E, outrec).pts == NO_OP:
+        return false
+    if !rect_is_empty(orc(E, outrec).bounds):
+        return true
+    clean_collinear_plain(E, lane, outrec)
+    i64 start = E.n_bound
+    ^ref []i64 zout = nil
+    if orc(E, outrec).pts == NO_OP || !build_path64_plain(E, lane, orc(E, outrec).pts, E.reverse_solution, false, &E.bound_pts, zout, &E.n_bound):
+        return false
+    orc(E, outrec)^.path_start = start
+    orc(E, outrec)^.path_len = E.n_bound - start
+    orc(E, outrec)^.bounds = path_bounds(outrec_path(E, outrec))
+    return true
+
+// check_bounds at ZOn (generated from the template `check_bounds`)
+private bool check_bounds_zon(^Engine E, ZOn lane, OrId outrec):
+    if orc(E, outrec).pts == NO_OP:
+        return false
+    if !rect_is_empty(orc(E, outrec).bounds):
+        return true
+    clean_collinear_zon(E, lane, outrec)
+    i64 start = E.n_bound
+    ^ref []i64 zout = nil
+    zout = &E.bound_z
+    if orc(E, outrec).pts == NO_OP || !build_path64_zon(E, lane, orc(E, outrec).pts, E.reverse_solution, false, &E.bound_pts, zout, &E.n_bound):
+        return false
+    orc(E, outrec)^.path_start = start
+    orc(E, outrec)^.path_len = E.n_bound - start
+    orc(E, outrec)^.bounds = path_bounds(outrec_path(E, outrec))
+    return true
+
+// `CheckSplitOwner`
+// check_split_owner at Plain (generated from the template `check_split_owner`)
+private bool check_split_owner_plain(^Engine E, Plain lane, OrId outrec, i32 splits_first):
+    // nb: walk the list by its links (not a snapshot) in case it is appended to
+    // inside this loop (#1029)
+    i32 n = splits_first
+    for n != 0:
+        OrId split = E.split_nodes[n].outrec
+        n = E.split_nodes[n].next
+        if orc(E, split).pts == NO_OP && orc(E, split).splits_first != 0 && check_split_owner_plain(E, lane, outrec, orc(E, split).splits_first):
+            return true // #942
+        split = get_real_out_rec(E, split)
+        if split == NO_OR || split == outrec || orc(E, split).recursive_split == outrec:
+            continue
+        orc(E, split)^.recursive_split = outrec // prevent infinite loops
+
+        if orc(E, split).splits_first != 0 && check_split_owner_plain(E, lane, outrec, orc(E, split).splits_first):
+            return true
+
+        if !check_bounds_plain(E, lane, split) || !rect_contains_rect(orc(E, split).bounds, orc(E, outrec).bounds) || !path2_contains_path1_op(E, orc(E, outrec).pts, orc(E, split).pts):
+            continue
+
+        if !is_valid_owner(E, outrec, split): // split is owned by outrec! (#957)
+            orc(E, split)^.owner = orc(E, outrec).owner
+
+        orc(E, outrec)^.owner = split
+        return true
+    return false
+
+// check_split_owner at ZOn (generated from the template `check_split_owner`)
+private bool check_split_owner_zon(^Engine E, ZOn lane, OrId outrec, i32 splits_first):
+    // nb: walk the list by its links (not a snapshot) in case it is appended to
+    // inside this loop (#1029)
+    i32 n = splits_first
+    for n != 0:
+        OrId split = E.split_nodes[n].outrec
+        n = E.split_nodes[n].next
+        if orc(E, split).pts == NO_OP && orc(E, split).splits_first != 0 && check_split_owner_zon(E, lane, outrec, orc(E, split).splits_first):
+            return true // #942
+        split = get_real_out_rec(E, split)
+        if split == NO_OR || split == outrec || orc(E, split).recursive_split == outrec:
+            continue
+        orc(E, split)^.recursive_split = outrec // prevent infinite loops
+
+        if orc(E, split).splits_first != 0 && check_split_owner_zon(E, lane, outrec, orc(E, split).splits_first):
+            return true
+
+        if !check_bounds_zon(E, lane, split) || !rect_contains_rect(orc(E, split).bounds, orc(E, outrec).bounds) || !path2_contains_path1_op(E, orc(E, outrec).pts, orc(E, split).pts):
+            continue
+
+        if !is_valid_owner(E, outrec, split): // split is owned by outrec! (#957)
+            orc(E, split)^.owner = orc(E, outrec).owner
+
+        orc(E, outrec)^.owner = split
+        return true
+    return false
+
+// `RecursiveCheckOwners`: finds the outrec's real owner and gives it a tree node
+// (`polypath`) under its owner's node, making the owner's node first.
+// pre-condition: outrec will have valid bounds
+// post-condition: if a valid path, outrec will have a polypath
+// recursive_check_owners at Plain (generated from the template `recursive_check_owners`)
+private void recursive_check_owners_plain(^Engine E, Plain lane, OrId outrec):
+    if orc(E, outrec).polypath != 0 || rect_is_empty(orc(E, outrec).bounds):
+        return
+    for orc(E, outrec).owner != NO_OR:
+        OrId owner = orc(E, outrec).owner
+        if orc(E, owner).splits_first != 0 && check_split_owner_plain(E, lane, outrec, orc(E, owner).splits_first):
+            break
+        owner = orc(E, outrec).owner
+        if orc(E, owner).pts != NO_OP && check_bounds_plain(E, lane, owner) && rect_contains_rect(orc(E, owner).bounds, orc(E, outrec).bounds) && path2_contains_path1_op(E, orc(E, outrec).pts, orc(E, owner).pts):
+            break
+        orc(E, outrec)^.owner = orc(E, orc(E, outrec).owner).owner
+
+    i32 parent = 0 - 1
+    OrId owner = orc(E, outrec).owner
+    if owner != NO_OR:
+        if orc(E, owner).polypath == 0:
+            recursive_check_owners_plain(E, lane, owner)
+        parent = orc(E, owner).polypath - 1
+    TreeNode node = (outrec, parent)
+    if !id_room(E.n_tree) || !put(&E.tree, &E.n_tree, node):
+        set_oom(E)
+        return
+    orc(E, outrec)^.polypath = i32(E.n_tree)
+
+// recursive_check_owners at ZOn (generated from the template `recursive_check_owners`)
+private void recursive_check_owners_zon(^Engine E, ZOn lane, OrId outrec):
+    if orc(E, outrec).polypath != 0 || rect_is_empty(orc(E, outrec).bounds):
+        return
+    for orc(E, outrec).owner != NO_OR:
+        OrId owner = orc(E, outrec).owner
+        if orc(E, owner).splits_first != 0 && check_split_owner_zon(E, lane, outrec, orc(E, owner).splits_first):
+            break
+        owner = orc(E, outrec).owner
+        if orc(E, owner).pts != NO_OP && check_bounds_zon(E, lane, owner) && rect_contains_rect(orc(E, owner).bounds, orc(E, outrec).bounds) && path2_contains_path1_op(E, orc(E, outrec).pts, orc(E, owner).pts):
+            break
+        orc(E, outrec)^.owner = orc(E, orc(E, outrec).owner).owner
+
+    i32 parent = 0 - 1
+    OrId owner = orc(E, outrec).owner
+    if owner != NO_OR:
+        if orc(E, owner).polypath == 0:
+            recursive_check_owners_zon(E, lane, owner)
+        parent = orc(E, owner).polypath - 1
+    TreeNode node = (outrec, parent)
+    if !id_room(E.n_tree) || !put(&E.tree, &E.n_tree, node):
+        set_oom(E)
+        return
+    orc(E, outrec)^.polypath = i32(E.n_tree)
+
+// `Clipper64::BuildTree64`, less the PolyPath objects: open paths into `open`, and a
+// tree node for every closed ring (in `E.tree`, parents before children, each node's
+// path in `bound_pts`); the open paths go through their fill (`result.dado`).
+// polytree.dado lays `E.tree` out as a `PolyTree64`.
+private void build_tree64(^Engine E, $ZL lane, ^PathSet64 open, ^Fill of):
+    if ZL == ZOn:
+        build_tree64_zon(E, ZOn(0), open, of)
+    else:
+        build_tree64_plain(E, Plain(0), open, of)
+
+// build_tree64 at Plain (generated from the template `build_tree64`)
+private void build_tree64_plain(^Engine E, Plain lane, ^PathSet64 open, ^Fill of):
+    i32 i = 1
+    for i32(E.n_outrecs) > i:
+        OrId outrec = OrId(i)
+        i += 1
+        if orc(E, outrec).pts == NO_OP:
+            continue
+        if orc(E, outrec).is_open:
+            _ = fill_path64_plain(E, lane, orc(E, outrec).pts, E.reverse_solution, true, open, of)
+            if E.oom:
+                return
+            continue
+        if check_bounds_plain(E, lane, outrec):
+            recursive_check_owners_plain(E, lane, outrec)
+        if E.oom:
+            return
+
+// build_tree64 at ZOn (generated from the template `build_tree64`)
+private void build_tree64_zon(^Engine E, ZOn lane, ^PathSet64 open, ^Fill of):
+    i32 i = 1
+    for i32(E.n_outrecs) > i:
+        OrId outrec = OrId(i)
+        i += 1
+        if orc(E, outrec).pts == NO_OP:
+            continue
+        if orc(E, outrec).is_open:
+            _ = fill_path64_zon(E, lane, orc(E, outrec).pts, E.reverse_solution, true, open, of)
+            if E.oom:
+                return
+            continue
+        if check_bounds_zon(E, lane, outrec):
+            recursive_check_owners_zon(E, lane, outrec)
+        if E.oom:
+            return

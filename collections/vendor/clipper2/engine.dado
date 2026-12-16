@@ -1,0 +1,792 @@
+// Z-lane twins: each function that makes or carries a z is here twice, <name>_plain and
+// <name>_zon, written from one template with its lane tests folded, and <name> is a
+// dispatcher only where other code calls it. A change to one twin is made to both.
+// The boolean engine (Vatti's sweep), ported from upstream's clipper.engine.h and
+// clipper.engine.cpp at f9c5eb6. This file: the engine's state, its index pools and their
+// accessors, building vertices and local minima from the input, and the scanline queue.
+//
+// The engine's files:
+//
+//   engine.dado         state, pools, input (AddPaths_), the scanline heap, Reset
+//   engine_sort.dado    the three orders upstream sorts by, as keys for sort.dado's std::sort
+//   engine_sweep.dado   the sweep: winding counts, the AEL, intersections, horizontals,
+//                      maxima, and the ExecuteInternal loop
+//   engine_out.dado     output rings: OutRec/OutPt, joins and splits, horizontal joins,
+//                      CleanCollinear, FixSelfIntersects, BuildPath64, and owners
+//   boolean.dado        the public entry point (`boolean`)
+//
+// **Pools, not pointers**. Every upstream pointer
+// is a `distinct` i32 id into a `ref []T` pool in `Engine`, and **id 0 is null**: slot 0
+// of each pool is a dummy that is never used, so a zeroed record has null links. An id
+// survives `#append` growth; a pointer into a pool does not. Two pools never grow while
+// the sweep runs, so a `^Vertex` or `^Active` may be held across calls: vertices are
+// all made before `execute`, and the actives pool is reserved in `reset` for every bound
+// the local minima can start (two per minimum). OutPt and OutRec pools grow at any
+// time, so code re-fetches them through `opt` / `orc` after anything that may add one.
+//
+// Upstream frees Actives (DeleteFromAEL) and OutPts (DisposeOutPt, DoSplitOp) as it
+// goes; the port leaves them in their pools, unlinked, and the pools die with the
+// entry point's scratch frame. Nothing reads a record after upstream would have freed it.
+//
+// **Pools are slabs with counts** (for the reusable engine): each pool's run keeps
+// its high-water length, and a count beside it (`n_ops`, `n_outrecs`, …) says how many
+// records are live. A record is made with `put` (over a dead slot, or appended), and
+// `engine_clean_up` / `engine_clear` (upstream's `CleanUp` / `Clear`) only reset counts,
+// since `#resize` calls the allocator even to shrink. So an engine that
+// is reused on inputs of the size it has seen allocates nothing.
+package clipper2
+
+// ── ids ─────────────────────────────────────────────────────────────────────
+
+// A vertex of the input (upstream's `Vertex*`).
+distinct type VxId: i32
+// An active edge (`Active*`).
+distinct type AeId: i32
+// An output point (`OutPt*`).
+distinct type OpId: i32
+// An output record (`OutRec*`).
+distinct type OrId: i32
+
+private const VxId NO_VX = VxId(0)
+private const AeId NO_AE = AeId(0)
+private const OpId NO_OP = OpId(0)
+private const OrId NO_OR = OrId(0)
+
+// ── records ─────────────────────────────────────────────────────────────────
+
+// VertexFlags, as bits.
+private const u32 VF_OPEN_START = 1
+private const u32 VF_OPEN_END = 2
+private const u32 VF_LOCAL_MAX = 4
+private const u32 VF_LOCAL_MIN = 8
+
+// PathType.
+private const u8 PT_SUBJECT = 0
+private const u8 PT_CLIP = 1
+
+// JoinWith.
+private const u8 JW_NONE = 0
+private const u8 JW_LEFT = 1
+private const u8 JW_RIGHT = 2
+
+// **The Z lane**: upstream's `USINGZ` z of a Vertex, an OutPt and an IntersectNode lives in a parallel
+// pool beside the records (`vtx_z`, `op_z`, `inode_z`), indexed by the same id, written
+// and read only in the Z lane's instantiation (`ZOn`). An Active's bottom is always a vertex
+// (`ae_bv`, as its top is `vertex_top`), and the sweep passes a point's z as its
+// **source**, the vertex whose z it carries (NO_VX for 0), so a run without Z computes
+// no z at all: it pays one untaken branch per output point.
+private type Vertex: (Point64 pt, VxId next, VxId prev, u32 flags)
+
+// A local minimum: the vertex where an ascending and a descending bound meet at the
+// bottom. `Active.local_min` is an index into the **sorted** minima list (upstream holds
+// a pointer to the record, which sorting does not move; the list is sorted once, in
+// `reset`, before any Active exists, so the index is as stable as the pointer).
+private type LocalMinima: (VxId vertex, u8 polytype, bool is_open)
+
+// An edge in the active edge list (AEL); also linked into the sorted edge list (SEL).
+private type Active: (
+    Point64 bot,
+    Point64 top,
+    i64 curr_x,
+    f64 dx,
+    i32 wind_dx,
+    i32 wind_cnt,
+    i32 wind_cnt2,
+    OrId outrec,
+    AeId prev_in_ael,
+    AeId next_in_ael,
+    AeId prev_in_sel,
+    AeId next_in_sel,
+    AeId jump,
+    VxId vertex_top,
+    i32 local_min,
+    bool is_left_bound,
+    u8 join_with,
+)
+
+// An output point, in a circular doubly-linked ring. `horz` is upstream's
+// `HorzSegment* horz`, which upstream only ever tests for null.
+private type OutPt: (Point64 pt, OpId next, OpId prev, OrId outrec, bool horz)
+
+// An output record: one path of the solution. `idx` is upstream's `idx` (its place in
+// `outrec_list_`); here it is the id itself, which orders the same way. `splits` is a
+// list of OutRecs in `split_nodes` (first/last node, 0 when empty; upstream's null
+// `splits` and an empty one are never told apart). `path_start`/`path_len` hold the
+// path CheckBounds builds (upstream's `path`), in `bound_pts`. `polypath` is the index
+// of the polytree node made for it, plus one (0: none yet).
+private type OutRec: (
+    OrId owner,
+    AeId front_edge,
+    AeId back_edge,
+    OpId pts,
+    i32 polypath,
+    i32 splits_first,
+    i32 splits_last,
+    OrId recursive_split,
+    Rect64 bounds,
+    i64 path_start,
+    i64 path_len,
+    bool is_open,
+)
+
+private type SplitNode: (OrId outrec, i32 next)
+
+private type IntersectNode: (Point64 pt, AeId edge1, AeId edge2)
+
+// `right_op` null (NO_OP) marks a segment that did not update, for sorting.
+private type HorzSegment: (OpId left_op, OpId right_op, bool left_to_right)
+
+private type HorzJoin: (OpId op1, OpId op2)
+
+// A node of the polytree the owner logic builds (upstream's `PolyPath`): its outrec
+// and its parent node (-1 at the root's level).
+private type TreeNode: (OrId outrec, i32 parent)
+
+// ── the engine ──────────────────────────────────────────────────────────────
+
+// Upstream's ClipperBase with Clipper64's output, as one record. Always passed as
+// `^Engine`. `small_tri_open` is set for ClipperD's output: its `BuildPathD` drops a
+// "very small triangle" of 3 points from open paths too, where `BuildPath64` only
+// drops it from closed ones.
+private type Engine: (
+    ClipType cliptype,
+    FillRule fillrule,
+    bool preserve_collinear,
+    bool reverse_solution,
+    bool has_open_paths,
+    bool succeeded,
+    bool using_polytree,
+    bool oom,
+    bool small_tri_open,
+    i64 bot_y,
+    AeId actives,
+    AeId sel,
+    i64 cur_locmin,
+    ref []Vertex vtx,
+    ref []LocalMinima minima,
+    ref []Active ae_pool,
+    ref []i64 scanlines,
+    i64 n_scan,
+    i64 last_scan,
+    bool last_scan_queued,
+    ref []IntersectNode inodes,
+    i64 n_inodes,
+    ref []HorzSegment horz_segs,
+    i64 n_hsegs,
+    ref []HorzJoin horz_joins,
+    ref []OutRec outrecs,
+    ref []OutPt ops,
+    ref []SplitNode split_nodes,
+    ref []Point64 bound_pts,
+    ref []TreeNode tree,
+    ref []SortKey sort_keys,
+    i64 n_vtx,
+    i64 n_minima,
+    i64 n_ae,
+    i64 n_hjoins,
+    i64 n_outrecs,
+    i64 n_ops,
+    i64 n_split,
+    i64 n_bound,
+    i64 n_tree,
+    ref []TreeSlot tree_slots,
+    ref []TreeWork tree_work,
+    ref []Point64 clean_a,
+    ref []Point64 clean_b,
+    // the Z lane (engine_z.dado): pools used only in the Z lane (`ZOn`), made only
+    // for it; `bound_z` is `bound_pts`' z run; `zfn` is upstream's `zCallback_` (called
+    // only when `has_zcb`), `default_z` its `DefaultZ`
+    ref []i64 vtx_z,
+    ref []VxId ae_bv,
+    ref []i64 op_z,
+    ref []i64 inode_z,
+    ref []i64 bound_z,
+    bool has_zcb,
+    ZFn zfn,
+    i64 default_z,
+)
+
+// ── accessors ───────────────────────────────────────────────────────────────
+//
+// `vx(E, v).pt` reads; `vx(E, v)^.pt = p` writes (a call's result is a value, and its
+// dereference is the place).
+//
+// **Why these five subscripts are `#no_bounds`.** An id is in range by construction:
+// every id stored anywhere is either 0 (each pool's null slot, which exists from
+// `engine_init` on) or was handed out by its own pool as the pool's length minus one
+// at the moment the record was appended (`new_active`, `new_out_pt`, `new_out_rec`,
+// `add_paths`' block, `pop_local_minima`); no pool passes `ID_LIMIT` records
+// (`id_room`), so that length minus one always fits the i32; pools never shrink; records
+// are zeroed when made; and no code does arithmetic on an id. So the check could never
+// fire, and
+// it was 22% of the engine's instructions on the finding's grid union (measured with
+// callgrind). Every other subscript in the engine stays checked.
+
+private ^Vertex vx(^Engine E, VxId v):
+    return &E.vtx[#no_bounds i32(v)]
+
+private ^Active ae(^Engine E, AeId a):
+    return &E.ae_pool[#no_bounds i32(a)]
+
+private ^OutPt opt(^Engine E, OpId o):
+    return &E.ops[#no_bounds i32(o)]
+
+private ^OutRec orc(^Engine E, OrId r):
+    return &E.outrecs[#no_bounds i32(r)]
+
+private ^LocalMinima lmin(^Engine E, i32 i):
+    return &E.minima[#no_bounds i]
+
+// ── making and unmaking an engine ───────────────────────────────────────────
+
+// An empty engine in the ambient allocator (the caller's scratch). Each pool holds
+// its null slot 0. Answers false when out of memory.
+private bool engine_init(^Engine E, $ZL lane):
+    if ZL == ZOn:
+        return engine_init_zon(E, ZOn(0))
+    return engine_init_plain(E, Plain(0))
+
+// engine_init at Plain (generated from the template `engine_init`)
+private bool engine_init_plain(^Engine E, Plain lane):
+    E.cliptype = ClipType.NoClip
+    E.fillrule = FillRule.EvenOdd
+    E.preserve_collinear = true
+    E.reverse_solution = false
+    E.has_open_paths = false
+    E.succeeded = true
+    E.using_polytree = false
+    E.oom = false
+    E.small_tri_open = false
+    E.bot_y = 0
+    E.actives = NO_AE
+    E.sel = NO_AE
+    E.cur_locmin = 0
+    E.vtx = #make([]Vertex, 1)
+    E.minima = #make([]LocalMinima, 0)
+    E.ae_pool = #make([]Active, 1)
+    E.scanlines = #make([]i64, 0)
+    E.n_scan = 0
+    E.inodes = #make([]IntersectNode, 0)
+    E.n_inodes = 0
+    E.horz_segs = #make([]HorzSegment, 0)
+    E.n_hsegs = 0
+    E.horz_joins = #make([]HorzJoin, 0)
+    E.outrecs = #make([]OutRec, 1)
+    E.ops = #make([]OutPt, 1)
+    E.split_nodes = #make([]SplitNode, 1)
+    E.bound_pts = #make([]Point64, 0)
+    E.tree = #make([]TreeNode, 0)
+    E.sort_keys = #make([]SortKey, 0)
+    E.tree_slots = #make([]TreeSlot, 0)
+    E.tree_work = #make([]TreeWork, 0)
+    E.clean_a = #make([]Point64, 0)
+    E.clean_b = #make([]Point64, 0)
+    // the Z lane's pools: the Z copy's only (slot 0 of each id pool is the null record's)
+    E.has_zcb = false
+    E.default_z = 0
+    engine_clear(E)
+    return E.vtx != nil && E.minima != nil && E.ae_pool != nil && E.scanlines != nil && E.inodes != nil && E.horz_segs != nil && E.horz_joins != nil && E.outrecs != nil && E.ops != nil && E.split_nodes != nil && E.bound_pts != nil && E.tree != nil && E.sort_keys != nil && E.tree_slots != nil && E.tree_work != nil && E.clean_a != nil && E.clean_b != nil
+
+// engine_init at ZOn (generated from the template `engine_init`)
+private bool engine_init_zon(^Engine E, ZOn lane):
+    E.cliptype = ClipType.NoClip
+    E.fillrule = FillRule.EvenOdd
+    E.preserve_collinear = true
+    E.reverse_solution = false
+    E.has_open_paths = false
+    E.succeeded = true
+    E.using_polytree = false
+    E.oom = false
+    E.small_tri_open = false
+    E.bot_y = 0
+    E.actives = NO_AE
+    E.sel = NO_AE
+    E.cur_locmin = 0
+    E.vtx = #make([]Vertex, 1)
+    E.minima = #make([]LocalMinima, 0)
+    E.ae_pool = #make([]Active, 1)
+    E.scanlines = #make([]i64, 0)
+    E.n_scan = 0
+    E.inodes = #make([]IntersectNode, 0)
+    E.n_inodes = 0
+    E.horz_segs = #make([]HorzSegment, 0)
+    E.n_hsegs = 0
+    E.horz_joins = #make([]HorzJoin, 0)
+    E.outrecs = #make([]OutRec, 1)
+    E.ops = #make([]OutPt, 1)
+    E.split_nodes = #make([]SplitNode, 1)
+    E.bound_pts = #make([]Point64, 0)
+    E.tree = #make([]TreeNode, 0)
+    E.sort_keys = #make([]SortKey, 0)
+    E.tree_slots = #make([]TreeSlot, 0)
+    E.tree_work = #make([]TreeWork, 0)
+    E.clean_a = #make([]Point64, 0)
+    E.clean_b = #make([]Point64, 0)
+    // the Z lane's pools: the Z copy's only (slot 0 of each id pool is the null record's)
+    E.vtx_z = #make([]i64, 1)
+    E.op_z = #make([]i64, 1)
+    E.inode_z = #make([]i64, 0)
+    E.bound_z = #make([]i64, 0)
+    E.ae_bv = #make([]VxId, 0)
+    if E.vtx_z == nil || E.op_z == nil || E.inode_z == nil || E.bound_z == nil || E.ae_bv == nil:
+        return false
+    E.has_zcb = false
+    E.default_z = 0
+    engine_clear(E)
+    return E.vtx != nil && E.minima != nil && E.ae_pool != nil && E.scanlines != nil && E.inodes != nil && E.horz_segs != nil && E.horz_joins != nil && E.outrecs != nil && E.ops != nil && E.split_nodes != nil && E.bound_pts != nil && E.tree != nil && E.sort_keys != nil && E.tree_slots != nil && E.tree_work != nil && E.clean_a != nil && E.clean_b != nil
+
+// `ClipperBase::CleanUp`: the solution's state is dropped and the input (vertices and
+// local minima) kept, so the engine can run again. Only counts are reset.
+private void engine_clean_up(^Engine E):
+    E.actives = NO_AE
+    E.sel = NO_AE
+    E.cur_locmin = 0
+    E.n_ae = 1
+    E.n_scan = 0
+    E.last_scan_queued = false
+    E.n_inodes = 0
+    E.n_hsegs = 0
+    E.n_hjoins = 0
+    E.n_outrecs = 1
+    E.n_ops = 1
+    E.n_split = 1
+    E.n_bound = 0
+    E.n_tree = 0
+    E.succeeded = !E.oom
+
+// `ClipperBase::Clear`: the input dropped too.
+private void engine_clear(^Engine E):
+    engine_clean_up(E)
+    E.n_vtx = 1
+    E.n_minima = 0
+    E.has_open_paths = false
+
+// Puts `v` at position `n` of the pool `r` and counts it: over a dead record when the
+// run's high-water length reaches past `n`, else appended (which calls the allocator
+// only past the capacity). `false` when out of memory. T binds nominally, one instance
+// per declared record: structurally, `SplitNode` and `TreeNode` are one shape, and the
+// instance made for one refuses the other's `ref` pool.
+private bool put(^ref []$T r, ^i64 n, T v) where #is_declared(T):
+    if n^ < #len(r^):
+        r^[#no_bounds n^] = v // just tested
+    else: r^ = #append(r^, v)
+    n^ += 1
+    return true
+
+// Makes `r` at least `n` long (zeroed records past its old length), without shrinking:
+// the allocator is called only when the run must grow.
+private bool ensure_len(^ref []$T r, i64 n):
+    if #len(r^) >= n:
+        return true
+    r^ = #resize(r^, n)
+    return true
+
+// **Ids are i32**. A pool may hold at most `ID_LIMIT` records, so that every
+// id it hands out, `#len − 1`, fits an i32 and the `#no_bounds` accessors above stay in
+// range; a record that would pass it is an allocation failure (`set_oom`), the same as a
+// refused `#append`. (A pool could otherwise hold more records than an i32 id can
+// name.)
+private const i64 ID_LIMIT = 2147483647
+
+// Whether a pool of `n` records may take one more.
+private bool id_room(i64 n):
+    return n < ID_LIMIT
+
+// Frees the engine's pools (only needed outside an arena).
+private void engine_free(^Engine E):
+    #delete(E.vtx)
+    #delete(E.minima)
+    #delete(E.ae_pool)
+    #delete(E.scanlines)
+    #delete(E.inodes)
+    #delete(E.horz_segs)
+    #delete(E.horz_joins)
+    #delete(E.outrecs)
+    #delete(E.ops)
+    #delete(E.split_nodes)
+    #delete(E.bound_pts)
+    #delete(E.tree)
+    #delete(E.sort_keys)
+    #delete(E.tree_slots)
+    #delete(E.tree_work)
+    #delete(E.clean_a)
+    #delete(E.clean_b)
+    #delete(E.bound_z)
+    #delete(E.ae_bv)
+    #delete(E.vtx_z)
+    #delete(E.op_z)
+    #delete(E.inode_z)
+
+// Records an allocation failure. The sweep stops at the next scanbeam (`succeeded` is
+// false), or sooner (after `do_intersections`), and the entry point answers
+// E_OUT_OF_MEMORY. Null ids handed out after a failure name slot 0, whose links are all
+// null, so no ring walk can run away. The rest of the current scanbeam does run on after
+// a failure, so any step there that relies on a complete list must check `oom` first
+// (`do_intersections`).
+private void set_oom(^Engine E):
+    E.oom = true
+    E.succeeded = false
+
+// ── input: vertices and local minima (upstream's AddPaths_) ─────────────────
+
+// `AddLocMin`: flags `v` as a local minimum and lists it, once.
+private void add_loc_min(^Engine E, VxId v, u8 polytype, bool is_open):
+    if vx(E, v).flags & VF_LOCAL_MIN != 0:
+        return
+    vx(E, v)^.flags = vx(E, v).flags | VF_LOCAL_MIN
+    LocalMinima lm = (v, polytype, is_open)
+    if !put(&E.minima, &E.n_minima, lm):
+        set_oom(E)
+
+// `AddPaths(paths, polytype, is_open)`: turns each path into a circular list of
+// vertices (duplicates skipped) and finds its local minima and maxima. Transcribed with
+// upstream's vertex block as a range of the pool: the block holds every input vertex of
+// the call, a path that turns out degenerate leaves its slots to the next path, and the
+// block's unused tail stays unused, exactly as upstream's `new Vertex[total]`.
+private void add_paths(^Engine E, Paths64 paths, u8 polytype, bool is_open):
+    Plain lane
+    []i64 no_z
+    add_paths_z(E, lane, paths, no_z, polytype, is_open)
+
+// `add_paths` with a z per input vertex (`zs[k]` is `paths.pts[k]`'s; an empty run is
+// all zeros). Upstream's vertex copies `pt` whole, so a vertex keeps its z; of a run of
+// equal points the first is kept, as upstream's duplicate skip keeps it.
+private void add_paths_z(^Engine E, $ZL lane, Paths64 paths, []i64 zs, u8 polytype, bool is_open):
+    if ZL == ZOn:
+        add_paths_z_zon(E, ZOn(0), paths, zs, polytype, is_open)
+    else:
+        add_paths_z_plain(E, Plain(0), paths, zs, polytype, is_open)
+
+// add_paths_z at Plain (generated from the template `add_paths_z`)
+private void add_paths_z_plain(^Engine E, Plain lane, Paths64 paths, []i64 zs, u8 polytype, bool is_open):
+    _ = #len(zs) > 0
+    if is_open:
+        E.has_open_paths = true
+    i64 total = #len(paths.pts)
+    if total == 0:
+        return
+    i64 base = E.n_vtx
+    // A path of n vertices has at most n / 2 local minima (plus one for an open path's
+    // end), so this bounds the call's minima; the list then never grows by copying.
+    if base + total > ID_LIMIT || !ensure_len(&E.vtx, base + total):
+        set_oom(E)
+        return
+    E.minima = #reserve(E.minima, E.n_minima + total / 2 + count(paths) + 1)
+    E.n_vtx = base + total
+    // Slot ids: the block's vertex k is id base + k.
+    i32 v = i32(base)
+    for pi in 0..<count(paths):
+        []Point64 p = path(paths, pi)
+        i32 v0 = v
+        i32 curr_v = v
+        i32 prev_v = 0
+        if #len(p) == 0:
+            continue
+        E.vtx[v].prev = NO_VX
+        i32 cnt = 0
+        _ = path_start(paths, pi)
+        for pt, j in p:
+            if prev_v != 0:
+                if E.vtx[prev_v].pt == pt:
+                    continue
+                E.vtx[prev_v].next = VxId(curr_v)
+            E.vtx[curr_v].prev = VxId(prev_v)
+            E.vtx[curr_v].pt = pt
+            E.vtx[curr_v].flags = 0
+            prev_v = curr_v
+            curr_v += 1
+            cnt += 1
+        if prev_v == 0 || E.vtx[prev_v].prev == NO_VX:
+            continue
+        if !is_open && E.vtx[prev_v].pt == E.vtx[v0].pt:
+            prev_v = i32(E.vtx[prev_v].prev)
+        E.vtx[prev_v].next = VxId(v0)
+        E.vtx[v0].prev = VxId(prev_v)
+        v = curr_v
+        if cnt < 2 || (cnt == 2 && !is_open):
+            continue
+
+        // now find and assign local minima
+        bool going_up = false
+        if is_open:
+            curr_v = i32(E.vtx[v0].next)
+            for curr_v != v0 && E.vtx[curr_v].pt.y == E.vtx[v0].pt.y:
+                curr_v = i32(E.vtx[curr_v].next)
+            going_up = E.vtx[curr_v].pt.y <= E.vtx[v0].pt.y
+            if going_up:
+                E.vtx[v0].flags = VF_OPEN_START
+                add_loc_min(E, VxId(v0), polytype, true)
+            else:
+                E.vtx[v0].flags = VF_OPEN_START | VF_LOCAL_MAX
+        else:
+            prev_v = i32(E.vtx[v0].prev)
+            for prev_v != v0 && E.vtx[prev_v].pt.y == E.vtx[v0].pt.y:
+                prev_v = i32(E.vtx[prev_v].prev)
+            if prev_v == v0:
+                continue // only open paths can be completely flat
+            going_up = E.vtx[prev_v].pt.y > E.vtx[v0].pt.y
+
+        bool going_up0 = going_up
+        prev_v = v0
+        curr_v = i32(E.vtx[v0].next)
+        for curr_v != v0:
+            if E.vtx[curr_v].pt.y > E.vtx[prev_v].pt.y && going_up:
+                E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_LOCAL_MAX
+                going_up = false
+            else if E.vtx[curr_v].pt.y < E.vtx[prev_v].pt.y && !going_up:
+                going_up = true
+                add_loc_min(E, VxId(prev_v), polytype, is_open)
+            prev_v = curr_v
+            curr_v = i32(E.vtx[curr_v].next)
+
+        if is_open:
+            E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_OPEN_END
+            if going_up:
+                E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_LOCAL_MAX
+            else:
+                add_loc_min(E, VxId(prev_v), polytype, is_open)
+        else if going_up != going_up0:
+            if going_up0:
+                add_loc_min(E, VxId(prev_v), polytype, false)
+            else:
+                E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_LOCAL_MAX
+
+// add_paths_z at ZOn (generated from the template `add_paths_z`)
+private void add_paths_z_zon(^Engine E, ZOn lane, Paths64 paths, []i64 zs, u8 polytype, bool is_open):
+    bool has_z = #len(zs) > 0
+    if is_open:
+        E.has_open_paths = true
+    i64 total = #len(paths.pts)
+    if total == 0:
+        return
+    i64 base = E.n_vtx
+    // A path of n vertices has at most n / 2 local minima (plus one for an open path's
+    // end), so this bounds the call's minima; the list then never grows by copying.
+    if base + total > ID_LIMIT || !ensure_len(&E.vtx, base + total):
+        set_oom(E)
+        return
+    E.minima = #reserve(E.minima, E.n_minima + total / 2 + count(paths) + 1)
+    E.n_vtx = base + total
+    if !ensure_len(&E.vtx_z, E.n_vtx):
+        set_oom(E)
+        return
+    // Slot ids: the block's vertex k is id base + k.
+    i32 v = i32(base)
+    for pi in 0..<count(paths):
+        []Point64 p = path(paths, pi)
+        i32 v0 = v
+        i32 curr_v = v
+        i32 prev_v = 0
+        if #len(p) == 0:
+            continue
+        E.vtx[v].prev = NO_VX
+        i32 cnt = 0
+        i64 k0 = path_start(paths, pi)
+        for pt, j in p:
+            if prev_v != 0:
+                if E.vtx[prev_v].pt == pt:
+                    continue
+                E.vtx[prev_v].next = VxId(curr_v)
+            E.vtx[curr_v].prev = VxId(prev_v)
+            E.vtx[curr_v].pt = pt
+            E.vtx_z[curr_v] = zs[k0 + j] if has_z else 0
+            E.vtx[curr_v].flags = 0
+            prev_v = curr_v
+            curr_v += 1
+            cnt += 1
+        if prev_v == 0 || E.vtx[prev_v].prev == NO_VX:
+            continue
+        if !is_open && E.vtx[prev_v].pt == E.vtx[v0].pt:
+            prev_v = i32(E.vtx[prev_v].prev)
+        E.vtx[prev_v].next = VxId(v0)
+        E.vtx[v0].prev = VxId(prev_v)
+        v = curr_v
+        if cnt < 2 || (cnt == 2 && !is_open):
+            continue
+
+        // now find and assign local minima
+        bool going_up = false
+        if is_open:
+            curr_v = i32(E.vtx[v0].next)
+            for curr_v != v0 && E.vtx[curr_v].pt.y == E.vtx[v0].pt.y:
+                curr_v = i32(E.vtx[curr_v].next)
+            going_up = E.vtx[curr_v].pt.y <= E.vtx[v0].pt.y
+            if going_up:
+                E.vtx[v0].flags = VF_OPEN_START
+                add_loc_min(E, VxId(v0), polytype, true)
+            else:
+                E.vtx[v0].flags = VF_OPEN_START | VF_LOCAL_MAX
+        else:
+            prev_v = i32(E.vtx[v0].prev)
+            for prev_v != v0 && E.vtx[prev_v].pt.y == E.vtx[v0].pt.y:
+                prev_v = i32(E.vtx[prev_v].prev)
+            if prev_v == v0:
+                continue // only open paths can be completely flat
+            going_up = E.vtx[prev_v].pt.y > E.vtx[v0].pt.y
+
+        bool going_up0 = going_up
+        prev_v = v0
+        curr_v = i32(E.vtx[v0].next)
+        for curr_v != v0:
+            if E.vtx[curr_v].pt.y > E.vtx[prev_v].pt.y && going_up:
+                E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_LOCAL_MAX
+                going_up = false
+            else if E.vtx[curr_v].pt.y < E.vtx[prev_v].pt.y && !going_up:
+                going_up = true
+                add_loc_min(E, VxId(prev_v), polytype, is_open)
+            prev_v = curr_v
+            curr_v = i32(E.vtx[curr_v].next)
+
+        if is_open:
+            E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_OPEN_END
+            if going_up:
+                E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_LOCAL_MAX
+            else:
+                add_loc_min(E, VxId(prev_v), polytype, is_open)
+        else if going_up != going_up0:
+            if going_up0:
+                add_loc_min(E, VxId(prev_v), polytype, false)
+            else:
+                E.vtx[prev_v].flags = E.vtx[prev_v].flags | VF_LOCAL_MAX
+
+// ── the scanline queue: a max-heap of y ─────────────────────────────────────
+//
+// Upstream's `std::priority_queue<int64_t>`: the **largest** y comes out first (the
+// sweep runs from the bottom of a y-down display to its top, i.e. toward smaller y).
+// Only values are stored, so any correct max-heap pops the same sequence.
+//
+// **Lists that shrink keep a count** (`n_scan`, `n_inodes`, `n_hsegs`): the run's
+// length is its high-water mark and is never cut back, because `#resize` always calls
+// the allocator (and sets the capacity to exactly what was asked), so shrinking a run
+// on every pop reallocated it, and copied it whenever it was not on top of the arena.
+
+// Puts `v` at position `n` of `r`, whose first `n` entries are in use: over the old
+// entry when there is one, else appended.
+private bool put_at_i64(^ref []i64 r, i64 n, i64 v):
+    if n < #len(r^):
+        r^[n] = v
+        return true
+    r^ = #append(r^, v)
+    return true
+
+// A y that is certainly queued already is not queued again: the queue then holds the same
+// set of values (upstream's holds duplicates), and `pop_scanline` drops every copy of the
+// y it pops, so the scanlines come out in the same sequence. Certainly queued: the heap's
+// top, or the y last inserted when nothing has been popped since (the sweep inserts both
+// ends' tops of a vertex's edges, often the same y, back to back).
+private void insert_scanline(^Engine E, i64 y):
+    if E.n_scan > 0 && (E.scanlines[0] == y || (E.last_scan_queued && E.last_scan == y)):
+        return
+    E.last_scan = y
+    E.last_scan_queued = true
+    if !put_at_i64(&E.scanlines, E.n_scan, y):
+        set_oom(E)
+        return
+    E.n_scan += 1
+    []i64 h = E.scanlines
+    i64 i = E.n_scan - 1
+    for i > 0:
+        i64 parent = (i - 1) / 2
+        if h[parent] >= y:
+            break
+        h[i] = h[parent]
+        i = parent
+    h[i] = y
+
+// Removes the heap's top: the last entry takes the root's place and sifts down along
+// the larger child. Only values are stored, so any correct max-heap pops the sequence
+// upstream's `priority_queue` does (no transcription of libstdc++'s heap is
+// needed here). Every subscript is below `n <= #len(h)`, so they are unchecked.
+private void heap_pop_top(^Engine E):
+    []i64 h = E.scanlines
+    i64 n = E.n_scan - 1
+    i64 value = h[n]
+    E.n_scan = n
+    if n == 0:
+        return
+    i64 hole = 0
+    i64 child = 1
+    for child < n:
+        if child + 1 < n && h[#no_bounds child] < h[#no_bounds child + 1]:
+            child += 1
+        if h[#no_bounds child] <= value:
+            break
+        h[#no_bounds hole] = h[#no_bounds child]
+        hole = child
+        child = 2 * hole + 1
+    h[#no_bounds hole] = value
+
+// `PopScanline`: the largest y queued, with its duplicates dropped; `ok` false when
+// the queue is empty.
+private (bool ok, i64 y) pop_scanline(^Engine E):
+    if E.n_scan == 0:
+        return (false, 0)
+    E.last_scan_queued = false
+    i64 y = E.scanlines[0]
+    heap_pop_top(E)
+    for E.n_scan > 0 && E.scanlines[0] == y:
+        heap_pop_top(E)
+    return (true, y)
+
+// `PopLocalMinima`: the next local minimum if it lies on scanline y.
+private (bool ok, i32 lm) pop_local_minima(^Engine E, i64 y):
+    if E.cur_locmin == E.n_minima || vx(E, E.minima[E.cur_locmin].vertex).pt.y != y:
+        return (false, 0)
+    i32 lm = i32(E.cur_locmin)
+    E.cur_locmin += 1
+    return (true, lm)
+
+// `Reset`: sorts the minima (stable: upstream's #594), queues their scanlines, and
+// reserves the actives pool for every bound they can start, so `^Active` stays valid.
+private void reset(^Engine E, $ZL lane):
+    if ZL == ZOn:
+        reset_zon(E, ZOn(0))
+    else:
+        reset_plain(E, Plain(0))
+
+// reset at Plain (generated from the template `reset`)
+private void reset_plain(^Engine E, Plain lane):
+    sort_local_minima(E)
+    i64 i = E.n_minima - 1
+    for i >= 0:
+        insert_scanline(E, vx(E, E.minima[i].vertex).pt.y)
+        i -= 1
+    E.cur_locmin = 0
+    E.actives = NO_AE
+    E.sel = NO_AE
+    E.succeeded = !E.oom
+    E.ae_pool = #reserve(E.ae_pool, 1 + 2 * E.n_minima)
+    // Room up front for what the sweep usually needs, so the pools rarely grow (each
+    // growth in an arena is a copy): output points about as many as input vertices,
+    // one record per bound pair, and a queued scanline per edge.
+    i64 nv = E.n_vtx
+    i64 nm = E.n_minima
+    // the Z copy: an active's bottom vertex by its id, for every id the reservation holds
+    E.ops = #reserve(E.ops, nv + nv / 2 + 16)
+    E.outrecs = #reserve(E.outrecs, 2 * nm + 16)
+    E.scanlines = #reserve(E.scanlines, nv + 16)
+
+// reset at ZOn (generated from the template `reset`)
+private void reset_zon(^Engine E, ZOn lane):
+    sort_local_minima(E)
+    i64 i = E.n_minima - 1
+    for i >= 0:
+        insert_scanline(E, vx(E, E.minima[i].vertex).pt.y)
+        i -= 1
+    E.cur_locmin = 0
+    E.actives = NO_AE
+    E.sel = NO_AE
+    E.succeeded = !E.oom
+    E.ae_pool = #reserve(E.ae_pool, 1 + 2 * E.n_minima)
+    // Room up front for what the sweep usually needs, so the pools rarely grow (each
+    // growth in an arena is a copy): output points about as many as input vertices,
+    // one record per bound pair, and a queued scanline per edge.
+    i64 nv = E.n_vtx
+    i64 nm = E.n_minima
+    // the Z copy: an active's bottom vertex by its id, for every id the reservation holds
+    if !ensure_len(&E.ae_bv, 1 + 2 * E.n_minima):
+        set_oom(E)
+    E.op_z = #reserve(E.op_z, nv + nv / 2 + 16)
+    E.ops = #reserve(E.ops, nv + nv / 2 + 16)
+    E.outrecs = #reserve(E.outrecs, 2 * nm + 16)
+    E.scanlines = #reserve(E.scanlines, nv + 16)

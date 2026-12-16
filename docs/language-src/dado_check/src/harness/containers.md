@@ -5,7 +5,7 @@
 //@ the seam **as a copy, for the call**, element by element — a slice's
 //@ copy lent, its writes copied back (below) — and an element
 //@ crosses as it would alone: into a script's `[]int` a Dado program passes a
-//@ slice, a `ref([]T)` or an array of integers, and a Dado function a script
+//@ slice, a `ref []T` or an array of integers, and a Dado function a script
 //@ calls with a `[]int` may take it as a `[]i32`, each element wrapping as a
 //@ lone `int` would. A **fixed array crosses as the same type**: a Dado
 //@ array, `[4]f32`, and a declared shape whose slots share one type, like
@@ -29,8 +29,10 @@
 //@ The glue reads a script's array by each element's tag and never converts
 //@ one kind into another: an element of the wrong kind raises, naming the
 //@ function, the parameter and where the element is (`at [2][0]`). A `[]T`
-//@ answered to Dado is a create verb's: a `ref([]T)` on the ambient allocator,
-//@ its strings `ref([]char8)`, each Dado's to end with `#delete`.
+//@ answered to Dado is a create verb's: a `ref []T` on the ambient allocator,
+//@ its strings new runs at the width the receiving type gives them
+//@ (`ref []ref []char16`), `ref []char8` where nothing does, each Dado's to
+//@ end with `#delete`.
 //@
 //@ A run or a construction that crosses a container is a run like any
 //@ other: it enters its engine before it builds a single argument, so on an
@@ -53,9 +55,9 @@
 //@ written in place. A lent array keeps its length, as a Dado `[]T`
 //@ parameter does: a script that grows or shrinks one fails the run with
 //@ `script.TYPE`, naming the argument, and nothing of it comes back — grow
-//@ a copy. New text comes back where the lender owns it: a `ref([]char8)`
+//@ a copy. New text comes back where the lender owns it: a `ref []char8`
 //@ element takes the script's new string on its own allocator, but a
-//@ `string8` is a view and takes none, and a script writing one fails the
+//@ `[]const char8` is a view and takes none, and a script writing one fails the
 //@ run with `script.TYPE`. One storage passed for two parameters is one
 //@ array on the other side: `held.f(xs, xs)` hands the script one array,
 //@ and a script's `f(a, a)` hands Dado one slice, when both parameters are

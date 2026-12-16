@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.9 -->
+<!-- dadoc 1.0.0-rc.10.3 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:fmt
 
@@ -7,7 +7,7 @@ with the trivia beside it.
 
 ## Declarations
 
-198 declarations, 126 public.
+199 declarations, 127 public.
 
 * `void suite_as(^F u, i64 policy, u32 he, u32 b)`
 * `void block(^F u, u32 b)`
@@ -27,7 +27,7 @@ with the trivia beside it.
 * `const u8 L_ENUM = 2`
 * `const u8 L_FENUM = 3`
 * `const u8 L_TYPE = 4`
-* `void format(string8 src, ^syntax.Tokens t, ^syntax.Ast a, ^const Style s, ^ref []char8 out)` — Formats `src` (parsed as `t` and `a`) under `s` into `out`.
+* `void format([]const char8 src, ^syntax.Tokens t, ^syntax.Ast a, ^const Style s, ^ref []char8 out)` — Formats `src` (parsed as `t` and `a`) under `s` into `out`.
 * `void const_decl(^F u, u32 n)`
 * `void c_body_attr(^F u, u32 n)`
 * `void param(^F u, u32 p, bool default)`
@@ -39,27 +39,27 @@ with the trivia beside it.
 * `type Mark`
 * `type F`
 * `i64 F.k(^self, i64 key)`
-* `string8 F.text(^self, u32 tok)`
+* `[]const char8 F.text(^self, u32 tok)`
 * `u32 F.tend(^self, u32 tok)`
 * `[]u32 F.kids(^self, u32 n)`
 * `u8 F.tag(^self, u32 n)`
-* `void F.put(^self, string8 s)`
+* `void F.put(^self, []const char8 s)`
 * `void F.ch(^self, char8 c)`
 * `void F.tok(^self, u32 t)`
 * `void F.sp_tok(^self, u32 t)`
 * `void F.tok_sp(^self, u32 t)`
 * `void F.num(^self, u32 v)`
-* `bool F.ends(^self, string8 s)`
+* `bool F.ends(^self, []const char8 s)`
 * `void F.pop(^self)`
 * `void F.end_line(^self)`
 * `void F.spaces(^self, i64 n)`
 * `void F.comma(^self)`
 * `void F.colon(^self)`
 * `void F.decl_eq(^self)`
-* `void F.infix(^self, string8 op)`
+* `void F.infix(^self, []const char8 op)`
 * `void F.infix_tok(^self, u32 t)`
 * `void F.span(^self, u32 lo, u32 hi)`
-* `void F.infix_word(^self, string8 w)`
+* `void F.infix_word(^self, []const char8 w)`
 * `i64 F.inside(^self, char8 b)`
 * `void F.opens(^self, char8 b, bool empty)`
 * `void F.closes(^self, char8 b, bool empty)`
@@ -69,7 +69,7 @@ with the trivia beside it.
 * `u32 F.tv_lo(^self, i64 i)`
 * `u32 F.tv_hi(^self, i64 i)`
 * `bool F.is_comment(^self, i64 i)`
-* `string8 F.tv_text(^self, i64 i)` — A comment's text, trailing blanks trimmed.
+* `[]const char8 F.tv_text(^self, i64 i)` — A comment's text, trailing blanks trimmed.
 * `bool F.same_line(^self, u32 x, u32 y)`
 * `i64 F.take_before(^self, u32 before)` — Claims the trivia before `before`; answers where the claim began.
 * `bool F.pending_comment_before(^self, u32 before)`
@@ -79,6 +79,7 @@ with the trivia beside it.
 * `u32 F.past_blanks(^self, u32 at)`
 * `u32 F.code_at(^self, u32 at)` — The first byte of code at or after `at`.
 * `void F.blanks(^self, i64 n)`
+* `i64 F.blank_lines(^self, i64 i)` — How many blank lines a run of blank trivia is.
 * `void F.place(^self, i64 from, i64 to, bool air)`
 * `void F.leading(^self, u32 before)`
 * `void F.leading_tight(^self, u32 before)`
@@ -94,12 +95,12 @@ with the trivia beside it.
 * `void F.as_written(^self, u32 start, u32 end)` — `text` (the author's lines, src[start..<end]) moved to this column.
 * `bool F.fuses_at(^self, i64 at)`
 * `void F.mend(^self)`
-* `i32 format_text(string8 path, string8 src, ^const Style s, ^ref []char8 out, ^ref []char8 err)` — `dadoc --format`'s contract: 0 and the text in `out`; 1 when `src` does not…
+* `i32 format_text([]const char8 path, []const char8 src, ^const Style s, ^ref []char8 out, ^ref []char8 err)` — `dadoc --format`'s contract: 0 and the text in `out`; 1 when `src` does not…
 * `const u8 FIT = 0`
 * `const u8 FOLD = 1`
 * `const u8 EXPLODE = 2`
 * `const u8 AS_WRITTEN = 3`
-* `const [30]string8 KEYS = ("budget", "align_members", "align_comments", "align_enum_values", "blank_before_item", "blank_before_foreign_item", "blank_after_package", "blank_after_imports", "blank_before_comment", "blank_after_when", "blank_before_block", "blank_after_block", "blank_run_cap", "blank_between_one_line_items", "space_around_binary", "space_around_assign", "space_around_decl_eq", "space_after_comma", "space_after_colon", "space_before_comment", "space_inside_parens", "space_inside_brackets", "space_inside_braces", "fold_suite", "fold_function_body", "fold_member_list", "fold_enum_body", "fold_foreign_type", "fold_params", "fold_statement")` — Numbers, by key: KEYS[i] is n[i]; the fold keys hold FIT, FOLD, ...
+* `const [30][]const char8 KEYS = ("budget", "align_members", "align_comments", "align_enum_values", "blank_before_item", "blank_before_foreign_item", "blank_after_package", "blank_after_imports", "blank_before_comment", "blank_after_when", "blank_before_block", "blank_after_block", "blank_run_cap", "blank_between_one_line_items", "space_around_binary", "space_around_assign", "space_around_decl_eq", "space_after_comma", "space_after_colon", "space_before_comment", "space_inside_parens", "space_inside_brackets", "space_inside_braces", "fold_suite", "fold_function_body", "fold_member_list", "fold_enum_body", "fold_foreign_type", "fold_params", "fold_statement")` — Numbers, by key: KEYS[i] is n[i]; the fold keys hold FIT, FOLD, ...
 * `const [30]u8 DEFAULTS = (80, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, FIT, EXPLODE, EXPLODE, EXPLODE, EXPLODE, FIT, FIT)`
 * `const i64 BUDGET = 0`
 * `const i64 ALIGN_MEMBERS = 1`
@@ -133,5 +134,5 @@ with the trivia beside it.
 * `const i64 F_STATEMENT = 29`
 * `type Style`
 * `Style defaults()`
-* `Style read_style(string8 text, ^ref []char8 why)` — Reads a `.dadofmt`; a bad line sets `line` and `why`.
-* `Style style_for(string8 path, ^ref []char8 where, ^ref []char8 why)` — The style found from the directory of `path` upward (Style::found_from);…
+* `Style read_style([]const char8 text, ^ref []char8 why)` — Reads a `.dadofmt`; a bad line sets `line` and `why`.
+* `Style style_for([]const char8 path, ^ref []char8 where, ^ref []char8 why)` — The style found from the directory of `path` upward (Style::found_from);…

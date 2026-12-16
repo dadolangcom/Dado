@@ -18,9 +18,10 @@
 //@ is written through, so it is a place and not `[]const T` (`ERR0606`).
 //@ The elements are moved as they are, by memory, so the source's element
 //@ type is the destination's (`ERR0618`): a copy converts nothing, and a
-//@ conversion is a loop you write. Text and maps are refused (`ERR0619`):
-//@ a string is immutable and shares its bytes, and a map's entries have
-//@ no positions. **The two runs may overlap**, as `memmove`'s may, so
+//@ conversion is a loop you write. Text is a run like any other, so a
+//@ writable `[]char8` takes a copy of text at its width; a map and a
+//@ `cstring` are refused (`ERR0619`): a map's entries have no positions,
+//@ and a `cstring` has no length. **The two runs may overlap**, as `memmove`'s may, so
 //@ `xs[1..<n] = xs[0..<n - 1]` shifts a run up by one.
 //@
 //@ A copy writes into a block and never moves it, so a view of the

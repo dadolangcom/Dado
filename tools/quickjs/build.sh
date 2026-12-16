@@ -86,6 +86,9 @@ while [ $# -gt 0 ]; do
 done
 
 # --- the patch set, in order ---------------------------------------------------
+# One path a line, since the checkout's path may hold spaces.
+NL='
+'
 PLIST=
 if [ "$PATCHES" = all ]; then
   PLIST=$(ls "$HERE"/patches/[0-9][0-9][0-9][0-9]-*.patch 2>/dev/null | sort || true)
@@ -93,12 +96,12 @@ elif [ "$PATCHES" != none ]; then
   for n in $(echo "$PATCHES" | tr ',' ' '); do
     f=$(ls "$HERE"/patches/$n-*.patch 2>/dev/null | head -1)
     [ -n "$f" ] || { echo "build.sh: no patch $n" >&2; exit 2; }
-    PLIST="$PLIST $f"
+    PLIST="$PLIST$NL$f"
   done
-  PLIST=$(for f in $PLIST; do echo "$f"; done | sort)
+  PLIST=$(printf '%s\n' "$PLIST" | sed '/^$/d' | sort)
 fi
-PNAMES=$(for f in $PLIST; do basename "$f" .patch; done | tr '\n' ' ' | sed 's/ $//')
-PHASH=$( (echo "$commit"; for f in $PLIST; do cat "$f"; done) | sha256sum | cut -c1-12)
+PNAMES=$(printf '%s\n' "$PLIST" | sed '/^$/d' | while IFS= read -r f; do basename "$f" .patch; done | tr '\n' ' ' | sed 's/ $//')
+PHASH=$( (echo "$commit"; printf '%s\n' "$PLIST" | sed '/^$/d' | while IFS= read -r f; do cat "$f"; done) | sha256sum | cut -c1-12)
 
 # --- the toolchain key ---------------------------------------------------------
 # CC may be several words (`zig cc -target x86_64-windows-gnu`): the first is the
@@ -194,9 +197,11 @@ if [ ! -f "$TREE/.patched" ]; then
   rm -rf "$TREE.tmp"; mkdir -p "$CACHE/tree"
   git -C "$SRC" worktree prune
   cp -r "$SRC" "$TREE.tmp"
+  IFS=$NL; set -f
   for f in $PLIST; do
     git -C "$TREE.tmp" apply --whitespace=nowarn "$f" || { echo "build.sh: $f does not apply" >&2; exit 1; }
   done
+  IFS=' 	'"$NL"; set +f
   echo "$PNAMES" > "$TREE.tmp/.patched"
   rm -rf "$TREE"; mv "$TREE.tmp" "$TREE"
 fi

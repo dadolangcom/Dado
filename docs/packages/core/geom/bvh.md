@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.9 -->
-<!-- commit 0d36c1af4ae9 (dirty) -->
+<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:geom/bvh
 
 A static bounding volume hierarchy over 3D boxes: built once, queried for the nearest ray hit and
@@ -38,7 +38,7 @@ methods reach C or hold an address breaks the promise at the call that passes it
 21 declarations, 13 public.
 
 * `distinct enum i32 Error` — Why `build` or `overlapping` failed. The numbers are this package's, 1500 to 1599, apart from…
-* `string8 message(Error why)` — A sentence for this package's code, and one for any other value.
+* `[]const char8 message(Error why)` — A sentence for this package's code, and one for any other value.
 * `const i64 MAX_ITEMS = 1 << 30` — The most boxes `build` takes: node and item indices are i32, and a tree has 2n - 1 nodes.
 * `type Box: ([3]f32 lo, [3]f32 hi)` — An axis-aligned box: its lowest and its highest corner.
 * `type Node` — One node of the flat tree, with the box around everything under it.

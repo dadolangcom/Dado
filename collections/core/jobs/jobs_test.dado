@@ -76,7 +76,7 @@ void answer_job(^JobArgs a):
 
 // Submit ASKS jobs, wait for every handle, then drain: each ask answered once,
 // and correctly. The same code for either engine.
-private bool run_asks(^Scheduler s, string8 engine):
+private bool run_asks(^Scheduler s, []const char8 engine):
     bool ok = true
     [ASKS]SumData asks
     [ASKS]Handle hs
@@ -143,6 +143,187 @@ private i32 run_sum(^Scheduler s, i32 n):
     parallel_for(s, n, 64, sum_job, rawptr(&d))
     return #atomic_load(&total, #ACQUIRE)
 
+// ── every calling thread has its own seat ────────────────────────────────────
+//
+// Producer threads, and the main thread beside them, each call `parallel_for`
+// on one pool. Every chunk allocates from its scratch arena, writes, yields and
+// reads back, and marks its seat busy while it runs: two threads in one seat,
+// or one arena carved by two threads, shows up as a busy seat, a clobbered
+// run, or a ThreadSanitizer report under `--sanitize=thread`.
+
+private Scheduler g_multi
+
+// One worker, and every caller's seat but 0 held by hand: the callers take
+// turns for seat 0.
+private Scheduler g_full
+
+private [MAX_WORKERS]i32 g_seat_busy
+
+const i32 PRODUCERS = 3
+const i32 CALLERS = PRODUCERS + 1
+const i32 ROUNDS = 20
+const i32 PN = 600
+
+private type SeatCheck:
+    ^Scheduler s,
+    i32        producer,
+    ^i32       bad,
+    ^i64       covered,
+    u64        tid,
+    i32        seat,
+
+private type SeatCheckPtr: ^SeatCheck
+
+private i64 tag(i32 producer, i32 i):
+    return i64(producer) * 1000003 + i64(i)
+
+// Allocates a run for this chunk from the seat's arena, writes it, yields,
+// and reads it back.
+private i32 scratch_round_trip(^JobArgs a, ^Scheduler s, i32 producer):
+    i32 bad = 0
+    if a.scratch.data != rawptr(&s.warenas[a.worker]):
+        bad += 1
+    using a.scratch:
+        ref []i64 run = #make([]i64, i64(a.end - a.begin))
+        if run == nil:
+            return bad + 1
+        for i in a.begin..<a.end:
+            run[i64(i - a.begin)] = tag(producer, i)
+        threads.yield()
+        for i in a.begin..<a.end:
+            if run[i64(i - a.begin)] != tag(producer, i):
+                bad += 1
+    return bad
+
+void seat_job(^JobArgs a):
+    SeatCheck d = SeatCheckPtr(a.data)^
+    i32 bad = 0
+    if a.worker < 0 || a.worker >= MAX_WORKERS:
+        _ = #atomic_fetch_add(d.bad, 1, #RELAXED)
+        return
+    if #atomic_fetch_add(&g_seat_busy[a.worker], 1, #ACQ_REL) != 0:
+        bad += 1
+    bad += scratch_round_trip(a, d.s, d.producer)
+    _ = #atomic_fetch_add(&g_seat_busy[a.worker], -1, #ACQ_REL)
+    _ = #atomic_fetch_add(d.bad, bad, #RELAXED)
+    _ = #atomic_fetch_add(d.covered, i64(a.end - a.begin), #RELAXED)
+
+private type Producer:
+    ^Scheduler s,
+    i32        id,
+    i32        bad,
+    i64        covered,
+
+private type ProducerPtr: ^Producer
+
+private rawptr producer_main(rawptr arg):
+    ProducerPtr p = ProducerPtr(arg)
+    for r in 0..<ROUNDS:
+        SeatCheck d = (p.s, p.id, &p.bad, &p.covered, 0, 0)
+        parallel_for(p.s, PN, 7, seat_job, rawptr(&d))
+    return nil
+
+private bool run_producers(^Scheduler s, []const char8 what):
+    bool ok = true
+    [CALLERS]Producer ps
+    [PRODUCERS]threads.Thread ts
+    for i in 0..=PRODUCERS:
+        ps[i] = (s, i, 0, 0)
+    for i in 0..<PRODUCERS:
+        ts[i] = threads.spawn(producer_main, rawptr(&ps[i + 1]))
+        ok = #expect(ts[i] != nil, what, ": producer ", i + 1, " did not start") && ok
+    _ = producer_main(rawptr(&ps[0]))
+    for i in 0..<PRODUCERS:
+        if ts[i] != nil:
+            _ = threads.join(ts[i])
+    for i in 0..=PRODUCERS:
+        if i > 0 && ts[i - 1] == nil:
+            continue
+        i32 bad = #atomic_load(&ps[i].bad, #ACQUIRE)
+        i64 covered = #atomic_load(&ps[i].covered, #ACQUIRE)
+        ok = #expect(bad == 0, what, ": producer ", i, " saw ", bad, " shared seats or clobbered scratch") && ok
+        ok = #expect(covered == i64(ROUNDS) * i64(PN), what, ": producer ", i, " covered ", covered, " indices, want ", i64(ROUNDS) * i64(PN)) && ok
+    reset_scratch(s)
+    return ok
+
+// ── a parallel_for inside a job ──────────────────────────────────────────────
+//
+// Each outer chunk takes a run from its seat's arena, runs a nested
+// `parallel_for` on the same scheduler, and checks its run survived: nested
+// jobs allocate above it and nothing rewinds it. An inner chunk that runs on
+// the thread of the outer chunk that spawned it must be in that chunk's seat.
+
+const i32 OUTER_N = 24
+const i32 INNER_N = 300
+
+void inner_job(^JobArgs a):
+    SeatCheck d = SeatCheckPtr(a.data)^
+    i32 bad = scratch_round_trip(a, d.s, d.producer)
+    if threads.current_id() == d.tid && a.worker != d.seat:
+        bad += 1
+    _ = #atomic_fetch_add(d.bad, bad, #RELAXED)
+    _ = #atomic_fetch_add(d.covered, i64(a.end - a.begin), #RELAXED)
+
+void outer_job(^JobArgs a):
+    SeatCheck d = SeatCheckPtr(a.data)^
+    i32 bad = 0
+    using a.scratch:
+        ref []i64 mine = #make([]i64, 32)
+        if mine == nil:
+            bad += 1
+        else:
+            for k in 0..<32:
+                mine[k] = tag(a.begin, k)
+            SeatCheck inner = (d.s, a.begin + 1, d.bad, d.covered, threads.current_id(), a.worker)
+            parallel_for(d.s, INNER_N, 5, inner_job, rawptr(&inner))
+            for k in 0..<32:
+                if mine[k] != tag(a.begin, k):
+                    bad += 1
+    _ = #atomic_fetch_add(d.bad, bad, #RELAXED)
+
+private bool run_nested(^Scheduler s, []const char8 what):
+    i32 bad = 0
+    i64 covered = 0
+    SeatCheck d = (s, 0, &bad, &covered, 0, 0)
+    parallel_for(s, OUTER_N, 1, outer_job, rawptr(&d))
+    reset_scratch(s)
+    bool ok = #expect(#atomic_load(&bad, #ACQUIRE) == 0, what, ": ", bad, " clobbered runs or wrong seats in a nested parallel_for")
+    i64 got = #atomic_load(&covered, #ACQUIRE)
+    return #expect(got == i64(OUTER_N) * i64(INNER_N), what, ": nested chunks covered ", got, " indices, want ", i64(OUTER_N) * i64(INNER_N)) && ok
+
+// ── chunk counts near the top of i32 ─────────────────────────────────────────
+
+private type Span:
+    i32 chunks,
+    i64 covered,
+    i32 bad,
+    i32 n,
+
+private type SpanPtr: ^Span
+
+void span_job(^JobArgs a):
+    SpanPtr d = SpanPtr(a.data)
+    if a.begin < 0 || a.end <= a.begin || a.end > d.n:
+        _ = #atomic_fetch_add(&d.bad, 1, #RELAXED)
+    _ = #atomic_fetch_add(&d.chunks, 1, #RELAXED)
+    _ = #atomic_fetch_add(&d.covered, i64(a.end) - i64(a.begin), #RELAXED)
+
+private bool run_span(^Scheduler s, []const char8 what, i32 n, i32 grain, i32 want_chunks):
+    Span d = (0, 0, 0, n)
+    parallel_for(s, n, grain, span_job, rawptr(&d))
+    i32 chunks = #atomic_load(&d.chunks, #ACQUIRE)
+    i64 covered = #atomic_load(&d.covered, #ACQUIRE)
+    i32 bad = #atomic_load(&d.bad, #ACQUIRE)
+    return #expect(chunks == want_chunks && covered == i64(n) && bad == 0, what, ": n ", n, " grain ", grain, ": ", chunks, " chunks (want ", want_chunks, "), ", covered, " covered, ", bad, " bad ranges")
+
+private bool run_spans(^Scheduler s, []const char8 what):
+    const i32 TOP = 2147483647
+    bool ok = run_span(s, what, TOP, 1073741824, 2)
+    ok = run_span(s, what, TOP, TOP, 1) && ok
+    ok = run_span(s, what, TOP, 2147483000, 2) && ok
+    ok = run_span(s, what, TOP - 5, 715827882, 3) && ok
+    return ok
+
 i32 test():
     bool ok = true
     const i32 N = 50000
@@ -155,6 +336,9 @@ i32 test():
     i32 serial = run_sum(&g_sched, N)
     ok = #expect(serial == want, "serial sum ", serial, " want ", want) && ok
     ok = run_asks(&g_sched, "serial") && ok
+    ok = run_producers(&g_sched, "serial") && ok
+    ok = run_nested(&g_sched, "serial") && ok
+    ok = run_spans(&g_sched, "serial") && ok
     stop(&g_sched)
 
     // ── pooled engine ──
@@ -208,6 +392,22 @@ i32 test():
     stop(&g_other)
     stop(&g_other)
 
+    // ── producer threads, a nested parallel_for, wide spans ──
+    ok = #expect(start(&g_multi, 2), "multi-producer pool start") && ok
+    ok = run_producers(&g_multi, "two workers") && ok
+    ok = run_nested(&g_multi, "two workers") && ok
+    ok = run_spans(&g_multi, "two workers") && ok
+    stop(&g_multi)
+
+    ok = #expect(start(&g_full, 1), "one-seat pool start") && ok
+    for i in 2..<MAX_WORKERS:
+        g_full.seated[i] = 1
+    ok = run_producers(&g_full, "one caller seat") && ok
+    ok = run_nested(&g_full, "one caller seat") && ok
+    for i in 2..<MAX_WORKERS:
+        g_full.seated[i] = 0
+    stop(&g_full)
+
     // ââ the batch ring is claimed, not taken ââââââââââââââââââââââ
     //
     // `alloc_batch` used to store its count into `hnext % HCAP` unconditionally,
@@ -260,6 +460,30 @@ i32 test():
     // Put the ring back, so `stop` drains a scheduler in an ordinary state.
     for i in 0..<HCAP:
         g_sched.counters[i] = 0
+
+    // ── a stale handle is refused ──
+    //
+    // A handle's batch finishes and its slot is claimed again by a batch
+    // that never finishes (claimed by hand, nothing queued). Waiting on the
+    // old handle returns at once instead of waiting on the new batch; the
+    // new batch's handle differs from the old one though the slot is the same.
+    i32 stale_cell = 0
+    SumData stale_job = (&stale_cell, 9)
+    Handle old_h = submit(&g_sched, store_job, rawptr(&stale_job))
+    wait(&g_sched, old_h)
+    ok = #expect(#atomic_load(&stale_cell, #ACQUIRE) == 9, "the job behind the handle did not run") && ok
+    ok = #expect(i32(old_h) > 0, "a pooled handle was not positive: ", i32(old_h)) && ok
+    i32 old_slot = i32(old_h) & (HCAP - 1)
+    g_sched.hnext = old_slot
+    i32 again_slot = alloc_batch(&g_sched, 1)
+    ok = #expect(again_slot == old_slot, "the slot was not claimed again: ", again_slot, " for ", old_slot) && ok
+    i32 live = (g_sched.gens[again_slot] << SLOT_BITS) | again_slot
+    ok = #expect(live != i32(old_h), "the reused slot's handle is the stale one") && ok
+    wait(&g_sched, old_h)
+    // A value no `submit` answered (generation 0) is refused the same way.
+    wait(&g_sched, Handle(old_slot))
+    ok = #expect(#atomic_load(&g_sched.counters[again_slot], #ACQUIRE) == 1, "the live batch was disturbed") && ok
+    g_sched.counters[again_slot] = 0
 
     stop(&g_sched)
 

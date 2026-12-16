@@ -1,0 +1,173 @@
+package js_runtime
+
+// Timers and frames on the host's clock (SCRIPTING.md, "The event loop").
+// The host owns the loop and calls `frame(now)` once per frame; nothing in
+// the page waits or reads a real clock. Timers live in a binary heap ordered
+// by (due, seq); their callbacks stay in JavaScript (the prelude's map, by
+// timer id), so Dado holds no JS function across calls.
+//
+// Nesting (HTML timer initialisation steps): a timer made while timer
+// callback of level L runs has level L + 1; when L > 5, a timeout under 4 ms
+// becomes 4 ms. An interval's repeats go one level deeper each time.
+
+import "core:script"
+import "vendor:veneer/base"
+import "vendor:veneer/dom"
+import qjs "vendor:veneer/script/js/qjs"
+
+// The level past which nested timeouts are clamped, and the clamp.
+const i32 TIMER_NESTING_LIMIT = 5
+const f64 TIMER_CLAMP_MS = 4.0
+
+private bool before(Timer a, Timer b):
+    if a.due != b.due:
+        return a.due < b.due
+    return a.seq < b.seq
+
+private void heap_push(^JsRuntime r, Timer t):
+    r^.heap = #append(r^.heap, t)
+    i64 i = #len(r^.heap) - 1
+    for i > 0:
+        i64 up = (i - 1) / 2
+        if !before(r^.heap[i], r^.heap[up]):
+            break
+        Timer tmp = r^.heap[i]
+        r^.heap[i] = r^.heap[up]
+        r^.heap[up] = tmp
+        i = up
+
+private Timer heap_pop(^JsRuntime r):
+    Timer top = r^.heap[0]
+    i64 last = #len(r^.heap) - 1
+    r^.heap[0] = r^.heap[last]
+    #truncate(r^.heap, last)
+    i64 i = 0
+    i64 n = last
+    for:
+        i64 l = 2 * i + 1
+        i64 rr = l + 1
+        i64 m = i
+        if l < n && before(r^.heap[l], r^.heap[m]):
+            m = l
+        if rr < n && before(r^.heap[rr], r^.heap[m]):
+            m = rr
+        if m == i:
+            break
+        Timer tmp = r^.heap[i]
+        r^.heap[i] = r^.heap[m]
+        r^.heap[m] = tmp
+        i = m
+    return top
+
+private bool is_cancelled(^JsRuntime r, i64 id):
+    bool c = false
+    try c = r^.cancelled[id] else:
+        c = false
+    return c
+
+// The timeout a timer of nesting `level` gets for `ms` (≥ 0; clamped).
+private f64 clamp_timeout(f64 ms, i32 level):
+    f64 t = ms
+    if t != t || t < 0.0:
+        t = 0.0
+    if level > TIMER_NESTING_LIMIT && t < TIMER_CLAMP_MS:
+        t = TIMER_CLAMP_MS
+    return t
+
+// Schedules a timer at now + ms (clamped by nesting); answers its id.
+private i64 schedule(^JsRuntime r, f64 ms, bool repeat):
+    i32 level = r^.nesting
+    f64 t = clamp_timeout(ms, level)
+    i64 id = r^.next_timer
+    r^.next_timer += 1
+    r^.seq += 1
+    heap_push(r, Timer(r^.now + t, r^.seq, id, t if repeat else -1.0, level + 1))
+    return id
+
+// `host.setTimer(ms, repeat)`.
+private script.JSValue h_set_timer(^script.JSContext ctx, script.JSValue this_val, i32 argc, ^script.JSValue argv):
+    RtPtr r = rt_of(ctx)
+    f64 ms = qjs.to_f64(ctx, qjs.arg(argc, argv, 0))
+    bool repeat = qjs.to_bool(ctx, qjs.arg(argc, argv, 1))
+    return qjs.int_value(ctx, schedule(r, ms, repeat))
+
+// `host.clearTimer(id)`.
+private script.JSValue h_clear_timer(^script.JSContext ctx, script.JSValue this_val, i32 argc, ^script.JSValue argv):
+    RtPtr r = rt_of(ctx)
+    r^.cancelled[qjs.to_i64(ctx, qjs.arg(argc, argv, 0))] = true
+    return qjs.undefined()
+
+// When the runtime next needs a frame (script.Runtime.next_due): now with
+// frame callbacks or jobs waiting, else the earliest live timer's due time.
+f64 rt_next_due(^JsRuntime r, f64 now):
+    if !r^.ready:
+        return 1.0e300
+    if dom.current() != r^.doc_id:
+        _ = dom.select(r^.doc_id)
+    qjs.JS_UpdateStackTop(r^.rt)
+    if call_api_int(r, "rafCount") > 0 || qjs.JS_IsJobPending(r^.rt):
+        return now
+    f64 best = 1.0e300
+    for t in r^.heap:
+        if !is_cancelled(r, t.id) && t.due < best:
+            best = t.due
+    return best
+
+// Whether a timer is still scheduled.
+private bool timers_pending(^JsRuntime r):
+    for i in 0..<#len(r^.heap):
+        if !is_cancelled(r, r^.heap[i].id):
+            return true
+    return false
+
+// One host frame at `now` (ms): every timer due by then fires in (due,
+// scheduling) order, the clock reading its due time while it runs, each a
+// task followed by a microtask checkpoint; then the animation-frame callbacks
+// queued before this frame, each a task; answers whether a timer, a frame
+// callback or a job is still pending.
+bool rt_frame(^JsRuntime r, f64 now):
+    if !r^.ready:
+        return false
+    if dom.current() != r^.doc_id:
+        _ = dom.select(r^.doc_id)
+    qjs.JS_UpdateStackTop(r^.rt)
+    for #len(r^.heap) > 0 && r^.heap[0].due <= now:
+        Timer t = heap_pop(r)
+        if is_cancelled(r, t.id):
+            if t.interval < 0.0:
+                r^.cancelled[t.id] = false
+            continue
+        bool repeat = t.interval >= 0.0
+        if repeat:
+            f64 step = clamp_timeout(t.interval, t.nesting)
+            if step < 1.0:
+                step = 1.0
+            r^.seq += 1
+            heap_push(r, Timer(t.due + step, r^.seq, t.id, t.interval, t.nesting + 1))
+        if t.due > r^.now:
+            r^.now = t.due
+        dom.set_now(r^.now)
+        r^.nesting = t.nesting
+        task_begin(r, base.NO_SPAN)
+        script.JSValue arg = qjs.int_value(r^.ctx, t.id)
+        script.JSValue res = call_api(r, "fire", 1, &arg)
+        bool known = qjs.to_bool(r^.ctx, res)
+        qjs.JS_FreeValue(r^.ctx, res)
+        task_end(r)
+        r^.nesting = 0
+        if repeat && !known && !r^.task_dead:
+            r^.cancelled[t.id] = true
+    if now > r^.now:
+        r^.now = now
+    dom.set_now(r^.now)
+    i64 n = call_api_int(r, "rafBegin")
+    for i in 0..<n:
+        task_begin(r, base.NO_SPAN)
+        [2]script.JSValue args
+        args[0] = qjs.int_value(r^.ctx, i)
+        args[1] = qjs.JS_NewFloat64(r^.ctx, r^.now)
+        script.JSValue res = call_api(r, "rafRun", 2, &args[0])
+        qjs.JS_FreeValue(r^.ctx, res)
+        task_end(r)
+    i64 frames_left = call_api_int(r, "rafEnd")
+    return frames_left > 0 || timers_pending(r) || qjs.JS_IsJobPending(r^.rt)

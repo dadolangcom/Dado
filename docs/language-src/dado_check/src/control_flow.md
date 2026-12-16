@@ -19,8 +19,8 @@
 //@ flow/switch 31
 //@ **The `else` stays, and it is not where a member goes.** A `switch`
 //@ whose arms name members of one `enum` is told about every declared
-//@ member no arm names — a warning while writing and an error under
-//@ `--strict`, as an unread name is — so adding a member shows every
+//@ member no arm names — a lint, an error under `dado` check and build,
+//@ as an unread name is — so adding a member shows every
 //@ `switch` it reaches instead of routing it silently into the `else`.
 //@ The `else` is for a value that is no member at all — so over a failure
 //@ bound from an `E!` call, which is always a member, it may be left out

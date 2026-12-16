@@ -1,0 +1,560 @@
+@test
+// clipper.dado, the reusable engine:
+//
+//   * its solution is `boolean`'s (and `boolean_tree`'s) exactly, for every clip type,
+//     fill rule and option, including a second execute of the same paths with another
+//     clip type, and after `clipper_clear` with other paths;
+//   * it appends to the sets it is given (a tree's parents counted across the append);
+//   * **the steady state allocates nothing**: a Clipper made under a counting allocator,
+//     cleared, refilled and executed in each of many scratch frames (with the counting
+//     allocator also the ambient, so a stray `#default` allocation would count), makes no
+//     allocator call after the first frame, whichever of three inputs a frame clips;
+//   * in every ambient (heap, own arena, scratch, an arena drawn from the scratch) its
+//     output survives the scratch being overwritten, and a heap Clipper is freed whole
+//     (LSan);
+//   * a failed allocation fails the add, and every execute until `clipper_clear`;
+//   * the misuse guard: a call through a copy, made before or
+//     after the first use, fails with E_UNDEFINED and leaves the owner working; a copy's
+//     clear and destroy do nothing; a Clipper made in a scratch frame that has closed
+//     fails with E_UNDEFINED and its destroy does nothing (none of it touches freed
+//     memory under ASan).
+package clipper2
+
+import "core:mem"
+import "core:mem/arena"
+import "core:mem/libc"
+import "core:runtime"
+
+// ── inputs ──────────────────────────────────────────────────────────────────
+
+private ref []Point64 pts_of([]const char8 s):
+    ref []Point64 out = #make([]Point64, 0)
+    i64 i = 0
+    i64 n = #len(s)
+    for i < n:
+        for i < n && s[i] == ' ':
+            i += 1
+        if i >= n:
+            break
+        [2]i64 v = [0, 0]
+        for k in 0..<2:
+            bool neg = false
+            if s[i] == '-':
+                neg = true
+                i += 1
+            i64 x = 0
+            for i < n && s[i] >= '0' && s[i] <= '9':
+                x = x * 10 + i64(u8(s[i]) - u8('0'))
+                i += 1
+            v[k] = 0 - x if neg else x
+            if k == 0:
+                i += 1 // the comma
+        out = #append(out, (v[0], v[1]))
+    return out
+
+private Paths64 view_of([][]const char8 paths):
+    ref []Point64 all = #make([]Point64, 0)
+    ref []i64 ends = #make([]i64, 0)
+    for p in paths:
+        ref []Point64 q = pts_of(p)
+        for pt in q:
+            all = #append(all, pt)
+        ends = #append(ends, #len(all))
+    []Point64 a = all
+    []i64 e = ends
+    return (a, e)
+
+private ref [][]const char8 L(..[]const char8 xs):
+    ref [][]const char8 out = #make([][]const char8, 0)
+    for x in xs:
+        out = #append(out, x)
+    return out
+
+private Paths64 no_paths():
+    []Point64 a
+    []i64 e
+    return (a, e)
+
+// Two combs crossing: a solution far larger than its input.
+private Paths64 comb(bool across):
+    ref []Point64 pts = #make([]Point64, 0)
+    for i in 0..<30:
+        i64 a = i64(i) * 10
+        i64 b = 0 if i % 2 == 0 else 300
+        pts = #append(pts, (b, a) if across else (a, b))
+    pts = #append(pts, (0 - 10, 300) if across else (300, 0 - 10))
+    ref []i64 e = #make([]i64, 1)
+    e[0] = #len(pts)
+    []Point64 p = pts
+    []i64 q = e
+    return (p, q)
+
+// Three inputs of different sizes: (subjects, open subjects, clips).
+private (Paths64, Paths64, Paths64) input(i64 k):
+    if k == 0:
+        return (view_of(L("0,0 40,10 80,0 70,40 80,80 40,70 0,80 10,40", "30,30 50,30 50,50 30,50")), view_of(L("-10,45 110,45", "20,-5 20,90")), view_of(L("5,5 95,15 85,85 15,95", "60,20 100,20 100,25 90,25 90,60 60,60")))
+    if k == 1:
+        return (comb(false), view_of(L("-20,150 320,155")), comb(true))
+    return (view_of(L("0,0 100,0 100,100 0,100", "10,10 90,10 90,90 10,90", "20,20 80,20 80,80 20,80", "200,0 300,0 300,100 200,100")), view_of(L("-10,50 400,50")), view_of(L("50,-20 250,-20 250,120 50,120")))
+
+// ── text of a result ────────────────────────────────────────────────────────
+
+private void put_text(^ref []char8 out, []const char8 s):
+    for c in s:
+        out^ = #append(out^, c)
+
+private ref []char8 set_text($S s):
+    ref []char8 out = #format(#len(s[0]), "/", #len(s[1]), ":")
+    for i in 0..<s.count():
+        for q in s.paths().path(i):
+            ref []char8 one = #format(" ", q.x, ",", q.y)
+            put_text(&out, one)
+        put_text(&out, " |")
+    return out
+
+private ref []char8 nodes_text([]PolyNode nodes):
+    ref []char8 out = #make([]char8, 0)
+    for n in nodes:
+        ref []char8 one = #format(n.parent, n.is_hole, " ")
+        put_text(&out, one)
+    return out
+
+private bool same(ref []char8 a, ref []char8 b, []const char8 what, i64 k, u8 ct, u8 fr):
+    []const char8 x = a
+    []const char8 y = b
+    return #expect(x == y, what, " (input ", k, ", cliptype ", ct, ", fillrule ", fr, "):\n  got  ", x, "\n  want ", y)
+
+// ── the solution is boolean's ───────────────────────────────────────────────
+
+private bool test_equivalence():
+    bool ok = true
+    [4]ClipType cts = [ClipType.Intersection, ClipType.Union, ClipType.Difference, ClipType.Xor]
+    [4]FillRule frs = [FillRule.EvenOdd, FillRule.NonZero, FillRule.Positive, FillRule.Negative]
+    for k in 0..<3:
+        (Paths64 s, Paths64 o, Paths64 c) = input(k)
+        for pc in 0..<2:
+            for rs in 0..<2:
+                bool preserve = pc == 0
+                bool reverse = rs == 1
+                try Clipper cl = clipper_new(preserve, reverse) else code:
+                    return #expect(false, "clipper_new ", code)
+                try cl.add_subject(s) else code:
+                    return #expect(false, "add_subject ", code)
+                try cl.add_open_subject(o) else code:
+                    return #expect(false, "add_open_subject ", code)
+                try cl.add_clip(c) else code:
+                    return #expect(false, "add_clip ", code)
+                // every clip type and fill rule on the same paths, added once
+                for ct in cts:
+                    for fr in frs:
+                        try BooleanResult64 want = s.boolean(ct, fr, o, c, preserve, reverse) else code:
+                            return #expect(false, "boolean ", code)
+                        try PathSet64 closed = new_set(Point64, 0, 0) else code:
+                            return #expect(false, "new_set ", code)
+                        try PathSet64 open = new_set(Point64, 0, 0) else code:
+                            return #expect(false, "new_set ", code)
+                        try cl.execute_into(ct, fr, &closed, &open) else code:
+                            return #expect(false, "execute_into ", code)
+                        ok = same(set_text(closed), set_text(want.closed), "closed", k, u8(ct), u8(fr)) && ok
+                        ok = same(set_text(open), set_text(want.open), "open", k, u8(ct), u8(fr)) && ok
+                        try BooleanTree64 wt = s.boolean_tree(ct, fr, o, c, preserve, reverse) else code:
+                            return #expect(false, "boolean_tree ", code)
+                        try PathSet64 polys = new_set(Point64, 0, 0) else code:
+                            return #expect(false, "new_set ", code)
+                        PolyTree64 tree = (polys, #make([]PolyNode, 0))
+                        try PathSet64 topen = new_set(Point64, 0, 0) else code:
+                            return #expect(false, "new_set ", code)
+                        try cl.execute_tree_into(ct, fr, &tree, &topen) else code:
+                            return #expect(false, "execute_tree_into ", code)
+                        ok = same(set_text(tree.polys), set_text(wt.tree.polys), "tree polygons", k, u8(ct), u8(fr)) && ok
+                        ok = same(nodes_text(tree.nodes), nodes_text(wt.tree.nodes), "tree nodes", k, u8(ct), u8(fr)) && ok
+                        ok = same(set_text(topen), set_text(wt.open), "tree open", k, u8(ct), u8(fr)) && ok
+                // NoClip answers nothing
+                try PathSet64 none = new_set(Point64, 0, 0) else code:
+                    return #expect(false, "new_set ", code)
+                try PathSet64 none_open = new_set(Point64, 0, 0) else code:
+                    return #expect(false, "new_set ", code)
+                try cl.execute_into(ClipType.NoClip, FillRule.NonZero, &none, &none_open) else code:
+                    return #expect(false, "NoClip ", code)
+                ok = #expect(none.count() == 0 && none_open.count() == 0, "NoClip answered paths") && ok
+                cl.destroy()
+    return ok
+
+// `clipper_clear` drops the paths: the next ones clip as in a new Clipper.
+private bool test_clear():
+    bool ok = true
+    try Clipper cl = clipper_new() else code:
+        return #expect(false, "clipper_new ", code)
+    for round in 0..<2:
+        for k in 0..<3:
+            (Paths64 s, Paths64 o, Paths64 c) = input(k)
+            cl.clear()
+            try cl.add_subject(s) else code:
+                return #expect(false, "add ", code)
+            try cl.add_open_subject(o) else code:
+                return #expect(false, "add ", code)
+            try cl.add_clip(c) else code:
+                return #expect(false, "add ", code)
+            try BooleanResult64 want = s.boolean(ClipType.Xor, FillRule.NonZero, o, c) else code:
+                return #expect(false, "boolean ", code)
+            try PathSet64 closed = new_set(Point64, 0, 0) else code:
+                return #expect(false, "new_set ", code)
+            try PathSet64 open = new_set(Point64, 0, 0) else code:
+                return #expect(false, "new_set ", code)
+            try cl.execute_into(ClipType.Xor, FillRule.NonZero, &closed, &open) else code:
+                return #expect(false, "execute ", code)
+            ok = same(set_text(closed), set_text(want.closed), "after clear", k, u8(round), 0) && ok
+            ok = same(set_text(open), set_text(want.open), "open after clear", k, u8(round), 0) && ok
+    cl.destroy()
+    return ok
+
+// Appending: a set that holds a path keeps it; a tree's parents count across the append.
+private bool test_append():
+    bool ok = true
+    (Paths64 s, Paths64 _, Paths64 c) = input(2)
+    try Clipper cl = clipper_new() else code:
+        return #expect(false, "clipper_new ", code)
+    try cl.add_subject(s) else code:
+        return #expect(false, "add ", code)
+    try cl.add_clip(c) else code:
+        return #expect(false, "add ", code)
+    try BooleanTree64 want = s.boolean_tree(ClipType.Union, FillRule.EvenOdd, no_paths(), c) else code:
+        return #expect(false, "boolean_tree ", code)
+    try PathSet64 polys = new_set(Point64, 0, 0) else code:
+        return #expect(false, "new_set ", code)
+    PolyTree64 tree = (polys, #make([]PolyNode, 0))
+    try PathSet64 open = new_set(Point64, 0, 0) else code:
+        return #expect(false, "new_set ", code)
+    try cl.execute_tree_into(ClipType.Union, FillRule.EvenOdd, &tree, &open) else code:
+        return #expect(false, "execute ", code)
+    i64 n = #len(tree.nodes)
+    try cl.execute_tree_into(ClipType.Union, FillRule.EvenOdd, &tree, &open) else code:
+        return #expect(false, "execute again ", code)
+    ok = #expect(#len(tree.nodes) == 2 * n && n == #len(want.tree.nodes), "two runs appended ", #len(tree.nodes), " nodes") && ok
+    for i in 0..<n:
+        PolyNode a = tree.nodes[i]
+        PolyNode b = tree.nodes[n + i]
+        ok = #expect(a == want.tree.nodes[i] && b.is_hole == a.is_hole && b.parent == (a.parent + i32(n) if a.parent >= 0 else 0 - 1), "node ", i, " of the second run: ", b.parent, " for ", a.parent) && ok
+    ok = #expect(#len(tree.polys.pts) == 2 * #len(want.tree.polys.pts), "both runs' polygons") && ok
+    cl.destroy()
+    return ok
+
+// ── the steady state allocates nothing ──────────────────────────────────────
+
+private u64 g_calls
+
+private rawptr count_proc(rawptr data, mem.AllocatorMode mode, u64 nbytes, u64 align, rawptr old, u64 old_size):
+    g_calls = g_calls + 1
+    (rawptr(rawptr, mem.AllocatorMode, u64, u64, rawptr, u64) proc, rawptr data) inner = libc.allocator()
+    return inner.proc(inner.data, mode, nbytes, align, old, old_size)
+
+// Every request through count_proc.
+private type Counting using mem.Allocator:
+    u8 unused,
+    (rawptr(rawptr, mem.AllocatorMode, u64, u64, rawptr, u64) proc, rawptr data) data(self):
+        return (count_proc, nil)
+
+private Counting counting():
+    Counting c
+    return c
+
+private bool test_steady_state():
+    bool ok = true
+    g_calls = 0
+    try Clipper cl = clipper_new() using counting() else code:
+        return #expect(false, "clipper_new ", code)
+    u64 made = g_calls
+    ok = #expect(made > 0, "clipper_new allocated through something other than the ambient") && ok
+    ref []u64 per_frame = #make([]u64, 0)
+    for frame in 0..<60:
+        u64 calls = 0
+        // the frame's output lives in its own scratch frame; the Clipper's allocator is
+        // also the ambient during the calls, so any allocation the engine made from
+        // `#default` would be counted too
+        using runtime.enter_temp():
+            defer runtime.close_temp()
+            // the inputs are made in the scratch before the count starts
+            i64 k = frame % 3
+            (Paths64 s, Paths64 o, Paths64 c) = input(k)
+            ref []Point64 cp = #make([]Point64, 0, runtime.temp())
+            ref []i64 ce = #make([]i64, 0, runtime.temp())
+            ref []Point64 op = #make([]Point64, 0, runtime.temp())
+            ref []i64 oe = #make([]i64, 0, runtime.temp())
+            PathSet64 closed = (cp, ce)
+            PathSet64 open = (op, oe)
+            PolyTree64 tree = ((#make([]Point64, 0, runtime.temp()), #make([]i64, 0, runtime.temp())), #make([]PolyNode, 0, runtime.temp()))
+            u64 before = g_calls
+            bool ran = run_counted(&cl, s, o, c, &closed, &open, &tree) using counting()
+            calls = g_calls - before
+            ok = #expect(ran, "frame ", frame, ": a call failed") && ok
+            if frame >= 3:
+                ok = #expect(calls == 0, "frame ", frame, " (input ", k, ") made ", calls, " allocator calls; the steady state makes none") && ok
+            if frame < 3:
+                // the answer is still boolean's
+                try BooleanResult64 w1 = s.boolean(ClipType.Xor, FillRule.EvenOdd, o, c) else code:
+                    return #expect(false, "boolean ", code)
+                ok = #expect(#len(closed.pts) > #len(w1.closed.pts), "frame ", frame, ": no second solution appended") && ok
+        // outside the frame, so the run grows on the test's own allocator
+        per_frame = #append(per_frame, calls)
+    ok = #expect(per_frame[0] > 0, "the first frame allocated nothing: the pools did not grow through the Clipper's allocator") && ok
+    u64 total = g_calls
+    cl.destroy()
+    ok = #expect(g_calls > total, "destroy freed nothing through the Clipper's allocator") && ok
+    return ok
+
+private bool run_counted(^Clipper cl, Paths64 s, Paths64 o, Paths64 c, ^PathSet64 closed, ^PathSet64 open, ^PolyTree64 tree):
+    cl.clear()
+    try cl.add_subject(s) else:
+        return false
+    try cl.add_open_subject(o) else:
+        return false
+    try cl.add_clip(c) else:
+        return false
+    try cl.execute_into(ClipType.Xor, FillRule.EvenOdd, closed, open) else:
+        return false
+    try cl.execute_into(ClipType.Intersection, FillRule.NonZero, closed, open) else:
+        return false
+    try cl.execute_tree_into(ClipType.Union, FillRule.NonZero, tree, open) else:
+        return false
+    return true
+
+// ── ambients ────────────────────────────────────────────────────────────────
+
+// Writes over the scratch: many small runs and a large one, in a frame of their own.
+private void scribble():
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        for _ in 0..<200:
+            ref []i64 junk = #make([]i64, 37)
+            for &j in junk:
+                j^ = 0 - 12345
+        ref []i64 big = #make([]i64, 100000)
+        for &j in big:
+            j^ = 0 - 7
+
+// The Clipper and its output in the current ambient; the scratch overwritten before the
+// output is read.
+private ref []char8 in_ambient(bool destroy_after):
+    (Paths64 s, Paths64 o, Paths64 c) = input(1)
+    ref []char8 text = #make([]char8, 0, #heap)
+    try Clipper cl = clipper_new() else:
+        put_text(&text, "clipper_new failed")
+        return text
+    try PathSet64 closed = new_set(Point64, 0, 0) else:
+        put_text(&text, "new_set failed")
+        return text
+    try PathSet64 open = new_set(Point64, 0, 0) else:
+        put_text(&text, "new_set failed")
+        return text
+    try cl.add_subject(s) else:
+        put_text(&text, "add failed")
+        return text
+    try cl.add_open_subject(o) else:
+        put_text(&text, "add failed")
+        return text
+    try cl.add_clip(c) else:
+        put_text(&text, "add failed")
+        return text
+    try cl.execute_into(ClipType.Xor, FillRule.EvenOdd, &closed, &open) else:
+        put_text(&text, "execute failed")
+        return text
+    // and polytree output, after a clear, into a tree made in the ambient
+    cl.clear()
+    try cl.add_subject(s) else:
+        put_text(&text, "add failed")
+        return text
+    try cl.add_clip(c) else:
+        put_text(&text, "add failed")
+        return text
+    try PathSet64 polys = new_set(Point64, 0, 0) else:
+        put_text(&text, "new_set failed")
+        return text
+    PolyTree64 tree = (polys, #make([]PolyNode, 0))
+    try cl.execute_tree_into(ClipType.Union, FillRule.NonZero, &tree, &open) else:
+        put_text(&text, "execute_tree failed")
+        return text
+    scribble()
+    ref []char8 t1 = set_text(closed) using libc.allocator()
+    ref []char8 t2 = set_text(open) using libc.allocator()
+    ref []char8 t3 = set_text(tree.polys) using libc.allocator()
+    ref []char8 t4 = nodes_text(tree.nodes) using libc.allocator()
+    put_text(&text, t1)
+    put_text(&text, t2)
+    put_text(&text, t3)
+    put_text(&text, t4)
+    #delete(t1)
+    #delete(t2)
+    #delete(t3)
+    #delete(t4)
+    if destroy_after:
+        cl.destroy()
+        closed.destroy()
+        open.destroy()
+        tree.destroy()
+    return text
+
+private bool test_ambients():
+    bool ok = true
+    ref []char8 heap = in_ambient(true) using libc.allocator()
+    []const char8 want = heap
+    ok = #expect(#len(want) > 1000, "the heap answer is too small to test: ", want) && ok
+    // own arena, 256-byte first block
+    arena.Arena own = arena.sized(libc.allocator(), 256)
+    ref []char8 a1 = in_ambient(false) using arena.allocator(&own)
+    arena.destroy(&own)
+    []const char8 g1 = a1
+    ok = #expect(g1 == want, "own-arena differs") && ok
+    // the scratch itself
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        ref []char8 a2 = in_ambient(false)
+        []const char8 g2 = a2
+        ok = #expect(g2 == want, "scratch differs") && ok
+    // an arena drawn from the scratch
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        arena.Arena tmp = arena.sized(runtime.temp(), 256)
+        ref []char8 a3 = in_ambient(false) using arena.allocator(&tmp)
+        []const char8 g3 = a3
+        ok = #expect(g3 == want, "tmp-arena differs") && ok
+    return ok
+
+// ── out of memory ───────────────────────────────────────────────────────────
+
+private bool g_refuse
+
+private rawptr refusing_proc(rawptr data, mem.AllocatorMode mode, u64 nbytes, u64 align, rawptr old, u64 old_size):
+    if g_refuse && (mode == mem.AllocatorMode.Alloc || mode == mem.AllocatorMode.Resize):
+        return nil
+    (rawptr(rawptr, mem.AllocatorMode, u64, u64, rawptr, u64) proc, rawptr data) inner = libc.allocator()
+    return inner.proc(inner.data, mode, nbytes, align, old, old_size)
+
+// Every request through refusing_proc.
+private type Refusing using mem.Allocator:
+    u8 unused,
+    (rawptr(rawptr, mem.AllocatorMode, u64, u64, rawptr, u64) proc, rawptr data) data(self):
+        return (refusing_proc, nil)
+
+// A Clipper whose pools cannot be made fails with E_OUT_OF_MEMORY. (A pool that was made
+// and then cannot grow stops the program, as any growth does.) With memory, the same
+// allocator makes one that adds and executes.
+private bool test_out_of_memory():
+    bool ok = true
+    Refusing refusing
+    g_refuse = true
+    i32 got = 0
+    Clipper starved
+    try starved = clipper_new() using refusing else code:
+        got = code
+    if got == 0:
+        starved.destroy()
+    ok = #expect(got == E_OUT_OF_MEMORY, "a clipper with no memory answered ", got) && ok
+    g_refuse = false
+    try Clipper cl = clipper_new() using refusing else code:
+        return #expect(false, "clipper_new ", code)
+    (Paths64 s, Paths64 _, Paths64 _) = input(1)
+    try cl.add_subject(s) else code:
+        return #expect(false, "add_subject ", code)
+    try PathSet64 cl_closed = new_set(Point64, 0, 0) using libc.allocator() else code:
+        return #expect(false, "new_set ", code)
+    try PathSet64 cl_open = new_set(Point64, 0, 0) using libc.allocator() else code:
+        return #expect(false, "new_set ", code)
+    try cl.execute_into(ClipType.Union, FillRule.NonZero, &cl_closed, &cl_open) else code:
+        return #expect(false, "execute_into ", code)
+    ok = #expect(cl_closed.count() > 0, "no solution") && ok
+    cl_closed.destroy()
+    cl_open.destroy()
+    cl.destroy()
+    return ok
+
+private [4]Point64 g_sq_a = [(0, 0), (100, 0), (100, 100), (0, 100)]
+private [4]Point64 g_sq_b = [(50, 50), (150, 50), (150, 150), (50, 150)]
+private [2]i64 g_sq_e = [4, 4]
+
+private Paths64 guard_sq(bool second):
+    []Point64 p = g_sq_b[:] if second else g_sq_a[:]
+    []i64 e = g_sq_e[..<1]
+    return (p, e)
+
+// One execute of a Clipper holding both squares: 0, or the code it failed with.
+private i32 guard_union(^Clipper c):
+    try PathSet64 closed = new_set(Point64, 0, 0) else code:
+        return code
+    try PathSet64 open = new_set(Point64, 0, 0) else code:
+        return code
+    try c.execute_into(ClipType.Union, FillRule.NonZero, &closed, &open) else code:
+        return code
+    return 0 if closed.count() == 1 else 0 - 1
+
+// A Clipper made inside a scratch frame of this function's own, which closes on return.
+private Clipper made_in_frame():
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        try Clipper c = clipper_new() else:
+            Clipper none
+            return none
+        try c.add_subject(guard_sq(false)) else:
+            return c
+        return c
+    Clipper none
+    return none
+
+private bool test_misuse_guard():
+    bool ok = true
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        // a copy made after the first use
+        try Clipper c = clipper_new() else code:
+            return #expect(false, "clipper_new ", code)
+        try c.add_subject(guard_sq(false)) else code:
+            return #expect(false, "add ", code)
+        Clipper copy = c
+        bool refused = false
+        try copy.add_clip(guard_sq(true)) else code:
+            refused = code == E_UNDEFINED
+        ok = #expect(refused, "a call through a copy: E_UNDEFINED") && ok
+        ok = #expect(guard_union(&copy) == E_UNDEFINED, "an execute through a copy: E_UNDEFINED") && ok
+        copy.clear()
+        copy.destroy()
+        try c.add_clip(guard_sq(true)) else code:
+            return #expect(false, "the owner, after its copy's clear and destroy: ", code)
+        ok = #expect(guard_union(&c) == 0, "the owner still works") && ok
+        c.destroy()
+        // a copy made before any use: the first value used owns it
+        try Clipper d = clipper_new() else code:
+            return #expect(false, "clipper_new ", code)
+        Clipper early = d
+        try early.add_subject(guard_sq(false)) else code:
+            return #expect(false, "the first value used: ", code)
+        refused = false
+        try d.add_subject(guard_sq(true)) else code:
+            refused = code == E_UNDEFINED
+        ok = #expect(refused, "the other copy, after the first was used: E_UNDEFINED") && ok
+        early.destroy()
+    // made in a scratch frame that has closed
+    Clipper dead = made_in_frame()
+    bool dead_refused = false
+    try dead.add_clip(guard_sq(true)) else code:
+        dead_refused = code == E_UNDEFINED
+    ok = #expect(dead_refused, "a Clipper past its scratch frame: E_UNDEFINED") && ok
+    ok = #expect(guard_union(&dead) == E_UNDEFINED, "its execute: E_UNDEFINED") && ok
+    dead.clear()
+    dead.destroy()
+    return ok
+
+i32 test():
+    bool ready = runtime.init_scratch()
+    if !ready:
+        return 2
+    defer runtime.destroy_scratch()
+    bool ok = true
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        ok = test_equivalence() && ok
+        ok = test_clear() && ok
+        ok = test_append() && ok
+    ok = test_steady_state() && ok
+    ok = test_ambients() && ok
+    ok = test_out_of_memory() && ok
+    ok = test_misuse_guard() && ok
+    return 0 if ok else 1

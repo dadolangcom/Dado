@@ -1,0 +1,181 @@
+package layout
+
+// The entry point: the initial containing block, overflow propagation to
+// the viewport, box generation, layout of the root, absolute coordinates.
+
+import "vendor:veneer/base"
+import "vendor:veneer/text"
+import "vendor:veneer/diag"
+import "vendor:veneer/styletree"
+import "vendor:veneer/css/computed"
+import "vendor:veneer/textcache"
+
+// Lays out a styled document in a viewport of size `viewport` (the initial
+// containing block, CSS 2.1 §10.1, at scroll position 0). Fonts, metrics and
+// shaped glyphs come from text system `ts` (the painter must draw with the
+// same one). Every fragment rect of the answer is
+// absolute. Problems (features in the subset not implemented yet) go to `diags`.
+// `src` supplies the dynamic state of form controls (nil: every control shows
+// its attribute defaults; FORMS.md, controls.dado). `cache` (optional)
+// remembers shaped runs across layouts: it must belong to `ts` (textcache).
+Layout layout_document(^styletree.Tree t, ^computed.StyleStore ss, ^text.TextSystem ts, base.Size viewport, ^diag.List diags, ^ControlSourceRef src = nil, ^textcache.Cache cache = nil):
+    Ctx c
+    c.tree = t
+    c.ss = ss
+    c.ts = ts
+    c.cache = cache
+    c.diags = diags
+    c.viewport = viewport
+    c.out.root_box = -1
+    c.out.root_fragment = -1
+    c.out.root_node = t^.root
+    c.out.body_node = -1
+    c.out.overflow_node = -1
+    c.out.popup = -1
+    c.out.icb = base.Rect(0.0, 0.0, viewport.w, viewport.h)
+    c.line_marker = -1
+    propagate_overflow(&c)
+    c.out.anon_base = i32(#len(ss^.styles))
+    generate_boxes(&c)
+    c.out.anon_end = i32(#len(ss^.styles))
+    if c.out.root_box >= 0:
+        BlockResult r = layout_block(&c, c.out.root_box, viewport.w, viewport.h, -1, -1.0, 0)
+        // The root's margins do not collapse (CSS 2.1 §8.3.1).
+        place(&c, r, r.margin_left, r.margin_top)
+        c.out.root_fragment = r.frag
+    // Boxes whose containing block is the initial containing block or the viewport.
+    flush_positioned(&c, -1, -1)
+    apply_sticky(&c)
+    absolutize(&c)
+    record_statics(&c)
+    build_controls(&c, src)
+    measure_scrollers(&c)
+    compute_ink(&c.out, c.ss)
+    keep_records(&c)
+    c.out.anon_store = store_mark(ss)
+    #delete(c.run.glyphs)
+    return c.out
+
+// Overflow 3 §3.3: the root's overflow goes to the viewport; when it is
+// visible on both axes and the root is `<html>` with a `<body>` child whose
+// display is not none, the body's goes instead. The element it came from
+// then uses `visible` itself. On the viewport, visible means auto and clip
+// means hidden.
+void propagate_overflow(^Ctx c):
+    c.out.viewport_overflow_x = computed.Overflow.Auto
+    c.out.viewport_overflow_y = computed.Overflow.Auto
+    i32 r = c.tree.root
+    if r < 0:
+        return
+    i32 ch = c.tree.nodes[r].first_child
+    for ch >= 0:
+        styletree.Node n = c.tree.nodes[ch]
+        if n.kind == styletree.NodeKind.Element && (n.flags & styletree.FLAG_BODY) != 0:
+            computed.ComputedStyle bs = st(c, n.style)
+            if bs.box.display.box != computed.DisplayBox.None:
+                c.out.body_node = ch
+                break
+        ch = n.next_sibling
+    computed.ComputedStyle rs = st(c, c.tree.nodes[r].style)
+    if rs.box.display.box == computed.DisplayBox.None:
+        return
+    i32 from = -1
+    if rs.box.overflow_x != computed.Overflow.Visible || rs.box.overflow_y != computed.Overflow.Visible:
+        from = r
+    else if c.out.body_node >= 0 && is_html(c, r):
+        computed.ComputedStyle bs = st(c, c.tree.nodes[c.out.body_node].style)
+        if bs.box.overflow_x != computed.Overflow.Visible || bs.box.overflow_y != computed.Overflow.Visible:
+            from = c.out.body_node
+    if from < 0:
+        return
+    computed.ComputedStyle fs = st(c, c.tree.nodes[from].style)
+    c.out.viewport_overflow_x = viewport_value(fs.box.overflow_x)
+    c.out.viewport_overflow_y = viewport_value(fs.box.overflow_y)
+    c.out.overflow_node = from
+
+private bool is_html(^Ctx c, i32 node):
+    []const char8 tag = styletree.tag_of(c.tree, node)
+    return #len(tag) == 0 || tag == "html"
+
+private computed.Overflow viewport_value(computed.Overflow o):
+    if o == computed.Overflow.Visible:
+        return computed.Overflow.Auto
+    if o == computed.Overflow.Clip:
+        return computed.Overflow.Hidden
+    return o
+
+// Makes every rect absolute (fragments are created after the fragment their
+// rect is relative to, so one pass in order does it), computes clip rects
+// and the document bounds.
+void absolutize(^Ctx c):
+    bool any = false
+    for i in 0..<#len(c.out.fragments):
+        BoxFragment f = c.out.fragments[i]
+        if f.container >= 0:
+            base.Rect o = c.out.fragments[f.container].rect
+            f.rect.x += o.x
+            f.rect.y += o.y
+        if f.first_baseline != NO_BASELINE:
+            f.first_baseline += f.rect.y
+        if f.last_baseline != NO_BASELINE:
+            f.last_baseline += f.rect.y
+        if (f.flags & FRAG_CLIPS) != 0:
+            f.clip = clip_rect(c, f)
+        c.out.fragments[i] = f
+        if any:
+            c.out.bounds = union_rect(c.out.bounds, f.rect)
+        else:
+            c.out.bounds = f.rect
+            any = true
+    for i in 0..<#len(c.out.lines):
+        base.Rect o = c.out.fragments[c.out.lines[i].parent].rect
+        c.out.lines[i].rect.x += o.x
+        c.out.lines[i].rect.y += o.y
+        c.out.lines[i].baseline += o.y
+    for i in 0..<#len(c.out.texts):
+        base.Rect o = c.out.fragments[c.out.texts[i].container].rect
+        c.out.texts[i].origin.x += o.x
+        c.out.texts[i].origin.y += o.y
+    for i in 0..<#len(c.out.markers):
+        base.Rect o = c.out.fragments[c.out.markers[i].parent].rect
+        c.out.markers[i].rect.x += o.x
+        c.out.markers[i].rect.y += o.y
+
+private base.Rect union_rect(base.Rect a, base.Rect b):
+    f32 x0 = minf(a.x, b.x)
+    f32 y0 = minf(a.y, b.y)
+    f32 x1 = maxf(a.x + a.w, b.x + b.w)
+    f32 y1 = maxf(a.y + a.h, b.y + b.h)
+    return base.Rect(x0, y0, x1 - x0, y1 - y0)
+
+// Overflow 3 §3.1 / §3.2: hidden, scroll and auto clip to the padding box;
+// clip clips to the overflow-clip-margin box (a visual box grown by the
+// margin). An axis that does not clip is unbounded.
+private base.Rect clip_rect(^Ctx c, BoxFragment f):
+    Box b = c.out.boxes[f.box]
+    computed.ComputedStyle s = st(c, b.style)
+    base.Rect pb = base.inset(f.rect, f.border)
+    f32 big = computed.LARGE_PX
+    f32 x0 = -big
+    f32 x1 = big
+    f32 y0 = -big
+    f32 y1 = big
+    if s.box.overflow_x != computed.Overflow.Visible:
+        base.Rect r = clip_box(f, pb, s.box.overflow_x, s.box.overflow_clip_margin)
+        x0 = r.x
+        x1 = r.x + r.w
+    if s.box.overflow_y != computed.Overflow.Visible:
+        base.Rect r = clip_box(f, pb, s.box.overflow_y, s.box.overflow_clip_margin)
+        y0 = r.y
+        y1 = r.y + r.h
+    return base.Rect(x0, y0, x1 - x0, y1 - y0)
+
+private base.Rect clip_box(BoxFragment f, base.Rect pb, computed.Overflow o, computed.ClipMargin m):
+    if o != computed.Overflow.Clip:
+        return pb
+    base.Rect r = pb
+    if m.box == computed.VisualBox.BorderBox:
+        r = f.rect
+    else if m.box == computed.VisualBox.ContentBox:
+        r = base.inset(pb, f.padding)
+    return base.outset(r, base.Edges(m.px, m.px, m.px, m.px))

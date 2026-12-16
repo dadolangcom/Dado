@@ -1,0 +1,385 @@
+// push_transform / pop_transform (backend.Backend).
+//
+// A pure translation moves the view: what is drawn inside is drawn as
+// before, at shifted coordinates (exact, no extra pass). Anything else is
+// drawn into a layer render texture in its local space — the part of
+// `bounds` the current clip can show, at the parent's scale times the
+// matrix's largest stretch (quantised to eighth octaves, so glyph and mask
+// caches see few scales while a scale animates; capped by the frame size)
+// — then composited over the parent target as one bilinear-filtered
+// textured quad mapped by the matrix, clipped in software to the parent's
+// clip (every clip, at every level, is an axis-aligned rect of its own
+// target, so clipping stays exact under rotation and skew). A singular
+// matrix, or nothing visible, pushes an empty clip: what is drawn inside is
+// discarded.
+//
+// Kept layers: an animated transform (push_transform with a `key`) renders
+// its whole `bounds` (not only what the clip shows) into a render texture
+// of its own, kept with the `serial` it was drawn for; while later frames
+// ask for the same key, serial, bounds and scale, push_transform answers
+// false (the caller draws nothing) and pop_transform composites the kept
+// texture with the new matrix — a spinner costs one textured quad a frame.
+// Kept layers unused for KEEP_FRAMES frames are released (frame_open), all
+// of them on a resize.
+package raylib_backend
+
+import "core:math"
+import "vendor:raylib"
+import "vendor:veneer/base"
+
+private foreign "raylib.h":
+    void veneer_rl_tex_tri(#c.uint tex, f32 x0, f32 y0, f32 u0, f32 v0, f32 x1, f32 y1, f32 u1, f32 v1, f32 x2, f32 y2, f32 u2, f32 v2)
+
+private @c_body("""
+    extern void rlSetTexture(unsigned int id);
+    extern void rlBegin(int mode);
+    extern void rlEnd(void);
+    extern void rlColor4ub(unsigned char r, unsigned char g, unsigned char b, unsigned char a);
+    extern void rlTexCoord2f(float x, float y);
+    extern void rlVertex2f(float x, float y);
+    __attribute__((unused)) static inline void veneer_rl_tex_tri(unsigned int tex, float x0, float y0, float u0, float v0, float x1, float y1, float u1, float v1, float x2, float y2, float u2, float v2) {
+        rlSetTexture(tex);
+        rlBegin(0x0004);
+        rlColor4ub(255, 255, 255, 255);
+        rlTexCoord2f(u0, v0); rlVertex2f(x0, y0);
+        rlTexCoord2f(u1, v1); rlVertex2f(x1, y1);
+        rlTexCoord2f(u2, v2); rlVertex2f(x2, y2);
+        rlEnd();
+        rlSetTexture(0);
+    }
+    """) i32 g_veneer_rl_tex = 0
+
+// Frames a kept layer survives unused, and the most kept at once.
+const u32 KEEP_FRAMES = 120
+const i32 KEEP_MAX = 32
+
+// A kept transform layer: its texture (used size `rw` × `rh` px), the
+// content's local origin and scale, the bounds and serial it was drawn for.
+type TCache:
+    u64 key
+    i64 serial
+    raylib.RenderTexture2D rt
+    bool has_rt
+    i32 tw
+    i32 th
+    f32 ox
+    f32 oy
+    f32 ls
+    base.Rect bounds
+    f32 rw
+    f32 rh
+    u32 used
+    bool valid
+
+// Releases every kept layer.
+void tcache_clear(^RaylibBackend b):
+    for c in b.tcache:
+        if c.has_rt:
+            raylib.UnloadRenderTexture(c.rt)
+    #truncate(b.tcache, 0)
+
+// Releases kept layers unused for KEEP_FRAMES frames (between frames).
+private void tcache_age(^RaylibBackend b):
+    for i in 0..<#len(b.tcache):
+        ^TCache c = &b.tcache[i]
+        if c^.has_rt && c^.valid && b.frame_no - c^.used > KEEP_FRAMES:
+            raylib.UnloadRenderTexture(c^.rt)
+            c^.has_rt = false
+            c^.valid = false
+            c^.key = 0
+
+// One open push_transform.
+type TLevel:
+    // Drawn into a layer render texture (index in `layers` of its marker), else a view move.
+    bool layer
+    i32 layer_index
+    i32 rt
+    // The parent's view, and the clip stack's depth before the level.
+    f32 px
+    f32 py
+    f32 ps
+    i32 clip_base
+    // The matrix (parent CSS px) and the layer's used size in pixels.
+    base.Affine m
+    f32 rw
+    f32 rh
+    // A kept layer (index in `tcache`, -1: none).
+    i32 cache
+
+// A textured, convex polygon vertex (target px, texture uv).
+type TexVert:
+    f32 x
+    f32 y
+    f32 u
+    f32 v
+
+void transforms_reset(^RaylibBackend b):
+    tcache_age(b)
+    #truncate(b.tlevels, 0)
+    b.view_x = 0.0
+    b.view_y = 0.0
+    b.view_scale = 0.0
+
+private f32 quantise_scale(f32 s):
+    if s <= 0.0:
+        return 1.0
+    f64 l = math.log_2(f64(s))
+    f64 q = math.nearest(l * 8.0) / 8.0
+    return f32(math.two_to(q))
+
+// The kept-layer slot for `key` (a free or new one when it has none).
+private i32 tcache_slot(^RaylibBackend b, u64 key):
+    i32 free = -1
+    for i in 0..<i32(#len(b.tcache)):
+        if b.tcache[i].key == key:
+            return i
+        if b.tcache[i].key == 0 && free < 0:
+            free = i
+    if free >= 0:
+        return free
+    if i32(#len(b.tcache)) >= KEEP_MAX:
+        return -1
+    TCache c
+    using #heap:
+        b.tcache = #append(b.tcache, c)
+    return i32(#len(b.tcache)) - 1
+
+// push_transform for an animated transform (see the file comment): false
+// when the kept layer is reused; -1 when it cannot be kept (too big, too
+// many): the caller falls back to an ordinary layer.
+private i32 cached_push(^RaylibBackend b, base.Affine m, base.Rect bounds, u64 key, i64 serial, ^TLevel lv):
+    if base.is_empty(bounds) || !base.invertible(m):
+        return -1
+    f32 s = device_scale(b)
+    f32 ls = quantise_scale(s * base.max_scale(m))
+    f32 pad = 1.0 / ls
+    i32 rw = i32(math.up(f64(bounds.w * ls))) + 2
+    i32 rh = i32(math.up(f64(bounds.h * ls))) + 2
+    if rw > b.width || rh > b.height || rw <= 0 || rh <= 0:
+        return -1
+    i32 ci = tcache_slot(b, key)
+    if ci < 0:
+        return -1
+    ^TCache c = &b.tcache[ci]
+    bool hit = c^.valid && c^.key == key && c^.serial == serial && c^.ls == ls && c^.bounds == bounds
+    lv^.layer = true
+    lv^.cache = ci
+    lv^.rw = f32(rw)
+    lv^.rh = f32(rh)
+    c^.used = b.frame_no
+    using #heap:
+        lv^.layer_index = i32(#len(b.layers))
+        b.layers = #append(b.layers, Layer(ci, 1.0, true))
+        b.tlevels = #append(b.tlevels, lv^)
+    if hit:
+        // Nothing is drawn until the pop: the view and clips stay.
+        return 0
+    if !c^.has_rt || c^.tw < rw || c^.th < rh:
+        if c^.has_rt:
+            raylib.UnloadRenderTexture(c^.rt)
+        i32 tw = rw if rw > 64 else 64
+        i32 th = rh if rh > 64 else 64
+        c^.rt = raylib.LoadRenderTexture(tw, th)
+        raylib.SetTextureFilter(c^.rt.texture, raylib.texture_filter.BILINEAR)
+        c^.has_rt = true
+        c^.tw = tw
+        c^.th = th
+    c^.key = key
+    c^.serial = serial
+    c^.ls = ls
+    c^.bounds = bounds
+    c^.ox = bounds.x - pad
+    c^.oy = bounds.y - pad
+    c^.rw = f32(rw)
+    c^.rh = f32(rh)
+    c^.valid = true
+    if b.opt.clip == ClipMode.Scissor:
+        raylib.EndScissorMode()
+    raylib.EndTextureMode()
+    raylib.BeginTextureMode(c^.rt)
+    raylib.ClearBackground(raylib.Color(0, 0, 0, 0))
+    using #heap:
+        b.clips = #append(b.clips, base.Rect(0.0, 0.0, f32(rw), f32(rh)))
+    b.view_x = c^.ox
+    b.view_y = c^.oy
+    b.view_scale = ls
+    begin_state(b)
+    return 1
+
+bool transform_push(^RaylibBackend b, base.Affine m, base.Rect bounds, u64 key, i64 serial):
+    TLevel lv
+    lv.px = b.view_x
+    lv.py = b.view_y
+    lv.ps = b.view_scale
+    lv.clip_base = i32(#len(b.clips))
+    lv.m = m
+    lv.rt = -1
+    lv.layer_index = -1
+    lv.cache = -1
+    f32 s = device_scale(b)
+    if !b.in_frame:
+        using #heap:
+            b.tlevels = #append(b.tlevels, lv)
+        return true
+    if key != 0 && serial != 0:
+        i32 k = cached_push(b, m, bounds, key, serial, &lv)
+        if k >= 0:
+            return k == 1
+    if base.is_translation(m):
+        // local p is parent p + t: target px ((p + t) - view) · s.
+        b.view_x = b.view_x - m.e
+        b.view_y = b.view_y - m.f
+        b.view_scale = s
+        using #heap:
+            b.tlevels = #append(b.tlevels, lv)
+        return true
+    // What the parent's clip can show, in local space.
+    base.Rect ct = clip_top(b)
+    base.Rect parent_css = base.Rect(ct.x / s + b.view_x, ct.y / s + b.view_y, ct.w / s, ct.h / s)
+    base.Rect region = base.Rect(0.0, 0.0, 0.0, 0.0)
+    if base.invertible(m) && !base.is_empty(parent_css):
+        region = base.bounds(base.invert(m), parent_css)
+        if !base.is_empty(bounds):
+            region = base.intersect(bounds, region)
+    if base.is_empty(region):
+        // Nothing can show: everything until the pop is clipped away.
+        using #heap:
+            b.tlevels = #append(b.tlevels, lv)
+            b.clips = #append(b.clips, base.Rect(0.0, 0.0, 0.0, 0.0))
+        apply_scissor(b)
+        return false
+    f32 ls = quantise_scale(s * base.max_scale(m))
+    f32 fw = f32(b.width - 2)
+    f32 fh = f32(b.height - 2)
+    if region.w * ls > fw:
+        ls = fw / region.w
+    if region.h * ls > fh:
+        ls = fh / region.h
+    if ls <= 0.0:
+        ls = 1.0
+    f32 pad = 1.0 / ls
+    f32 ox = region.x - pad
+    f32 oy = region.y - pad
+    f32 rw = f32(math.up(f64(region.w * ls))) + 2.0
+    f32 rh = f32(math.up(f64(region.h * ls))) + 2.0
+    if rw > f32(b.width):
+        rw = f32(b.width)
+    if rh > f32(b.height):
+        rh = f32(b.height)
+    i32 rt = acquire_rt(b)
+    raylib.SetTextureFilter(b.rts[rt].texture, raylib.texture_filter.BILINEAR)
+    if b.opt.clip == ClipMode.Scissor:
+        raylib.EndScissorMode()
+    raylib.EndTextureMode()
+    raylib.BeginTextureMode(b.rts[rt])
+    raylib.ClearBackground(raylib.Color(0, 0, 0, 0))
+    lv.layer = true
+    lv.rt = rt
+    lv.rw = rw
+    lv.rh = rh
+    using #heap:
+        lv.layer_index = i32(#len(b.layers))
+        b.layers = #append(b.layers, Layer(rt, 1.0, false))
+        b.tlevels = #append(b.tlevels, lv)
+        b.clips = #append(b.clips, base.Rect(0.0, 0.0, rw, rh))
+    b.view_x = ox
+    b.view_y = oy
+    b.view_scale = ls
+    begin_state(b)
+    return true
+
+// Clips the polygon in `vs` against one edge of an axis-aligned rect
+// (`axis` 0: x, 1: y; keep coordinates ≥ v when `ge`), interpolating uvs.
+private ref []TexVert clip_tex(ref []TexVert vs, i32 axis, f32 v, bool ge):
+    ref []TexVert out
+    i64 n = #len(vs)
+    for i in 0..<n:
+        TexVert p = vs[i]
+        TexVert q = vs[(i + 1) % n]
+        f32 pc = p.x if axis == 0 else p.y
+        f32 qc = q.x if axis == 0 else q.y
+        bool pin = pc >= v if ge else pc <= v
+        bool qin = qc >= v if ge else qc <= v
+        if pin:
+            out = #append(out, p)
+        if pin != qin:
+            f32 t = (v - pc) / (qc - pc)
+            out = #append(out, TexVert(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.u + (q.u - p.u) * t, p.v + (q.v - p.v) * t))
+    #delete(vs)
+    return out
+
+void transform_pop(^RaylibBackend b):
+    i64 n = #len(b.tlevels)
+    if n == 0:
+        return
+    TLevel lv = b.tlevels[n - 1]
+    #truncate(b.tlevels, n - 1)
+    if !lv.layer:
+        b.view_x = lv.px
+        b.view_y = lv.py
+        b.view_scale = lv.ps
+        if i32(#len(b.clips)) > lv.clip_base:
+            #truncate(b.clips, lv.clip_base)
+            apply_scissor(b)
+        return
+    // Opacity layers left open inside are closed first.
+    for i32(#len(b.layers)) > lv.layer_index + 1:
+        layer_pop(b)
+    f32 ls = b.view_scale
+    f32 ox = b.view_x
+    f32 oy = b.view_y
+    raylib.Texture2D tex
+    if lv.cache >= 0:
+        ^TCache c = &b.tcache[lv.cache]
+        ls = c^.ls
+        ox = c^.ox
+        oy = c^.oy
+        tex = c^.rt.texture
+    else:
+        tex = b.rts[lv.rt].texture
+    #truncate(b.layers, lv.layer_index)
+    #truncate(b.clips, lv.clip_base)
+    b.view_x = lv.px
+    b.view_y = lv.py
+    b.view_scale = lv.ps
+    if b.opt.clip == ClipMode.Scissor:
+        raylib.EndScissorMode()
+    raylib.EndTextureMode()
+    raylib.BeginTextureMode(current_target(b))
+    begin_state(b)
+    // The layer's corners: local CSS px → parent CSS px (m) → parent target px.
+    f32 ps = device_scale(b)
+    f32 tw = f32(tex.width)
+    f32 th = f32(tex.height)
+    bool flip = b.opt.layer_flip
+    ref []TexVert vs
+    for k in 0..<4:
+        f32 ux = lv.rw if k == 1 || k == 2 else 0.0
+        f32 uy = lv.rh if k >= 2 else 0.0
+        base.Point lp = base.Point(ox + ux / ls, oy + uy / ls)
+        base.Point pp = base.apply(lv.m, lp)
+        f32 tv = (th - uy) / th if flip else uy / th
+        vs = #append(vs, TexVert((pp.x - b.view_x) * ps, (pp.y - b.view_y) * ps, ux / tw, tv))
+    base.Rect c = clip_top(b)
+    vs = clip_tex(vs, 0, c.x, true)
+    vs = clip_tex(vs, 0, c.x + c.w, false)
+    vs = clip_tex(vs, 1, c.y, true)
+    vs = clip_tex(vs, 1, c.y + c.h, false)
+    i64 m = #len(vs)
+    if m >= 3:
+        f32 area = 0.0
+        for i in 0..<m:
+            TexVert p = vs[i]
+            TexVert q = vs[(i + 1) % m]
+            area += p.x * q.y - q.x * p.y
+        TexVert v0 = vs[0]
+        for i in 1..<(m - 1):
+            TexVert v1 = vs[i]
+            TexVert v2 = vs[i + 1]
+            if area < 0.0:
+                veneer_rl_tex_tri(#c.uint(tex.id), v0.x, v0.y, v0.u, v0.v, v1.x, v1.y, v1.u, v1.v, v2.x, v2.y, v2.u, v2.v)
+            else:
+                veneer_rl_tex_tri(#c.uint(tex.id), v0.x, v0.y, v0.u, v0.v, v2.x, v2.y, v2.u, v2.v, v1.x, v1.y, v1.u, v1.v)
+    #delete(vs)
+    if lv.cache < 0:
+        b.rt_busy[lv.rt] = false
