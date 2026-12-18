@@ -1,0 +1,545 @@
+// core:mem/track — a counting wrapper around another allocator, behind the
+// allocator interface.
+//
+//     import "core:mem"
+//     import "core:mem/libc"
+//     import "core:mem/track"
+//
+//     track.Tracker t = track.over(libc.allocator())
+//     using track.allocator(&t):
+//         ref []i32 xs = #make([]i32, 100)
+//         ...
+//     track.report(&t, 10)
+//     track.destroy(&t)
+//
+// The tracker forwards every call to the allocator it wraps, unchanged: what
+// an allocation returns is what the backing answered. What it adds is the
+// count — live bytes and blocks, the peak of each, a running total of allocs,
+// resizes, frees, failures and bad frees, per-site totals, and, through
+// `mark`, a snapshot of the live totals at named points of a run. It is the
+// Dado counterpart of Odin's tracking allocator: a library, behind the same
+// two words every allocator is, that makes a compile say where its memory is
+// at each phase.
+//
+// ## What it does with each mode
+//
+//     Alloc     forward; count a live block (bytes, blocks, peak, site)
+//     Resize    forward; drop the old entry, count the new (the difference
+//               moves `live_bytes`); a resize of an `old` the tracker never
+//               saw is a bad free
+//     Free      forward; drop the entry; a free of an address not in the
+//               table — a double free, or a block minted by the backing
+//               directly — is a bad free and still forwarded, never a trap
+//     FreeAll   forward; clear the table and zero the live totals (the
+//               backing has taken everything back)
+//
+// ## Sites
+//
+// A site groups bytes by where they were asked for. With `detail` off (the
+// default) the site is the **size class** — the bit length of the size — so a
+// report still shows where bytes cluster. `track.detail(&t, true)` turns on
+// per-call-site tracking: each allocation hashes its `#trace()` (skipping the
+// allocator's own frame) into a site id and keeps the first-seen text of that
+// site. The trace list is minted on the backing and deleted at once, so the
+// tracker never tracks itself; a guard flag stops re-entry if the trace
+// allocates. In a build without the full call stack `#trace()` answers one
+// element and every allocation shares one site — `report` says so.
+//
+// ## Thread-safety
+//
+// **Single-threaded.** One `Tracker` belongs to one thread at a time. dadoc's
+// allocating phases are one thread; if that is ever not true, the counters
+// here race.
+package track
+
+import "core:mem"
+import "core:fmt"
+
+// The report goes to standard error, which a freestanding target has not: refused
+// here, as `core:mem/libc` is, so that its reason is the only error there.
+#static_assert(#OS != #NONE, "core:mem/track reports to standard error, and a #NONE target has none: count with the Tracker and read `stats`, or write the numbers to a sink of your own")
+
+// The counters a tracker keeps. `peak_*` is the high-water mark of the live
+// totals; `allocs`, `resizes` and `frees` count calls; `failed` counts an
+// `Alloc` or `Resize` the backing answered `nil`; `bad_frees` counts a `Free`
+// (or the `old` of a `Resize`) the tracker had no entry for.
+type Stats: (
+    i64 live_bytes, i64 live_blocks, i64 peak_bytes, i64 peak_blocks,
+    i64 allocs, i64 resizes, i64 frees, i64 failed, i64 bad_frees)
+
+// One slot of the open-addressing block table. `key` is the block address as
+// a number; `state` is 0 empty, 1 used, 2 tombstone (freed, but still on a
+// probe chain).
+private type Entry: (u64 key, u64 size, u64 site, u8 state)
+
+// One slot of the open-addressing site table: `id` is the size class (detail
+// off) or the trace hash (detail on), `state` 0 empty / 1 used (a site is
+// never removed; `FreeAll` zeroes its live counters); `text` is the first-seen
+// call-site text, owned on the backing (nil when there is none to show); the
+// totals accumulate over the run.
+private type Site: (u64 id, u8 state, ref []char8 text, i64 live_bytes, i64 live_blocks, i64 total_bytes)
+
+// A `mark` snapshot: the live totals at the moment `mark` was called.
+private type Mark: (ref []char8 label, i64 live_bytes, i64 live_blocks)
+
+// The tracker. Its tables live on the **backing** allocator, never on the
+// ambient and never on itself, so it never tracks its own bookkeeping.
+type Tracker: (
+    (mem.Proc proc, rawptr data) backing,
+    bool detail,
+    bool guard,
+    bool shared,
+    i64 live_bytes,
+    i64 live_blocks,
+    i64 peak_bytes,
+    i64 peak_blocks,
+    i64 allocs,
+    i64 resizes,
+    i64 frees,
+    i64 failed,
+    i64 bad_frees,
+    ref []Entry table,
+    i64 table_used,
+    i64 table_fill,
+    ref []Site sites,
+    i64 site_used,
+    ref []Mark marks,
+)
+
+// Wrap `backing`; start with no blocks. The tables begin empty and are minted
+// on `backing` as they grow, so the tracker's own memory never shows up in
+// its own report.
+Tracker over((mem.Proc proc, rawptr data) backing):
+    Tracker t
+    t.backing = backing
+    t.marks = #make([]Mark, 0, backing)
+    return t
+
+// The allocator for `t`. The tracker is the allocator's `data`, borrowed by
+// pointer and must outlive every allocation made through it, exactly as a
+// bump arena's block is.
+(mem.Proc proc, rawptr data) allocator(^Tracker t):
+    return (dispatch, rawptr(t))
+
+// Turn per-call-site tracking on or off. Off (the default) groups by size
+// class; on hashes each allocation's call stack into a site.
+void detail(^Tracker t, bool on):
+    t^.detail = on
+    return
+
+// The counters, as the public `Stats`.
+Stats stats(^Tracker t):
+    return Stats(t^.live_bytes, t^.live_blocks, t^.peak_bytes, t^.peak_blocks,
+        t^.allocs, t^.resizes, t^.frees, t^.failed, t^.bad_frees)
+
+// Remember the live totals under `label` (a copy is taken on the backing).
+void mark(^Tracker t, []const char8 label):
+    ref []char8 copy = nil
+    (mem.Proc proc, rawptr data) b = t^.backing
+    using b:
+        copy = #format(label)
+    t^.marks = #append(t^.marks, Mark(copy, t^.live_bytes, t^.live_blocks))
+    return
+
+// The summary line, the `top` sites by live bytes, and every `mark`, to
+// standard error.
+void report(^Tracker t, i64 top):
+    fmt.eprintln("track: live ", t^.live_bytes, " bytes in ", t^.live_blocks,
+        " blocks; peak ", t^.peak_bytes, " bytes / ", t^.peak_blocks,
+        " blocks; allocs ", t^.allocs, " resizes ", t^.resizes, " frees ",
+        t^.frees, " failed ", t^.failed, " bad frees ", t^.bad_frees)
+    if t^.detail && t^.shared:
+        fmt.eprintln("  (this build has no full call stack: every allocation shares one site)")
+    // The used sites, dense and in one pass, so the open-addressing table is
+    // not reordered under its own probes.
+    ref []Site sel = #make([]Site, 0, t^.backing)
+    for i in 0..<#len(t^.sites):
+        if t^.sites[i].state == 1:
+            sel = #append(sel, t^.sites[i])
+    i64 ns = #len(sel)
+    i64 limit = top if top < ns else ns
+    for i in 0..<limit:
+        i64 m = i
+        for j in i + 1..<ns:
+            if sel[j].live_bytes > sel[m].live_bytes: m = j
+        if m != i:
+            Site tmp = sel[i]
+            sel[i] = sel[m]
+            sel[m] = tmp
+        Site s = sel[i]
+        if t^.detail && s.text != nil:
+            []const char8 tx = s.text
+            fmt.eprintln("  site ", tx, ": live ", s.live_bytes, " bytes / ",
+                s.live_blocks, " blocks; total ", s.total_bytes)
+        else:
+            fmt.eprintln("  size class ", s.id, ": live ", s.live_bytes,
+                " bytes / ", s.live_blocks, " blocks; total ", s.total_bytes)
+    #delete(sel)
+    for i in 0..<#len(t^.marks):
+        []const char8 lab = t^.marks[i].label
+        fmt.eprintln("  mark ", lab, ": live ", t^.marks[i].live_bytes,
+            " bytes / ", t^.marks[i].live_blocks, " blocks")
+    return
+
+// Free the tracker's own tables — the block table, the site texts, the mark
+// labels and the runs that hold them — on the backing. The tracked blocks are
+// the caller's, and are never freed here.
+void destroy(^Tracker t):
+    if t^.sites != nil:
+        for i in 0..<#len(t^.sites):
+            if t^.sites[i].state == 1 && t^.sites[i].text != nil:
+                ref []char8 tx = t^.sites[i].text
+                #delete(tx)
+                t^.sites[i].text = nil
+    for i in 0..<#len(t^.marks):
+        if t^.marks[i].label != nil:
+            ref []char8 lb = t^.marks[i].label
+            #delete(lb)
+            t^.marks[i].label = nil
+    if t^.table != nil:
+        #delete(t^.table)
+        t^.table = nil
+    if t^.sites != nil:
+        #delete(t^.sites)
+        t^.sites = nil
+    if t^.marks != nil:
+        #delete(t^.marks)
+        t^.marks = nil
+    return
+
+// ── the procedure ────────────────────────────────────────────────────────────
+
+private type TrackerPtr: ^Tracker
+
+private rawptr dispatch(rawptr data, mem.AllocatorMode mode, u64 nbytes, u64 align, rawptr old, u64 old_size):
+    TrackerPtr t = TrackerPtr(data)
+    if rawptr(t) == nil:
+        return nil
+    rawptr r = t^.backing.proc(t^.backing.data, mode, nbytes, align, old, old_size)
+    switch mode:
+        case mem.AllocatorMode.Alloc:
+            t^.allocs += 1
+            if r == nil:
+                t^.failed += 1
+            else:
+                note_alloc(t, r, nbytes)
+        case mem.AllocatorMode.Resize:
+            t^.resizes += 1
+            if r == nil:
+                t^.failed += 1
+            else:
+                note_resize(t, old, r, nbytes)
+        case mem.AllocatorMode.Free:
+            t^.frees += 1
+            note_free(t, old)
+        case mem.AllocatorMode.FreeAll:
+            note_free_all(t)
+        else:
+            pass
+    return r
+
+// A new block `p` of `nbytes`, from a successful `Alloc` (or the fresh arm of
+// a `Resize`).
+private void note_alloc(^Tracker t, rawptr p, u64 nbytes):
+    u64 site = site_of(t, nbytes)
+    table_put(t, key_of(p), nbytes, site)
+    t^.live_bytes += i64(nbytes)
+    t^.live_blocks += 1
+    if t^.live_bytes > t^.peak_bytes: t^.peak_bytes = t^.live_bytes
+    if t^.live_blocks > t^.peak_blocks: t^.peak_blocks = t^.live_blocks
+    bump_site(t, site, i64(nbytes), 1, i64(nbytes))
+    return
+
+// A successful `Resize` to `nbytes` at `r`. The old entry (if any) is dropped
+// first, so `live_bytes` moves by the difference; a resize of an unknown
+// `old` counts one bad free and inserts only the new block.
+private void note_resize(^Tracker t, rawptr old, rawptr r, u64 nbytes):
+    if old != nil:
+        (bool found, u64 sz, u64 site) = table_remove(t, key_of(old))
+        if found:
+            t^.live_bytes -= i64(sz)
+            t^.live_blocks -= 1
+            unbump_site(t, site, i64(sz), 1)
+        else:
+            t^.bad_frees += 1
+    note_alloc(t, r, nbytes)
+    return
+
+private void note_free(^Tracker t, rawptr old):
+    if old == nil:
+        return
+    (bool found, u64 sz, u64 site) = table_remove(t, key_of(old))
+    if found:
+        t^.live_bytes -= i64(sz)
+        t^.live_blocks -= 1
+        unbump_site(t, site, i64(sz), 1)
+    else:
+        t^.bad_frees += 1
+    return
+
+private void note_free_all(^Tracker t):
+    t^.table_used = 0
+    t^.table_fill = 0
+    if t^.table != nil:
+        for i in 0..<#len(t^.table):
+            t^.table[i].state = 0
+            t^.table[i].key = 0
+            t^.table[i].size = 0
+            t^.table[i].site = 0
+    t^.live_bytes = 0
+    t^.live_blocks = 0
+    if t^.sites != nil:
+        for i in 0..<#len(t^.sites):
+            if t^.sites[i].state == 1:
+                t^.sites[i].live_bytes = 0
+                t^.sites[i].live_blocks = 0
+    return
+
+// ── the block table (open addressing) ────────────────────────────────────────
+
+private u64 key_of(rawptr p):
+    return u64(#c.uintptr_t(p))
+
+// The size class of `n`: its bit length. A zero size is class 0; 1 is class
+// 1; 2 and 3 are class 2; and so on — the log of the size, floored, plus one.
+private u64 size_class(u64 n):
+    u64 c = 0
+    for n > 0:
+        n = n >> 1
+        c += 1
+    return c
+
+// SplitMix64's finalizer, for spreading addresses over table slots.
+private u64 mix(u64 x):
+    x = x ~ (x >> 30)
+    x = x * u64(0xbf58476d1ce4e5b9)
+    x = x ~ (x >> 27)
+    x = x * u64(0x94d049bb133111eb)
+    x = x ~ (x >> 31)
+    return x
+
+private void table_grow(^Tracker t):
+    i64 cap = #len(t^.table)
+    i64 ncap = cap * 2 if cap > 0 else 16
+    ref []Entry fresh = #make([]Entry, ncap, t^.backing)
+    if fresh == nil:
+        return
+    if cap > 0:
+        for i in 0..<cap:
+            if t^.table[i].state == 1:
+                i64 h = i64(mix(t^.table[i].key) % u64(ncap))
+                for _ in 0..<ncap:
+                    if fresh[h].state == 0:
+                        fresh[h] = t^.table[i]
+                        break
+                    h = (h + 1) % ncap
+        #delete(t^.table)
+    t^.table = fresh
+    t^.table_fill = t^.table_used
+    return
+
+private void table_put(^Tracker t, u64 key, u64 size, u64 site):
+    if t^.table == nil || t^.table_fill * 2 >= #len(t^.table):
+        table_grow(t)
+    if t^.table == nil:
+        return
+    i64 cap = #len(t^.table)
+    i64 h = i64(mix(key) % u64(cap))
+    for _ in 0..<cap:
+        u8 st = t^.table[h].state
+        if st != 1:
+            t^.table[h].key = key
+            t^.table[h].size = size
+            t^.table[h].site = site
+            t^.table[h].state = 1
+            t^.table_used += 1
+            if st == 0: t^.table_fill += 1
+            return
+        h = (h + 1) % cap
+    return
+
+// The entry for `key`, or -1. Stops at the first empty slot (never written),
+// which is what makes the probe terminate.
+private i64 table_find(^Tracker t, u64 key):
+    if t^.table == nil:
+        return -1
+    i64 cap = #len(t^.table)
+    i64 h = i64(mix(key) % u64(cap))
+    for _ in 0..<cap:
+        u8 st = t^.table[h].state
+        if st == 0:
+            return -1
+        if st == 1 && t^.table[h].key == key:
+            return h
+        h = (h + 1) % cap
+    return -1
+
+private (bool, u64, u64) table_remove(^Tracker t, u64 key):
+    i64 ix = table_find(t, key)
+    if ix < 0:
+        return (false, 0, 0)
+    u64 size = t^.table[ix].size
+    u64 site = t^.table[ix].site
+    t^.table[ix].state = 2
+    t^.table[ix].key = 0
+    t^.table_used -= 1
+    return (true, size, site)
+
+// ── sites ────────────────────────────────────────────────────────────────────
+
+private u64 hash_text(u64 h, []const char8 s):
+    for i in 0..<#len(s):
+        h = (h ~ u64(s[i])) * u64(0x100000001b3)
+    return h
+
+private u64 hash_u64(u64 h, u64 v):
+    for _ in 0..<8:
+        h = (h ~ (v & 0xFF)) * u64(0x100000001b3)
+        v = v >> 8
+    return h
+
+// The site of an allocation of `nbytes`: the size class, or — with `detail`
+// on — a hash of the first six caller frames after the allocator's own.
+private u64 site_of(^Tracker t, u64 nbytes):
+    u64 id = size_class(nbytes)
+    if !t^.detail || t^.guard:
+        return id
+    t^.guard = true
+    (u64 tid, ref []char8 text, bool full) = trace_site(t)
+    t^.guard = false
+    id = tid
+    if !full:
+        t^.shared = true
+    i64 ix = site_find(t, id)
+    if ix < 0:
+        site_put(t, id, text)
+    else if text != nil:
+        if t^.sites[ix].text == nil:
+            t^.sites[ix].text = text
+        else:
+            #delete(text)
+    return id
+
+// Whether the frame's function is this package's own (`track.…`): the
+// allocator procedure and the helpers `#trace()` is reached through. Those are
+// skipped, so the site is the **caller** of the allocator, not the tracker.
+private bool own_frame([]const char8 f):
+    if #len(f) < 6:
+        return false
+    return f[0] == 't' && f[1] == 'r' && f[2] == 'a' && f[3] == 'c' && f[4] == 'k' && f[5] == '.'
+
+// The trace hash and first-seen text of the current call site. The trace is
+// minted on the backing and deleted at once; `full` says whether the build
+// had a real call stack (more than the one element `#trace()` always has).
+private (u64, ref []char8, bool) trace_site(^Tracker t):
+    u64 id = 0
+    ref []char8 text = nil
+    bool full = false
+    (mem.Proc proc, rawptr data) b = t^.backing
+    using b:
+        ref []Location tr = #trace()
+        i64 n = #len(tr)
+        if n > 1:
+            full = true
+            i64 at = 0
+            for at < n && own_frame(tr[at].function): at += 1
+            i64 kept = at
+            i64 end = at + 6
+            if end > n: end = n
+            for i in at..<end:
+                id = hash_text(id, tr[i].function)
+                id = hash_u64(id, u64(tr[i].line))
+            if kept < n:
+                text = #format(tr[kept].function, ":", tr[kept].line)
+        #delete(tr)
+    return (id, text, full)
+
+// ── the site table (open addressing) ─────────────────────────────────────────
+//
+// Sites are never removed, so a slot is empty or used and no tombstone is
+// needed; `FreeAll` zeroes the live counters of every used slot.
+
+private void site_grow(^Tracker t):
+    i64 cap = #len(t^.sites)
+    i64 ncap = cap * 2 if cap > 0 else 16
+    ref []Site fresh = #make([]Site, ncap, t^.backing)
+    if fresh == nil:
+        return
+    if cap > 0:
+        for i in 0..<cap:
+            if t^.sites[i].state == 1:
+                i64 h = i64(mix(t^.sites[i].id) % u64(ncap))
+                for _ in 0..<ncap:
+                    if fresh[h].state == 0:
+                        fresh[h] = t^.sites[i]
+                        break
+                    h = (h + 1) % ncap
+        #delete(t^.sites)
+    t^.sites = fresh
+    return
+
+private i64 site_find(^Tracker t, u64 id):
+    if t^.sites == nil:
+        return -1
+    i64 cap = #len(t^.sites)
+    i64 h = i64(mix(id) % u64(cap))
+    for _ in 0..<cap:
+        u8 st = t^.sites[h].state
+        if st == 0:
+            return -1
+        if st == 1 && t^.sites[h].id == id:
+            return h
+        h = (h + 1) % cap
+    return -1
+
+// Insert `id` (with its first-seen `text`, owned on the backing) into a fresh
+// slot; the caller has checked the id is absent. Returns the slot.
+private i64 site_put(^Tracker t, u64 id, ref []char8 text):
+    if t^.sites == nil || t^.site_used * 2 >= #len(t^.sites):
+        site_grow(t)
+    if t^.sites == nil:
+        if text != nil:
+            #delete(text)
+        return -1
+    i64 cap = #len(t^.sites)
+    i64 h = i64(mix(id) % u64(cap))
+    for _ in 0..<cap:
+        u8 st = t^.sites[h].state
+        if st == 0:
+            t^.sites[h].id = id
+            t^.sites[h].state = 1
+            t^.sites[h].text = text
+            t^.sites[h].live_bytes = 0
+            t^.sites[h].live_blocks = 0
+            t^.sites[h].total_bytes = 0
+            t^.site_used += 1
+            return h
+        h = (h + 1) % cap
+    if text != nil:
+        #delete(text)
+    return -1
+
+// The slot of the site `id`, made if it is new (with no text: a size class).
+private i64 site_index(^Tracker t, u64 id):
+    i64 ix = site_find(t, id)
+    if ix >= 0:
+        return ix
+    ix = site_put(t, id, nil)
+    return ix
+
+private void bump_site(^Tracker t, u64 id, i64 bytes, i64 blocks, i64 total):
+    i64 ix = site_index(t, id)
+    if ix < 0:
+        return
+    t^.sites[ix].live_bytes += bytes
+    t^.sites[ix].live_blocks += blocks
+    t^.sites[ix].total_bytes += total
+    return
+
+private void unbump_site(^Tracker t, u64 id, i64 bytes, i64 blocks):
+    i64 ix = site_find(t, id)
+    if ix < 0:
+        return
+    t^.sites[ix].live_bytes -= bytes
+    t^.sites[ix].live_blocks -= blocks
+    return

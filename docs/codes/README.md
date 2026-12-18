@@ -179,6 +179,7 @@ Every code `dadoc` reports. Each is stable within a major version; its page says
 | [ERR0828](ERR0828.md) | error | a `#truncate` to a count the compiler can see is negative, which is no length a run can have |
 | [ERR0829](ERR0829.md) | error | the handle a growth verb answers, dropped — the run it was handed has moved, and nothing holds the block |
 | [LNT0830](LNT0830.md) | lint | a `ref` parameter grown here and, on some way out, neither answered nor kept: the caller's handle is stale and the block is lost |
+| [LNT0831](LNT0831.md) | lint | an owned `ref` made here and, on some way out, neither freed, returned nor handed on: the block is lost |
 | [ERR0901](ERR0901.md) | error | an initializer that is not a compile-time constant |
 | [ERR0902](ERR0902.md) | error | a division or remainder by a zero the compiler can see |
 | [ERR0903](ERR0903.md) | error | a `when` condition over a constant more than one package declares, which import order would otherwise resolve |

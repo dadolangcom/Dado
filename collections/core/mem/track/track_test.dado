@@ -1,0 +1,245 @@
+@test
+// A tracking allocator counts what it sees and changes nothing: every call is
+// forwarded, every count is about the backing's answer. The claims worth
+// making are at the edges where a counter and a real allocator can disagree:
+//
+//   * **A double free** — the tracker frees the entry once and then sees an
+//     address it no longer knows. That is a `bad_free`, never a trap.
+//   * **A block the backing made directly** — minted past the tracker, freed
+//     through it. Also a bad free, also forwarded.
+//   * **A resize of an unknown old** — a bad free, and the new block is
+//     still tracked.
+//   * **A refusal** — `nil` from the backing is `failed`, and the live
+//     totals do not move.
+//   * **FreeAll** — the backing takes everything back, so the live totals
+//     are zero even though the table's own memory is still the backing's.
+//   * **Peak** — a high-water mark: freeing does not lower it.
+//
+// A `libc` backing for most, and a `bump` backing where the claim is about
+// `FreeAll` or a refusal — the pair exercises the interface rather than
+// agreeing with it.
+package track
+
+import "core:mem"
+import "core:mem/libc"
+import "core:mem/bump"
+
+// Read one byte of a block, through `mem.Bytes` exactly as the arena test
+// does.
+private u8 byte_at(rawptr p, i64 i):
+    mem.Bytes b = mem.Bytes(p)
+    []u8 span = b[0..<i + 1]
+    return span[i]
+
+// Set one byte, reading the window's length deliberately so the write is not
+// a declared-and-never-read name (LNT0412).
+private void set_byte(rawptr p, i64 i, u8 v):
+    mem.Bytes b = mem.Bytes(p)
+    []u8 span = b[0..<i + 1]
+    i64 last = #len(span) - 1
+    span[last] = v
+    return
+
+// One allocation through `al`; the helper gives test 12 two distinct call
+// sites for `detail`.
+private rawptr alloc_site_a((mem.Proc proc, rawptr data) al, u64 n):
+    return al.proc(al.data, mem.AllocatorMode.Alloc, n, 16, nil, 0)
+
+private rawptr alloc_site_b((mem.Proc proc, rawptr data) al, u64 n):
+    return al.proc(al.data, mem.AllocatorMode.Alloc, n, 16, nil, 0)
+
+i32 test():
+    bool ok = true
+
+    // ── 1. alloc then free returns to zero ────────────────────────────────────
+    Tracker t1 = over(libc.allocator())
+    (mem.Proc proc, rawptr data) a1 = allocator(&t1)
+    rawptr p1 = a1.proc(a1.data, mem.AllocatorMode.Alloc, 64, 16, nil, 0)
+    ok = #expect(p1 != nil, "the first tracked allocation failed") && ok
+    Stats s1 = stats(&t1)
+    ok = #expect(s1.live_bytes == 64 && s1.live_blocks == 1, "one alloc: live ", s1.live_bytes, "/", s1.live_blocks) && ok
+    ok = #expect(s1.peak_bytes == 64 && s1.peak_blocks == 1, "one alloc: peak ", s1.peak_bytes, "/", s1.peak_blocks) && ok
+    ok = #expect(s1.allocs == 1 && s1.frees == 0, "one alloc: allocs ", s1.allocs, " frees ", s1.frees) && ok
+    _ = a1.proc(a1.data, mem.AllocatorMode.Free, 0, 0, p1, 64)
+    s1 = stats(&t1)
+    ok = #expect(s1.live_bytes == 0 && s1.live_blocks == 0, "after free: live ", s1.live_bytes, "/", s1.live_blocks) && ok
+    ok = #expect(s1.allocs == 1 && s1.frees == 1 && s1.peak_bytes == 64, "after free: ", s1.allocs, " allocs ", s1.frees, " frees peak ", s1.peak_bytes) && ok
+    ok = #expect(s1.bad_frees == 0, "after free: bad frees ", s1.bad_frees) && ok
+    destroy(&t1)
+
+    // ── 2. three allocs, free the middle ──────────────────────────────────────
+    Tracker t2 = over(libc.allocator())
+    (mem.Proc proc, rawptr data) a2 = allocator(&t2)
+    rawptr q1 = a2.proc(a2.data, mem.AllocatorMode.Alloc, 10, 16, nil, 0)
+    rawptr q2 = a2.proc(a2.data, mem.AllocatorMode.Alloc, 20, 16, nil, 0)
+    rawptr q3 = a2.proc(a2.data, mem.AllocatorMode.Alloc, 30, 16, nil, 0)
+    ok = #expect(q1 != nil && q2 != nil && q3 != nil, "three allocs failed") && ok
+    _ = a2.proc(a2.data, mem.AllocatorMode.Free, 0, 0, q2, 20)
+    Stats s2 = stats(&t2)
+    ok = #expect(s2.live_bytes == 40 && s2.live_blocks == 2, "free the middle: live ", s2.live_bytes, "/", s2.live_blocks) && ok
+    ok = #expect(s2.peak_bytes == 60 && s2.peak_blocks == 3, "free the middle: peak ", s2.peak_bytes, "/", s2.peak_blocks) && ok
+    ok = #expect(s2.allocs == 3 && s2.frees == 1 && s2.bad_frees == 0, "free the middle: ", s2.allocs, " allocs ", s2.frees, " frees ", s2.bad_frees, " bad") && ok
+    _ = a2.proc(a2.data, mem.AllocatorMode.Free, 0, 0, q1, 10)
+    _ = a2.proc(a2.data, mem.AllocatorMode.Free, 0, 0, q3, 30)
+    destroy(&t2)
+
+    // ── 3. resize grow and shrink ─────────────────────────────────────────────
+    Tracker t3 = over(libc.allocator())
+    (mem.Proc proc, rawptr data) a3 = allocator(&t3)
+    rawptr r = a3.proc(a3.data, mem.AllocatorMode.Alloc, 8, 16, nil, 0)
+    for i in 0..<8:
+        set_byte(r, i, u8(i))
+    rawptr grown = a3.proc(a3.data, mem.AllocatorMode.Resize, 16, 16, r, 8)
+    ok = #expect(grown != nil, "the resize grow failed") && ok
+    Stats sg = stats(&t3)
+    ok = #expect(sg.live_bytes == 16 && sg.live_blocks == 1, "grow: live ", sg.live_bytes, "/", sg.live_blocks) && ok
+    ok = #expect(sg.resizes == 1 && sg.bad_frees == 0, "grow: resizes ", sg.resizes, " bad ", sg.bad_frees) && ok
+    bool keep = true
+    for i in 0..<8:
+        if byte_at(grown, i) != u8(i): keep = false
+    ok = #expect(keep, "the grow lost the bytes") && ok
+    ok = #expect(byte_at(grown, 8) == 0, "the grown tail was not zeroed") && ok
+    rawptr shrunk = a3.proc(a3.data, mem.AllocatorMode.Resize, 4, 16, grown, 16)
+    ok = #expect(shrunk != nil, "the resize shrink failed") && ok
+    Stats ss = stats(&t3)
+    ok = #expect(ss.live_bytes == 4 && ss.live_blocks == 1, "shrink: live ", ss.live_bytes, "/", ss.live_blocks) && ok
+    ok = #expect(ss.resizes == 2, "shrink: resizes ", ss.resizes) && ok
+    _ = a3.proc(a3.data, mem.AllocatorMode.Free, 0, 0, shrunk, 4)
+    destroy(&t3)
+
+    // ── 4. peak is a high-water mark ──────────────────────────────────────────
+    Tracker t4 = over(libc.allocator())
+    (mem.Proc proc, rawptr data) a4 = allocator(&t4)
+    rawptr h1 = a4.proc(a4.data, mem.AllocatorMode.Alloc, 100, 16, nil, 0)
+    _ = a4.proc(a4.data, mem.AllocatorMode.Alloc, 200, 16, nil, 0)
+    _ = a4.proc(a4.data, mem.AllocatorMode.Free, 0, 0, h1, 100)
+    _ = a4.proc(a4.data, mem.AllocatorMode.Alloc, 50, 16, nil, 0)
+    Stats s4 = stats(&t4)
+    ok = #expect(s4.peak_bytes == 300, "peak_bytes ", s4.peak_bytes, ", not 300") && ok
+    ok = #expect(s4.live_bytes == 250, "live_bytes ", s4.live_bytes, ", not 250") && ok
+    destroy(&t4)
+
+    // ── 5. double free is a bad free, not a trap ──────────────────────────────
+    //
+    // Over a bump arena, whose `Free` is a no-op: the tracker forwards both
+    // frees, the backing harms nothing, and the second one is a bad free —
+    // which is what "it never traps" means from the tracker's side.
+    [4096]u8 df_storage
+    bump.Arena df_arena = bump.over(df_storage[:])
+    (mem.Proc proc, rawptr data) df_a = bump.allocator(&df_arena)
+    Tracker t5 = over(df_a)
+    (mem.Proc proc, rawptr data) a5 = allocator(&t5)
+    rawptr d = a5.proc(a5.data, mem.AllocatorMode.Alloc, 16, 16, nil, 0)
+    _ = a5.proc(a5.data, mem.AllocatorMode.Free, 0, 0, d, 16)
+    _ = a5.proc(a5.data, mem.AllocatorMode.Free, 0, 0, d, 16)
+    Stats s5 = stats(&t5)
+    ok = #expect(s5.bad_frees == 1, "double free: bad frees ", s5.bad_frees) && ok
+    ok = #expect(s5.live_bytes == 0 && s5.live_blocks == 0, "double free: live ", s5.live_bytes, "/", s5.live_blocks) && ok
+    destroy(&t5)
+
+    // ── 6. a block the backing made directly, freed through the tracker ──────
+    //
+    // Minted past the tracker (the bump arena's own `Alloc`), freed through
+    // it: one bad free, still forwarded. The arena's `Free` is a no-op, so
+    // forwarding it harms nothing and the test does not need a second free.
+    [4096]u8 dir_storage
+    bump.Arena dir_arena = bump.over(dir_storage[:])
+    (mem.Proc proc, rawptr data) dir_a = bump.allocator(&dir_arena)
+    Tracker t6 = over(dir_a)
+    (mem.Proc proc, rawptr data) a6 = allocator(&t6)
+    rawptr direct = dir_a.proc(dir_a.data, mem.AllocatorMode.Alloc, 32, 16, nil, 0)
+    ok = #expect(direct != nil, "the direct allocation failed") && ok
+    _ = a6.proc(a6.data, mem.AllocatorMode.Free, 0, 0, direct, 32)
+    Stats s6 = stats(&t6)
+    ok = #expect(s6.bad_frees == 1, "unknown free: bad frees ", s6.bad_frees) && ok
+    ok = #expect(s6.frees == 1, "unknown free: frees ", s6.frees) && ok
+    destroy(&t6)
+
+    // ── 7. a zero-size allocation answers non-nil and distinct ────────────────
+    Tracker t7 = over(libc.allocator())
+    (mem.Proc proc, rawptr data) a7 = allocator(&t7)
+    rawptr z1 = a7.proc(a7.data, mem.AllocatorMode.Alloc, 0, 16, nil, 0)
+    rawptr z2 = a7.proc(a7.data, mem.AllocatorMode.Alloc, 0, 16, nil, 0)
+    ok = #expect(z1 != nil && z2 != nil, "a zero-size allocation answered nil") && ok
+    ok = #expect(z1 != z2, "two zero-size allocations answered the same block") && ok
+    Stats s7 = stats(&t7)
+    ok = #expect(s7.live_blocks == 2 && s7.live_bytes == 0, "zero-size: live ", s7.live_bytes, "/", s7.live_blocks) && ok
+    _ = a7.proc(a7.data, mem.AllocatorMode.Free, 0, 0, z1, 0)
+    _ = a7.proc(a7.data, mem.AllocatorMode.Free, 0, 0, z2, 0)
+    s7 = stats(&t7)
+    ok = #expect(s7.live_blocks == 0 && s7.bad_frees == 0, "zero-size freed: live ", s7.live_blocks, " bad ", s7.bad_frees) && ok
+    destroy(&t7)
+
+    // ── 8. a refusal answers nil and moves nothing ────────────────────────────
+    [64]u8 small_storage
+    bump.Arena small = bump.over(small_storage[:])
+    (mem.Proc proc, rawptr data) small_a = bump.allocator(&small)
+    Tracker t8 = over(small_a)
+    (mem.Proc proc, rawptr data) a8 = allocator(&t8)
+    rawptr too_big = a8.proc(a8.data, mem.AllocatorMode.Alloc, 256, 16, nil, 0)
+    ok = #expect(too_big == nil, "an over-large tracked allocation was granted") && ok
+    Stats s8 = stats(&t8)
+    ok = #expect(s8.failed == 1, "a refusal: failed ", s8.failed) && ok
+    ok = #expect(s8.live_bytes == 0 && s8.live_blocks == 0, "a refusal moved live: ", s8.live_bytes, "/", s8.live_blocks) && ok
+    ok = #expect(s8.allocs == 1, "a refusal: allocs ", s8.allocs) && ok
+    destroy(&t8)
+
+    // ── 9. FreeAll over a bump backing zeroes the live totals ─────────────────
+    [4096]u8 bump_storage
+    bump.Arena arena = bump.over(bump_storage[:])
+    (mem.Proc proc, rawptr data) bump_a = bump.allocator(&arena)
+    Tracker t9 = over(bump_a)
+    (mem.Proc proc, rawptr data) a9 = allocator(&t9)
+    _ = a9.proc(a9.data, mem.AllocatorMode.Alloc, 64, 16, nil, 0)
+    _ = a9.proc(a9.data, mem.AllocatorMode.Alloc, 128, 16, nil, 0)
+    Stats s9 = stats(&t9)
+    ok = #expect(s9.live_bytes == 192 && s9.live_blocks == 2, "before FreeAll: live ", s9.live_bytes, "/", s9.live_blocks) && ok
+    _ = a9.proc(a9.data, mem.AllocatorMode.FreeAll, 0, 0, nil, 0)
+    s9 = stats(&t9)
+    ok = #expect(s9.live_bytes == 0 && s9.live_blocks == 0, "FreeAll: live ", s9.live_bytes, "/", s9.live_blocks) && ok
+    ok = #expect(bump.used(arena) == 0, "FreeAll: arena used ", bump.used(arena)) && ok
+    destroy(&t9)
+
+    // ── 10. the table grows past its first few slots ──────────────────────────
+    Tracker t10 = over(libc.allocator())
+    (mem.Proc proc, rawptr data) a10 = allocator(&t10)
+    ref []rawptr many = #make([]rawptr, 5000)
+    for i in 0..<5000:
+        many[#no_bounds i] = a10.proc(a10.data, mem.AllocatorMode.Alloc, 8, 16, nil, 0)
+    Stats s10 = stats(&t10)
+    ok = #expect(s10.live_blocks == 5000 && s10.live_bytes == 40000, "5000 blocks: live ", s10.live_bytes, "/", s10.live_blocks) && ok
+    for i in 0..<5000:
+        _ = a10.proc(a10.data, mem.AllocatorMode.Free, 0, 0, many[#no_bounds i], 8)
+    s10 = stats(&t10)
+    ok = #expect(s10.live_blocks == 0 && s10.bad_frees == 0, "5000 freed: live ", s10.live_blocks, " bad ", s10.bad_frees) && ok
+    #delete(many)
+    destroy(&t10)
+
+    // ── 11. mark snapshots, and report does not crash ─────────────────────────
+    Tracker t11 = over(libc.allocator())
+    (mem.Proc proc, rawptr data) a11 = allocator(&t11)
+    _ = a11.proc(a11.data, mem.AllocatorMode.Alloc, 100, 16, nil, 0)
+    mark(&t11, "after one")
+    _ = a11.proc(a11.data, mem.AllocatorMode.Alloc, 200, 16, nil, 0)
+    mark(&t11, "after two")
+    Stats s11 = stats(&t11)
+    ok = #expect(s11.live_bytes == 300 && s11.live_blocks == 2, "marks: live ", s11.live_bytes, "/", s11.live_blocks) && ok
+    report(&t11, 5)
+    destroy(&t11)
+
+    // ── 12. detail on: two call sites, exact stats ────────────────────────────
+    Tracker t12 = over(libc.allocator())
+    detail(&t12, true)
+    (mem.Proc proc, rawptr data) a12 = allocator(&t12)
+    rawptr da = alloc_site_a(a12, 16)
+    rawptr db = alloc_site_b(a12, 16)
+    ok = #expect(da != nil && db != nil, "detail allocs failed") && ok
+    Stats s12 = stats(&t12)
+    ok = #expect(s12.allocs == 2 && s12.live_bytes == 32 && s12.live_blocks == 2, "detail: live ", s12.live_bytes, "/", s12.live_blocks) && ok
+    _ = a12.proc(a12.data, mem.AllocatorMode.Free, 0, 0, da, 16)
+    _ = a12.proc(a12.data, mem.AllocatorMode.Free, 0, 0, db, 16)
+    destroy(&t12)
+
+    if ok:
+        return 0
+    return 1

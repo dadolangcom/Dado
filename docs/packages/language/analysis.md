@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:analysis
 
@@ -7,7 +7,7 @@ point, and each function handed to `threads.spawn`), unless released.
 
 ## Declarations
 
-295 declarations, 28 public.
+300 declarations, 28 public.
 
 * `void consumers(^check.World w)`
 * `type Fails`

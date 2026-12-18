@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11.1 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:check
 
@@ -885,7 +885,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `Val narrow(^World w, ^Body b, u32 n)` — `v.(T)`: member `T` and whether the tag says so, as `(T, bool)`.
 * `void union_switch(^World w, ^Body b, u32 n, Val v)` — A `switch` over a union: an arm per member named, its binding the member.
 * `[]const char8 raw_members(^World w, u32 rw)` — A `cunion`'s members as `` `T name` ``, joined.
-* `const []const char8 DADO_VERSION = "1.0.0-rc.11.1"` — What `#DADO_VERSION` answers.
+* `const []const char8 DADO_VERSION = "1.0.0-rc.11.2"` — What `#DADO_VERSION` answers.
 * `const u32 NONE = 0xFFFFFFFF`
 * `const u8 K_FN = 0`
 * `const u8 K_FFN = 1`

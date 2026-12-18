@@ -1115,7 +1115,10 @@ holds a stale one (`WRN0803`). A function that grows a by-value
 parameter and neither answers nor keeps it loses the block
 (`LNT0830`). Through `^ref []T` the caller's run grows where it lives,
 `out^ = #append(out^, v)`. Only `#truncate` through a by-value copy is
-refused (`ERR0813`), since it answers nothing.
+refused (`ERR0813`), since it answers nothing. A `ref` made here — by
+`#make`, `#new`, `#copy`, `#format`, or a call that answers an owned
+`ref` — and neither freed, returned nor handed on before it goes out of
+scope is `LNT0831` (off by default; `--lint-leaks` turns it on).
 
 ```dado
 package doc_sample

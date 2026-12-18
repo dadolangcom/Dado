@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # Collection packages
 
@@ -61,6 +61,7 @@ Every package in the collections, with the first line of its own comment. `dado 
 * [core:mem/gc](core/mem/gc.md) — a conservative mark-sweep collector behind `mem.Allocator`.
 * [core:mem/libc](core/mem/libc.md) — C's heap behind the `Allocator` interface.
 * [core:mem/slab](core/mem/slab.md) — size classes over large chunks, behind the allocator interface.
+* [core:mem/track](core/mem/track.md) — a counting wrapper around another allocator, behind the…
 * [core:net](core/net.md) — core:net: IPv4 and IPv6 addresses, DNS, and TCP and UDP sockets.
 * [core:net/enet](core/net/enet.md) — core:net/enet: game sessions over ENet's reliable UDP, as two delivery…
 * [core:os](core/os.md) — the process: its arguments, its environment, who and where it…

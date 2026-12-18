@@ -10,6 +10,24 @@ is under **Breaking** (a removal is under **Removed**, and breaks a program that
 the old name or signature, the new one, and what to write instead. Diagnostic codes are the
 ones `dado explain` describes.
 
+## 1.0.0-rc.11.2 (2026-12-17)
+
+A point release for the compiler's memory. The language and the standard library are unchanged from rc.11.1: a program that compiled under rc.11.1 compiles and runs the same. The one change in the C a program is compiled to is the runtime's code for growing a run (see Changed): about a kilobyte more, and nothing else differs. On the planner's web build, the compiler's peak memory falls by about half (1,073 MB to 543 MB, one machine, three runs, median); wall time is unchanged within noise. `dado check`, `dado build` for a native target and `dado test` were not measured for this release.
+
+### Added
+
+- **`DADOC_TRACK=1` and `DADOC_TRACK=detail`** count the compiler's own allocations by phase (a counting allocator over the pipeline, `core:mem/track`) and print a table at exit. For finding where `dadoc` spends memory; the table itself is large, so a peak read while tracking is not the compiler's.
+- **`LNT0831`**: a `ref` minted here — by `#make`, `#new`, `#copy`, `#format`, or a call that answers an owned `ref` — and, on some way out, neither freed, returned nor handed on: the block is lost. Off by default; `--lint-leaks` turns it on, a warning while writing and an error under `--strict`.
+
+### Changed
+
+- **The runtime's heap grows by less.** A block of 256 KiB or more is resized by allocating the new block and copying (`calloc` plus copy) in place of `realloc`, and past 1 MiB a growing run gains a quarter instead of doubling, so a large run no longer leaves up to half its block unused.
+- **The web build holds each unit once.** A web unit's C is kept in one buffer, not three (two for the header); the script JavaScript is generated once; and the buffers are freed as soon as the manifest has read them. On the planner's web build this is most of the drop from 752 MB to 543 MB.
+
+### Fixed
+
+- **The compiler no longer leaks about 512 blocks it made and dropped.** Found by `--lint-leaks` and repaired across `dadoc`, `oracle`, `lsp`, `fix` and `fmt`; the compiler's memory use only, with no change to a program or to its diagnostics. On the planner's web build, 958 MB to 753 MB.
+
 ## 1.0.0-rc.11.1 (2026-12-16)
 
 A point release for memory and for one Windows fix. The language and the standard library are unchanged from rc.11: a program that compiled under rc.11 compiles and runs the same.
