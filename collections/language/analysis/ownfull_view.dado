@@ -1,0 +1,319 @@
+// Ownership level 3: releasing an arena. The blocks that may be made from it are dead from there,
+// and so is what points into one: a slot that may, a view or a pointer, keeps the sources in the
+// state, and each is stale once its source is released.
+package analysis
+
+import "language:check"
+import "language:diag"
+import "language:ir"
+import "language:types"
+
+// Whether a value of `ty` may hold a view or a pointer into a block it does not own.
+private bool of_borrows(^Full c, u32 ty, bool raw, i64 depth):
+    u32 r = of_core(c, ty)
+    if r == ir.NONE: return false
+    if depth > 4: return true
+    if r == u32(types.P_RAWPTR): return raw
+    u8 g = c.o.w.t.tag[r]
+    if g == types.T_SLICE || g == types.T_PTR: return true
+    if g == types.T_REF || g == types.T_MAP:
+        u32 el = of_elem(c, r)
+        return el != ir.NONE && of_borrows(c, el, raw, depth + 1)
+    if g == types.T_SOA: return of_borrows(c, c.o.w.t.a[r], raw, depth + 1)
+    if g == types.T_TUPLE || g == types.T_UNION:
+        []u32 ms = c.o.w.t.list(r)
+        for m in ms:
+            if of_borrows(c, m, raw, depth + 1): return true
+        return false
+    u32 el = ir.NONE
+    i64 n = 0
+    return c.o.w.t.uniform(r, &el, &n) && of_borrows(c, el, raw, depth + 1)
+
+private i64 of_vbase(^Full c):
+    return of_am(c) + of_am_width(c) * i64(1 + #len(c.push))
+
+// Each slot's state bits: the sources it may view, then those released under it.
+private i64 of_vbits(^Full c):
+    return 0 if #len(c.srot) == 0 else i64(#len(c.srot)) * (2 * c.nview + 1)
+
+private i64 of_escaped(^Full c):
+    return of_vbase(c) + 2 * c.nview * i64(#len(c.srot))
+
+private u8 of_vget(^Full c, ^ref []u64 s, i64 at):
+    u8 m = 0
+    for k in 0..<#len(c.srot):
+        if has(s, at + k): m = m | (u8(1) << u8(k))
+    return m
+
+private void of_vput(^Full c, ^ref []u64 s, i64 at, u8 m):
+    for k in 0..<#len(c.srot):
+        set(s, at + k, (m >> u8(k)) & 1 != 0)
+
+private i64 of_vat(^Full c, u32 sl):
+    return of_vbase(c) + 2 * i64(c.vslot[sl]) * i64(#len(c.srot))
+
+private u8 of_vmask(^Full c, ^ref []u64 s, u32 sl):
+    return 0 if c.vslot[sl] == ir.NONE else of_vget(c, s, of_vat(c, sl))
+
+private u8 of_vstale(^Full c, ^ref []u64 s, u32 sl):
+    return 0 if c.vslot[sl] == ir.NONE else of_vget(c, s, of_vat(c, sl) + i64(#len(c.srot)))
+
+// Slot `sl` may view `m` too, or with `over` only `m` and nothing released.
+private void of_vadd(^Full c, ^ref []u64 s, u32 sl, u8 m, bool over):
+    if c.vslot[sl] == ir.NONE: return
+    i64 at = of_vat(c, sl)
+    of_vput(c, s, at, m if over else m | of_vget(c, s, at))
+    if over: of_vput(c, s, at + i64(#len(c.srot)), 0)
+
+// The slots that follow what they view, and which locals a pointer or view may reach.
+private void of_views(^Full c):
+    ^ir.Fn f = c.f
+    c.nview = 0
+    if #len(c.srot) == 0: return
+    for sl in 0..<#len(f.slot_ty):
+        bool follow = (c.sf[sl] & (SL_LENT | SL_THRU)) != 0 || of_borrows(c, f.slot_ty[sl], true, 0)
+        c.vslot = #append(c.vslot, u32(c.nview) if follow else ir.NONE)
+        if follow: c.nview += 1
+    bool changed = true
+    for changed:
+        changed = false
+        for i in 0..<ir.count(f):
+            u8 op = f.op[i]
+            u32 d = f.dst[i]
+            u32 a = f.a[i]
+            if op == ir.O_SCOPE_END || op == ir.O_CHECK || d == ir.NONE || !of_bare(f, d): continue
+            if (op == ir.O_ADDR || op == ir.O_VIEW || op == ir.O_CONV && f.sub[i] == ir.CV_LEND) && a != ir.NONE && !ir.is_const(a) && (f.root[a] & ir.ROOT_GLOBAL) == 0:
+                if of_aim(c, f.root[d], f.root[a]): changed = true
+            if op == ir.O_INTRINSIC && f.sub[i] == check.B_MAP_SLOT:
+                u32 m = ir.args(f, i)[0]
+                if !ir.is_const(m) && of_copy_aims(c, f.root[d], f.root[m]): changed = true
+            if op == ir.O_SET || op == ir.O_CONV || op == ir.O_ADDR || op == ir.O_VIEW:
+                if a != ir.NONE && !ir.is_const(a) && (f.root[a] & ir.ROOT_GLOBAL) == 0 && of_borrows(c, f.slot_ty[f.root[d]], true, 0) && of_copy_aims(c, f.root[d], f.root[a]): changed = true
+            else:
+                for x in ir.args(f, i):
+                    if !ir.is_const(x) && (f.root[x] & ir.ROOT_GLOBAL) == 0 && of_borrows(c, f.slot_ty[f.root[d]], true, 0) && of_copy_aims(c, f.root[d], f.root[x]): changed = true
+
+private bool of_aim(^Full c, u32 sl, u32 at):
+    for k in 0..<#len(c.afrom):
+        if c.afrom[k] == sl && c.ato[k] == at: return false
+    c.afrom = #append(c.afrom, sl)
+    c.ato = #append(c.ato, at)
+    return true
+
+private bool of_copy_aims(^Full c, u32 to, u32 from):
+    bool changed = false
+    i64 n = #len(c.afrom)
+    for k in 0..<n:
+        if c.afrom[k] == from && of_aim(c, to, c.ato[k]): changed = true
+    return changed
+
+// The sources of the live blocks at, above or below operand `x`.
+private u8 of_blocks(^Full c, ^ref []u64 s, u32 x):
+    if x == ir.NONE || ir.is_const(x): return 0
+    Path p = of_path(c, x)
+    u8 m = 0
+    u32 q = of_first(c, p.root)
+    for q != ir.NONE:
+        if of_rel(c, q) != 0:
+            Bits v = of_get(c, s, q)
+            if v.live && !v.dead: m = m | v.from
+        q = c.pnext[q]
+    return m
+
+// What the slot `x` is rooted at may view.
+private u8 of_seen(^Full c, ^ref []u64 s, u32 x):
+    if x == ir.NONE || ir.is_const(x) || (c.f.root[x] & ir.ROOT_GLOBAL) != 0: return 0
+    return of_vmask(c, s, of_base(c, x))
+
+// What the value op `i` puts into its destination may view.
+private u8 of_value_views(^Full c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    u32 d = f.dst[i]
+    u32 a = f.a[i]
+    u32 dt = f.place_ty[d]
+    bool lent = of_bare(f, d) && (c.sf[f.root[d]] & (SL_LENT | SL_THRU)) != 0
+    if !lent && !of_borrows(c, dt, true, 0): return 0
+    u8 m = 0
+    if op == ir.O_ADDR || op == ir.O_VIEW: return of_seen(c, s, a) | of_blocks(c, s, a)
+    if op == ir.O_SET || op == ir.O_CONV:
+        if a == ir.NONE || ir.is_const(a): return 0
+        m = of_seen(c, s, a)
+        // A copy that does not own is a loan of what it was copied from.
+        if lent || !of_holds(c, dt) || op == ir.O_CONV && f.sub[i] == ir.CV_LEND: m = m | of_blocks(c, s, a)
+        return m
+    if op == ir.O_INTRINSIC && (f.sub[i] == check.B_MAKE || f.sub[i] == check.B_AL_NEW || f.sub[i] == check.B_MAP_MAKE || f.sub[i] == check.B_AL_FORMAT): return 0
+    bool takes = op == ir.O_MAKE || op == ir.O_INTRINSIC && oc_grow_op(f.sub[i])
+    u8 arenas = 0
+    for x in ir.args(f, i):
+        m = m | of_seen(c, s, x)
+        // What is moved in is owned, not viewed.
+        if !takes || !of_owner_opd(c, x): m = m | of_blocks(c, s, x)
+        if of_call_op(op): arenas = arenas | of_mask(c, c.ptrm[:], x) | of_mask(c, c.alm[:], x)
+    // A callee handed an arena may answer a view into it.
+    // A `rawptr` among them is taken to be the arena's own, as a mark's is.
+    if of_call_op(op) && !of_is_alloc(c, dt) && !of_is_ptr_to_arena(c, dt) && of_borrows(c, dt, false, 0): m = m | arenas
+    return m
+
+private bool of_is_ptr_to_arena(^Full c, u32 ty):
+    u32 t = of_pointee_ty(c, ty)
+    return t != ir.NONE && t in c.arenas
+
+private bool of_reads_stale(^Full c, u32 i):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    if op == ir.O_SCOPE_END || op == ir.O_CHECK: return false
+    if op == ir.O_MOVE && f.sub[i] == ir.MV_FREE: return false
+    return op != ir.O_INTRINSIC || f.sub[i] != check.B_LEN && f.sub[i] != check.B_MAP_LEN && f.sub[i] != check.B_DELETE && f.sub[i] != check.B_MAP_FREE && f.sub[i] != check.B_TRUNCATE
+
+// Operand `x`, read at op `i`, may not reach into a released arena.
+private void of_stale_read(^Full c, ^Flow fl, ^ref []u64 s, u32 i, u32 x):
+    ^ir.Fn f = c.f
+    if x == ir.NONE || ir.is_const(x) || (f.root[x] & ir.ROOT_GLOBAL) != 0 || !fl.report: return
+    u32 r = of_base(c, x)
+    u8 m = of_vstale(c, s, r)
+    if m == 0 || f.plo[x] == f.phi[x] && !of_borrows(c, f.place_ty[x], true, 0) && (c.sf[r] & (SL_LENT | SL_THRU)) == 0: return
+    if f.plo[x] != f.phi[x] && !of_borrows(c, f.place_ty[x], true, 0) && !of_derefs(f, x) && f.step[f.phi[x] - 1] == ir.ST_FIELD: return
+    for k in 0..<#len(c.srot):
+        if (m >> u8(k)) & 1 != 0:
+            of_say_stale(c, i, x, u32(k))
+            return
+
+private void of_view_sent(^Full c, ^Flow fl, ^ref []u64 s, u32 i, u32 x):
+    if (of_seen(c, s, x) & of_local_sources(c)) == 0 || !fl.report: return
+    for k in 0..<#len(c.srot):
+        if ((of_seen(c, s, x) & of_local_sources(c)) >> u8(k)) & 1 != 0: of_say_view_out(c, i, x, u32(k), AR_SENT)
+
+// Before op `i`: what it reads. Answers what its destination is to view.
+private u8 of_view_before(^Full c, ^Flow fl, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    u32 d = f.dst[i]
+    if #len(c.srot) == 0 || op == ir.O_SCOPE_END || op == ir.O_CHECK: return 0
+    bool out = false
+    if op == ir.O_RETURN && (of_seen(c, s, f.a[i]) & of_local_sources(c)) != 0:
+        out = true
+        for k in 0..<#len(c.srot):
+            if ((of_seen(c, s, f.a[i]) & of_local_sources(c)) >> u8(k)) & 1 != 0 && fl.report: of_say_view_out(c, i, f.a[i], u32(k), AR_RETURNED)
+    if of_reads_stale(c, i) && !out:
+        for k in 0..<3:
+            if ir.field_kind(op, k) == 'p': of_stale_read(c, fl, s, i, sz_opd(f, i, k))
+        for x in ir.args(f, i):
+            of_stale_read(c, fl, s, i, x)
+    if d != ir.NONE && !ir.is_const(d) && f.plo[d] != f.phi[d]: of_stale_read(c, fl, s, i, d)
+    if op == ir.O_INTRINSIC && f.sub[i] == check.B_CH_SEND:
+        for x in ir.args(f, i):
+            of_view_sent(c, fl, s, i, x)
+    if op == ir.O_SET && i + 1 < ir.count(f) && f.op[i + 1] == ir.O_MOVE && f.sub[i + 1] == ir.MV_SEND && f.a[i + 1] == d: of_view_sent(c, fl, s, i, f.a[i])
+    u8 m = 0
+    if op != ir.O_MOVE && d != ir.NONE && !ir.is_const(d): m = of_value_views(c, s, i)
+    of_view_args(c, s, i)
+    return m
+
+// After op `i`: its destination views `m`.
+private void of_view_after(^Full c, ^Flow fl, ^ref []u64 s, u32 i, u8 m):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    u32 d = f.dst[i]
+    if #len(c.srot) == 0 || op == ir.O_SCOPE_END || op == ir.O_CHECK: return
+    if op == ir.O_INTRINSIC && f.sub[i] == check.B_TRUNCATE:
+        []u32 xs = ir.args(f, i)
+        if #len(xs) == 2 && of_bare(f, xs[0]) && of_zero_const(c, xs[1]): of_vadd(c, s, f.root[xs[0]], 0, true)
+    if op == ir.O_MOVE || d == ir.NONE || ir.is_const(d): return
+    if (f.root[d] & ir.ROOT_GLOBAL) != 0:
+        of_view_escapes(c, fl, s, i, d, m)
+        return
+    u32 r = of_base(c, d)
+    if f.plo[d] == f.phi[d]:
+        of_vadd(c, s, r, m, true)
+        return
+    if m == 0: return
+    of_vadd(c, s, r, m, false)
+    u32 t = of_core(c, f.slot_ty[r])
+    if !of_derefs(f, d) && (t == ir.NONE || c.o.w.t.tag[t] != types.T_SLICE && c.o.w.t.tag[t] != types.T_PTR): return
+    bool local = false
+    for k in 0..<#len(c.afrom):
+        if c.afrom[k] != r: continue
+        local = true
+        of_vadd(c, s, c.ato[k], m, false)
+    if !local || r < f.params: of_view_escapes(c, fl, s, i, d, m)
+
+// A callee handed `&local` may keep there what it was handed beside it.
+private void of_view_args(^Full c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    if !of_call_op(f.op[i]): return
+    []u32 xs = ir.args(f, i)
+    u8 m = 0
+    for x in xs:
+        m = m | of_seen(c, s, x)
+        if !ir.is_const(x) && !of_owner_opd(c, x): m = m | of_blocks(c, s, x)
+    if m == 0: return
+    for x in xs:
+        u32 ad = of_addr(c, i, x) if !ir.is_const(x) else ir.NONE
+        if ad == ir.NONE || ir.is_const(f.a[ad]) || (f.root[f.a[ad]] & ir.ROOT_GLOBAL) != 0: continue
+        if of_borrows(c, f.place_ty[f.a[ad]], true, 0): of_vadd(c, s, of_base(c, f.a[ad]), m, false)
+
+// A view is stored where it is not followed.
+private void of_view_escapes(^Full c, ^Flow fl, ^ref []u64 s, u32 i, u32 d, u8 m):
+    u8 own = m & of_local_sources(c)
+    for k in 0..<#len(c.srot):
+        if (m >> u8(k)) & 1 == 0: continue
+        if (own >> u8(k)) & 1 == 0: set(s, of_escaped(c) + k, true)
+        else if fl.report: of_say_view_out(c, i, d, u32(k), AR_STORED)
+
+// The sources of `m` are released at op `i`: what may view a block of one is stale.
+private void of_stale_views(^Full c, ^ref []u64 s, u8 m, u32 i):
+    i64 n = #len(c.srot)
+    for sl in 0..<#len(c.vslot):
+        if c.vslot[sl] == ir.NONE: continue
+        i64 at = of_vat(c, u32(sl))
+        u8 hit = of_vget(c, s, at) & m
+        for k in 0..<#len(c.afrom):
+            if c.afrom[k] != u32(sl): continue
+            u32 q = of_first(c, c.ato[k])
+            for q != ir.NONE:
+                if c.rel[q] != 0 && c.died[q] == i && c.relat[q]: hit = hit | (u8(1) << u8(c.rel[q] - 1))
+                q = c.pnext[q]
+        if hit == 0: continue
+        of_vput(c, s, at + n, hit | of_vget(c, s, at + n))
+        c.vat[sl] = i
+
+// Source `k` is released at op `i`, or with `i` NONE its scope is left.
+private void of_release(^Full c, ^ref []u64 s, u8 m, u32 i, []const u32 skip):
+    if m == 0: return
+    for p in 0..<#len(c.proot):
+        c.relat[p] = false
+    for p in 0..<#len(c.proot):
+        Bits v = of_get(c, s, u32(p))
+        if !v.live || v.from & m == 0: continue
+        if v.dead:
+            // Gone on some path already: this release covers the rest.
+            if !of_owes(c, u32(p), v):
+                v.live = false
+                of_set(c, s, u32(p), v)
+            continue
+        bool filled = false
+        for q in skip:
+            if q == u32(p): filled = true
+        if filled: continue
+        for k in 0..<#len(c.srot):
+            if (v.from & m) >> u8(k) & 1 != 0: c.rel[p] = u8(k + 1)
+        c.relat[p] = true
+        c.died[p] = i
+        Bits now = v
+        if !of_owes(c, u32(p), v):
+            now = of_gone()
+            now.from = v.from
+        now.dead = true
+        now.dall = v.all
+        of_set(c, s, u32(p), now)
+    // An element of a run that died goes with it.
+    for p in 0..<#len(c.proot):
+        if c.pflag[p] & PL_SHARED == 0 || !c.relat[p]: continue
+        u32 q = of_first(c, c.proot[p])
+        for q != ir.NONE:
+            i64 n = i64(c.pn[q])
+            if c.relat[q] && n < i64(c.pn[p]) && c.ps[i64(c.plo[p]) + n] & PS_KIND == PS_INDEX && of_prefix(c, q, u32(p)):
+                of_set(c, s, u32(p), of_empty())
+            q = c.pnext[q]
+    of_stale_views(c, s, m, i)

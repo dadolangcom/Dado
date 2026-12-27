@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11.1 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:ir
 
@@ -10,7 +10,7 @@ with its family.
 
 ## Declarations
 
-137 declarations, 130 public.
+138 declarations, 131 public.
 
 * `u32 konst(u32 c)`
 * `bool is_const(u32 opd)`
@@ -136,6 +136,7 @@ with its family.
 * `const u8 H_NAMES_CALLER = 2`
 * `const u8 H_FAILABLE = 4`
 * `const u8 H_BROKEN = 8` — Its check raised an error: analysis skips it.
+* `const u8 H_NO_INLINE = 16` — An `export`, or one with `@symbol(...)`: C is promised its symbol, so its body stays its own.
 * `type Fn` — One function's IR. `node` is item-relative (from the item's first node),…
 * `void Fn.free(^self)`
 * `void fit(^Fn f)` — A function's arrays at their own lengths, once its body is built: grown…

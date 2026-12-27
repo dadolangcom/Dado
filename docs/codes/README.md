@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # Diagnostic codes
 
@@ -178,8 +178,16 @@ Every code `dadoc` reports. Each is stable within a major version; its page says
 | [ERR0827](ERR0827.md) | error | one call handed both a view into a block and the handle to it, where the callee may move the block and then read or write through the view |
 | [ERR0828](ERR0828.md) | error | a `#truncate` to a count the compiler can see is negative, which is no length a run can have |
 | [ERR0829](ERR0829.md) | error | the handle a growth verb answers, dropped — the run it was handed has moved, and nothing holds the block |
+| [ERR0839](ERR0839.md) | error | the files of one package declare different `@ownership(<level>)` levels |
 | [LNT0830](LNT0830.md) | lint | a `ref` parameter grown here and, on some way out, neither answered nor kept: the caller's handle is stale and the block is lost |
 | [LNT0831](LNT0831.md) | lint | an owned `ref` made here and, on some way out, neither freed, returned nor handed on: the block is lost |
+| [LNT0832](LNT0832.md) | lint | an owned `ref` read after it moved: it was copied into another owner, a call, a value built or a run, and the place holds nothing until it is rebound |
+| [LNT0833](LNT0833.md) | lint | an owned `ref` freed or moved by what is only lent it: the block stays its owner's, so two places would own it |
+| [LNT0834](LNT0834.md) | lint | a by-value `ref` parameter that, on some way out, is neither freed, returned, stored nor handed on: the callee took the caller's block and lost it |
+| [LNT0835](LNT0835.md) | lint | an owner place reached through a pointer that, on some way out, is left dead: its block moved out and the place was neither reset to `nil` nor refilled |
+| [LNT0836](LNT0836.md) | lint | an owned `ref` rebound while it still owns a block: the old block is lost |
+| [LNT0837](LNT0837.md) | lint | an owner inside a local value still holds a block where the value goes out of scope |
+| [LNT0838](LNT0838.md) | lint | a block is used after its arena released it, or gets where it may outlive the arena; or an arena is never released |
 | [ERR0901](ERR0901.md) | error | an initializer that is not a compile-time constant |
 | [ERR0902](ERR0902.md) | error | a division or remainder by a zero the compiler can see |
 | [ERR0903](ERR0903.md) | error | a `when` condition over a constant more than one package declares, which import order would otherwise resolve |

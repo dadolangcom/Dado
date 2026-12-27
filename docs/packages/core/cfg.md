@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # core:cfg
 

@@ -1,6 +1,6 @@
 # language:syntax
 
-Dado's front end, in Dado (PORT.md P1): the lexer, interning, the parser
+Dado's front end, in Dado (the port of `dadoc`'s front end): the lexer, interning, the parser
 (flat tree, recovery, today's parse diagnostics), item hashes and the
 normalised tree dump.
 
@@ -17,7 +17,7 @@ normalised tree dump.
 | `parse.dado` | `parse(src, &t, dados) -> Ast`, the `Parser` (tokens, marks/rewind, the scratch stack lists are built on, diagnostics, recovery) |
 | `decl.dado`, `foreign.dado`, `types.dado`, `expr.dado`, `stmt.dado`, `misc.dado` | the grammar, by dado_parse's modules: items and members, attributes and `foreign`, types, Pratt expressions and lambdas, statements, the misplaced-`try` and misread-conversion refusals, classes |
 | `hash.dado` | per-item `sig`/`body` hashes (128-bit) into `Ast.hashes` |
-| `tree_dump.dado` | `dump_tree`, `port/oracle/tree-dump.md`'s format |
+| `tree_dump.dado` | `dump_tree`, the normalised tree dump (used by `tools/dadoc`) |
 
 `Tokens` is 13 B/token with ends and interning (`end` is stored: the parser
 needs every node's byte span). A node is a row of 21 B plus its list in
@@ -33,9 +33,8 @@ text); layout tokens are left out, so a moved item keeps both
 text run. Regions keep their levels on the one `indents` stack (a base index
 per region), so nothing is copied when a lambda body opens.
 
-The program `port/syntax-tokens` prints `dadoc --emit=tokens` output; the files
-it is given are one compilation (offsets and dadoc's end-of-file `1:1` quirk
-follow). dadoc's other `--` flags are ignored. `--bench N files…` times `lex`.
+(A program that printed `dadoc --emit=tokens` output
+for the oracle and timed `lex`, was removed with the oracle, 2026-12-18.)
 
 ## Numbers (2026-11-03, aarch64 VM, one core, gcc -O2)
 
@@ -48,9 +47,8 @@ follow). dadoc's other `--` flags are ignored. `--bench N files…` times `lex`.
   builds are the same speed.
 * Allocations: about 8.5 per file per lex (arrays reserved from the file's size).
 
-The program `port/syntax-tree` is the Dado side of the `trees`,
-`parse-diagnostics` and `rejects` oracles (`syntax-tree FILE`), and
-`--bench N files…` times lex + intern + parse.
+(A program that was the Dado side of the `trees`,
+`parse-diagnostics` and `rejects` oracles was removed with them, 2026-12-18.)
 
 ## Parser numbers (2026-11-04, same machine)
 

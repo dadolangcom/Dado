@@ -23,8 +23,8 @@
 //@ method. Inside a method, `self` is viewed by the declaration that wrote
 //@ the method, whatever the caller's view called its slots.
 //@
-//@ Every method takes a receiver, `self` or `^self`, written first with no
-//@ type; a function of no receiver is a package-level function. `Self`
+//@ Every method takes a receiver, `self`, `^self` or `^const self`, written
+//@ first with no type; a function of no receiver is a package-level function. `Self`
 //@ names the declaration inside its own body. A slot and a method may not
 //@ share a name, because `v.name` answers exactly one of them, and a
 //@ method is no more visible than its type — an unmarked method is
@@ -33,7 +33,8 @@
 //@ there.
 //@
 //@ A method is a function in every other way. `Vec2.len2` names it as a
-//@ value — `f32(Vec2)`, or `void(^Vec2, f32)` for `^self` — and it is
+//@ value — `f32(Vec2)`, `void(^Vec2, f32)` for `^self`, or
+//@ `f32(^const Vec2)` for `^const self` — and it is
 //@ emitted as a direct function, dropped when nothing reaches it.
 
 //@ types/methods 32
@@ -43,8 +44,8 @@
 //@ calls: `type Sprite: (Vec2, i32 id)` makes `s.len2()` call `Vec2.len2`
 //@ on a `Vec2` rebuilt from the positions `Vec2`'s slots were spliced
 //@ into. Embedding splices slots, so there is no `Vec2` object inside a
-//@ `Sprite` for a `^self` method to point at: a promoted `^self` method is
-//@ refused at the call, naming the member to hold instead. Two embedded
+//@ `Sprite` for a `^self` or `^const self` method to point at: a promoted
+//@ one is refused at the call, naming the member to hold instead. Two embedded
 //@ members bringing one method name, or a method and a slot, are refused
 //@ at the declaration, as two slots are; a method the embedder writes
 //@ itself collides with a promoted one rather than hiding it.
@@ -72,12 +73,14 @@
 //@ call to a function makes. The receiver is passed first, the way the
 //@ method takes it:
 //@
-//@ | receiver written | `self` | `^self` |
-//@ |---|---|---|
-//@ | a place: a name, `s[i]`, `p^` | a copy of it | its address |
-//@ | a temporary `make()`, a `const` | a copy of it | refused — bind it first |
-//@ | a `^T` | a copy of what it points at | passed as is |
-//@ | a `ref T` | a copy of what it holds | the pointer it lends |
+//@ | receiver written | `self` | `^self` | `^const self` |
+//@ |---|---|---|---|
+//@ | a place: a name, `s[i]`, `p^` | a copy of it | its address | its address |
+//@ | a place reached through `const`, a by-value `self` | a copy of it | refused | its address |
+//@ | a temporary `make()`, a constant | a copy of it | refused — bind it first | refused — bind it first |
+//@ | a `^T` | a copy of what it points at | passed as is | passed as is |
+//@ | a `^const T` | a copy of what it points at | refused | passed as is |
+//@ | a `ref T` | a copy of what it holds | the pointer it lends | the pointer it lends |
 //@
 //@ Through at most one `^` or `ref`: a `^^Vec2` is not a receiver. A
 //@ method is called, so `v.len` with no call is refused and names the

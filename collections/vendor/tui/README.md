@@ -445,7 +445,7 @@ to need two naming conventions.**
 * the same harness's `test_input.py` — 55 checks under a **real pty**: the
   diff compositor, the SGR stream, key decoding, focus, mouse, wheel, resize,
   the claiming rule, and that quitting restores the terminal. It runs after
-  `./dado build archive/dashboard/smoke`. The harness parses the emitted
+  the dashboard smoke program is built. The harness parses the emitted
   escape stream back into a grid, so the assertions are about what a terminal
   would show.
 

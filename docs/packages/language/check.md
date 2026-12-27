@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11.2 -->
+<!-- dadoc 1.0.0-rc.12 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:check
 
@@ -7,7 +7,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 
 ## Declarations
 
-1650 declarations, 988 public.
+1667 declarations, 1003 public.
 
 * `const u8 B_AL_GET = 90`
 * `const u8 B_AL_HEAP = 91`
@@ -37,6 +37,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `type Local`
 * `type Head` — An open body (BLOCK, LOOP, IF) and, for a loop, where `continue` goes.
 * `type Body`
+* `void Body.free(^self)`
 * `const u8 V_VAL = 0` — The value of an expression: an operand and its type (NONE: already…
 * `const u8 V_LIT = 1`
 * `const u8 V_TYPE = 2`
@@ -50,7 +51,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `Val bad()`
 * `Val value(u32 opd, u32 ty)`
 * `void silent(^World w, ^Body b, Val v, u32 n)` — The backstop for a dropped statement: a `bad()` value means "already…
-* `syntax.Ast tree(^World w, ^Body b)`
+* `^syntax.Ast tree(^World w, ^Body b)`
 * `` const []const char8 LINT_STRICT = "This is a lint, an error here because `dado` check/build/run/test pass `--strict`; `--lenient` makes it a warning" `` — The note on a lint: what makes it an error, and the switch that does not.
 * `void err(^World w, ^Body b, u32 n, u16 code, []const char8 msg, []const char8 help = "", []const char8 why = "")`
 * `void err_tok(^World w, ^Body b, u32 n, u16 code, []const char8 msg, []const char8 help = "")`
@@ -166,7 +167,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `const u8 B_SCRIPT_ERROR = 57`
 * `const u8 B_TRACE = 58`
 * `const u8 B_LOCATION = 59`
-* `const u8 B_UNCONST = 60`
+* `const u8 B_UNCONST = 88`
 * `const u8 M_DEFAULT_ALLOCATOR = 100`
 * `const u8 M_STACK_RUNG = 101`
 * `const u8 M_RETURN_ALLOCATOR = 102`
@@ -452,9 +453,11 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `u32 job(^World w, u32 d, u32 pack)` — The C name of declaration `d`'s body over `pack`, queued the first time.
 * `[]const char8 pkg_key(^World w, u32 p)` — `_` doubled, so `a_b` and `a__b` stay apart from the separators.
 * `[]const char8 mangle([]const char8 s)`
-* `bool entry_decl(^World w, u32 d)` — The program's entry: `main` of the main package, or in a `@test` build…
-* `void program(^World w)` — Every body reached from `main`, checked in queue order. ERR0301 when the…
+* `bool entry_decl(^World w, u32 d)` — The program's entry: `main`, or in a `@test` build each test file's `test()`.
+* `void program(^World w)` — Every body reached from `main`, checked in queue order; ERR0301 when there is no `main`.
 * `bool own_binders(^World w, u32 d)` — Whether `d` is a method of a declared type that binds a type of its own.
+* `void quiet_bodies(^World w)` — A build's pass over the bodies of collection packages whose findings are errors.
+* `void shed_quiet(^World w)` — Gives back what `quiet_bodies` added to every table lowering reads.
 * `void unlint(^World w)` — LNT0412 is for a program that otherwise checks.
 * `[]const char8 shape_c_name(^types.Types t, u32 r)` — The C name the lowering gives shape `r` (a tuple, array, union, function…
 * `void foreign_mangled(^World w)`
@@ -499,6 +502,14 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `Val matrix_op(^World w, ^Body b, u32 n, []const char8 op, Val l, Val r, u32 at, u32 rn, ^bool ok)` — `l op r` when a side is a matrix and the tag answers it; `ok` false to…
 * `Val transpose_(^World w, ^Body b, u32 n, []u32 args, []const char8 said)` — `#transpose(m)`: a matrix's two dimensions swapped (it keeps its tag), or…
 * `u32 shape_of(^World w, u32 f, u32 n)` — `typeof(p)`: the type of an inert place; `shapeof(p)` its shape (no name,…
+* `bool is_ownership_code(u16 code)`
+* `bool own_scoped(^World w, u32 pkg)` — In scope for --ownership-in's level: the root project's own packages, or one it names.
+* `u8 own_level(^World w, u32 pkg)` — Level of `pkg`: its `@ownership`, else --ownership (a collection's at most 1).
+* `bool own_severe(^World w, u32 pkg)` — Findings of `pkg` are errors: level 2 or more, and in scope.
+* `bool own_declared_dep(^World w, diag.Diag d)` — A declared dependency's finding: --strict leaves it a warning.
+* `bool own_kept(^World w, diag.Diag d)` — A finding in a body only `all_bodies` checked is kept: an error's, or LNT0831 at level 1.
+* `bool own_kept_lib(^World w, diag.Diag d)` — A finding in a body only the library pass checked is kept when it is an error.
+* `bool own_lib_level2(^World w)` — Some collection package's unreached bodies are held to level 2 or more.
 * `type WV` — A `where` value: k 0 not read here, 1 bool, 2 arity, 3 type.
 * `void where_check(^World w, u32 d)` — A `where` refused where it is declared (ERR0920 and its staged forms):
 * `WV wv(^World w, u32 d, u32 x, u32 env)` — `where` expression `x` of template `d` under bindings `env`.
@@ -613,6 +624,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `Val s_slice(^World w, ^Body b, u32 n)` — `xs[a..<b]` and `s[a..=b]`: a new array, or a string.
 * `const u8 K_CLASS = 15`
 * `type SClass`
+* `void SClass.free(^self)`
 * `const [6][]const char8 S_BUILTINS = ("print", "println", "string", "int", "float", "bool")`
 * `bool ds_file(^World w, u32 f)`
 * `bool ds_at(^World w, u32 f, u32 n)` — Whether node `n` of file `f` is DadoScript: a `.dados` file, or inside a…
@@ -627,7 +639,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `bool s_enum(^World w, u32 ty)` — Whether `ty` is a script's enum.
 * `u32 s_enum_zero(^World w, u32 ty)` — Its first member.
 * `ref [][]const char8 s_enum_names(^World w, u32 d, []u32 seen)` — A script enum's members in order, but those in `seen` (konsts).
-* `[]const char8 s_ticked(ref [][]const char8 xs)`
+* `[]const char8 s_ticked([][]const char8 xs)`
 * `Val s_no_member(^World w, ^Body b, u32 n, u32 d)` — ERR0410: `Mood.Happy`.
 * `u8 s_switch_on(^World w, ^Body b, u32 at, u32 ty)` — What a script's `switch` is over: 1 its enum, 2 `int` or `string`, 3 refused.
 * `void s_case_wrong(^World w, ^Body b, u32 vn, u32 ty, u32 got)`
@@ -851,6 +863,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `void trait_head(^World w, u32 t)` — A trait's head, once: ERR0535 for an `extends` naming a type, and for a…
 * `[]const char8 head_text(^World w, u32 f, u32 n)` — `void draw(self)`: a method's head as written.
 * `void conform(^World w, u32 d, u32 ty, u32 env = NONE)` — Type `d` (row `ty`) takes on each trait its head names: ERR0535, ERR0536,…
+* `[]const char8 receiver(^syntax.Ast a, u32 rc)`
 * `bool implements(^World w, u32 ty, u32 t)` — Whether the type declaration behind `ty` takes trait `t` on.
 * `[]const char8 trait_spelled(^World w, u32 t, u32 f, u32 here)` — How file `f` spells trait `t`: bare in its own package, through `f`'s…
 * `[]const char8 pkg_label(^World w, u32 p)` — A package as a repair names it: its name.
@@ -885,7 +898,7 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `Val narrow(^World w, ^Body b, u32 n)` — `v.(T)`: member `T` and whether the tag says so, as `(T, bool)`.
 * `void union_switch(^World w, ^Body b, u32 n, Val v)` — A `switch` over a union: an arm per member named, its binding the member.
 * `[]const char8 raw_members(^World w, u32 rw)` — A `cunion`'s members as `` `T name` ``, joined.
-* `const []const char8 DADO_VERSION = "1.0.0-rc.11.2"` — What `#DADO_VERSION` answers.
+* `const []const char8 DADO_VERSION = "1.0.0-rc.12"` — What `#DADO_VERSION` answers.
 * `const u32 NONE = 0xFFFFFFFF`
 * `const u8 K_FN = 0`
 * `const u8 K_FFN = 1`
@@ -900,100 +913,102 @@ verb's allocator argument, `using`, `#new`, and `#caller`'s hand-over.
 * `const u8 K_FSTRUCT = 10`
 * `const u8 K_FVAR = 11`
 * `const u8 K_TRAIT = 12`
-* `const u8 K_FBIND = 13` — A bound `foreign` block (`foreign sys "stdio.h":`): its items are `sys.x`.
+* `const u8 K_FBIND = 13`
 * `const u8 K_UNION = 14`
 * `const u32 BOUND_PKG = 0x80000000`
-* `type Decl` — `ty` is a function's FUNC row, a constant's type, a type's own row; a…
-* `type Job` — A body to check: a declaration, the instance it is over (`instance.dado`;…
+* `type Decl` — `ty`: a FUNC row, a constant's type or a type's row; a method's `block` is its type.
+* `type Job` — A body to check: a declaration, its instance (NONE if none) and its C name.
+* `type QuietMarks` — Table lengths and dispatch arms from before a build's library pass.
 * `type World`
-* `ref []u64 g_watch_reg` — The watch's scope regions by depth (lo << 32 | hi + 1, 0: none) and the…
+* `ref []u64 g_watch_reg`
 * `ref []WLocal g_watch_names`
-* `ref []u64 g_when_taken` — Each `when` among the declarations that was decided, and the arm it took…
+* `ref []u64 g_when_taken`
 * `{u32: u8} g_keyed_clean`
 * `type WLocal` — One binding a watched scope holds: kind 0 local, 1 parameter, 2 const.
-* `type WPoint` — `dadoc query` (tools/dadoc/inspect.dado): many watched bytes of the file…
+* `type WPoint`
 * `ref []WPoint g_watch_pts`
 * `ref []WLocal g_wp_names`
-* `bool g_wr_on` — `dadoc query peek`: every scope overlapping `g_wr_lo..<g_wr_hi` (when…
+* `bool g_wr_on`
 * `u32 g_wr_lo`
 * `u32 g_wr_hi`
 * `ref []WLocal g_wr_names`
-* `type HRun` — A call from Dado into a script carrying runs (Rust's container helper):
+* `type HRun`
+* `void HRun.free(^self)`
 * `World world(^index.Program p, []const char8 os = "UNKNOWN_OS", []const char8 arch = "UNKNOWN_ARCH", []const char8 endian = "UNKNOWN_ENDIAN")`
-* `u32 tstr(^World w, []const char8 s)` — `s` as a type-table string, through a held copy (the table may move).
-* `[]const char8 name_of(^World w, u32 sym)` — A held copy: views into the tables do not survive their growth.
-* `[]const char8 shown(^World w, u32 ty)` — A type as messages spell it: as source writes it, the spelling an editor…
-* `[]const char8 named(^World w, u32 ty)` — A type by its declared name, as messages spell it.
-* `[]const char8 shape_text(^World w, u32 ty)` — A type written out in full, as `#spell` folds it and the build manifest…
-* `[]const char8 name_text(^World w, u32 ty)` — A type by its declared name, as the build manifest spells it.
-* `bool nameless(^World w, u32 ty)` — The declaration `name` of package `pkg`, or NONE; the interface job runs…
+* `u32 tstr(^World w, []const char8 s)`
+* `[]const char8 name_of(^World w, u32 sym)`
+* `[]const char8 shown(^World w, u32 ty)`
+* `[]const char8 named(^World w, u32 ty)`
+* `[]const char8 shape_text(^World w, u32 ty)`
+* `[]const char8 name_text(^World w, u32 ty)`
+* `bool nameless(^World w, u32 ty)`
 * `u32 lookup(^World w, u32 pkg, u32 name)`
-* `u32 bare(^World w, u32 f, u32 n)` — Name `n` of file `f`: this package's declaration, or the one a dot import…
+* `u32 bare(^World w, u32 f, u32 n)` — Name `n` of file `f`: this package's declaration, or a dot import's bare one (ERR0309).
 * `[]const char8 either([][]const char8 xs)`
 * `void dot_clashes(^World w, u32 pkg)` — ERR0310: a declaration of a file that a dot import of it already names.
-* `void declare(^World w, u32 pkg)` — The interface job's listing: every item, `when` arms decided.
+* `void declare(^World w, u32 pkg)`
 * `bool valued(u8 k)`
-* `bool typeish(u8 k)` — Whether a declaration kind names a type.
-* `bool c_array(^World w, u32 ty)` — A C array: Dado's `[N]T`, which C passes and names differently.
+* `bool typeish(u8 k)`
+* `bool c_array(^World w, u32 ty)`
 * `bool foreign_kind(u8 k)`
-* `bool is_fstruct(^types.Types t, u32 ty)` — Whether `ty` is (a name for) a `foreign` type the header declares.
-* `u64 align_n(^World w, u32 f, u32 an)` — `@align(n)`'s n (ERR1026); 0 when refused.
-* `u32 one_row(^types.Types t, u32 ty)` — The header struct of one slot `ty` names (A2 makes it its slot in Dado,…
-* `u32 slot_ty(^types.Types t, u32 ty, u32 i)` — Slot `i`'s type of `ty`, a one-slot header struct's its body.
-* `[]const char8 fbound_name(^World w, u32 d)` — A `foreign` declaration's name, through its bound block's (`other.Handle`).
-* `void say(^World w, u32 f, u32 base, u32 lo, u32 hi, u16 code, []const char8 msg, []const char8 help, []const char8 why = "")` — A diagnostic over `lo..hi` of file `f`, relative to `base`.
-* `void fix_last(^World w, i64 before, u32 f, u32 base, u32 lo, u32 hi, []const char8 with, u8 how, []const char8 title)` — A quick fix on the diagnostic `say` just added, if it added one (the list…
-* `bool builtin_tname(^World w, u32 f, u32 lo, u32 hi, []const char8 pre, []const char8 name, []const char8 what, u8 door, u32 pkg = NONE, u8 phase = diag.PH_INTERFACE)` — The same over node `n`'s main token.
-* `u64 name_span(^World w, u32 f, u32 n)` — A token's span, a leading `$` left off.
-* `void drop_quiet(^World w, i64 from)` — What passes after `w.d.list[from]` said inside a body only `all_bodies`
+* `bool is_fstruct(^types.Types t, u32 ty)`
+* `u64 align_n(^World w, u32 f, u32 an)`
+* `u32 one_row(^types.Types t, u32 ty)`
+* `u32 slot_ty(^types.Types t, u32 ty, u32 i)`
+* `[]const char8 fbound_name(^World w, u32 d)`
+* `void say(^World w, u32 f, u32 base, u32 lo, u32 hi, u16 code, []const char8 msg, []const char8 help, []const char8 why = "")`
+* `void fix_last(^World w, i64 before, u32 f, u32 base, u32 lo, u32 hi, []const char8 with, u8 how, []const char8 title)`
+* `bool builtin_tname(^World w, u32 f, u32 lo, u32 hi, []const char8 pre, []const char8 name, []const char8 what, u8 door, u32 pkg = NONE, u8 phase = diag.PH_INTERFACE)`
+* `u64 name_span(^World w, u32 f, u32 n)`
+* `void drop_quiet(^World w, i64 from, bool own_only = false)` — Drops findings in bodies only `all_bodies` or the library pass checked, bar the kept ones.
 * `void say_tok(^World w, u32 f, u32 base, u32 n, u16 code, []const char8 msg, []const char8 help, []const char8 why = "")`
-* `u32 resolve(^World w, u32 d)` — A declaration's signature, resolved once; a cycle answers what is known…
-* `void pack_decl(^World w, u32 d)` — A `..#any` pack's declaration, checked once whatever the calls are (rc.9's):
-* `u32 fn_type(^World w, u32 d)` — A function's or method's FUNC row, under the current instance.
-* `bool instance_head(^World w, u32 f, u32 n)` — Whether written `R(…)` names a generic type's instance.
-* `type Embed` — A spliced (embedded) member: `outer` holds `inner`'s slots from `at`.
+* `u32 resolve(^World w, u32 d)`
+* `void pack_decl(^World w, u32 d)`
+* `u32 fn_type(^World w, u32 d)`
+* `bool instance_head(^World w, u32 f, u32 n)`
+* `type Embed`
 * `const [37][]const char8 C_KEYWORDS = ("auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary")`
 * `u32 method_named(^World w, u32 d, []const char8 s)`
-* `[]u32 params(^World w, u32 d)` — The parameter nodes of a function declaration.
-* `bool thread_local(^World w, u32 d)` — The `Sink` shape, named on first mention.
+* `[]u32 params(^World w, u32 d)`
+* `bool thread_local(^World w, u32 d)`
 * `u32 amode(^World w)` — `AllocatorMode`: `i32` under a name (structural), members 0 to 3.
 * `const [4][]const char8 MODES = ("Alloc", "Resize", "Free", "FreeAll")`
-* `u32 alloc_ty(^World w)` — The allocator shape, `(rawptr(rawptr, AllocatorMode, u64, u64, rawptr, u64) proc, rawptr data)`.
+* `u32 alloc_ty(^World w)`
 * `u32 sink(^World w)`
-* `u32 resolve_type(^World w, u32 f, u32 n)` — A written type. Unknown names are ERR0401 and answer NONE.
-* `void foreign_facts(^World w)` — The `foreign` clauses of every loaded file, once each: ERR1011 (one macro…
-* `void file_blocks(^World w, u32 f, ^ref []u32 out)` — The `foreign` blocks of file `f`, through the `when` arms that hold.
-* `u32 c_name(^World w, u32 d)` — A foreign declaration's C name: its `@c("…")` / written string, else its name.
-* `void reach_foreign(^World w, u32 f, u32 n)` — Notes foreign block `n` of file `f` as reached.
-* `[]const char8 block_header(^World w, u64 key)` — The header `foreign` block `key` (file, node) names.
-* `bool block_defines(^World w, u64 key)` — Whether `foreign` block `key` carries a `define` clause: it says how its…
-* `bool binds_header(^World w, u32 pk, []const char8 h)` — Whether package `pk` binds header `h`: a `foreign` block of it, in a `when`
-* `bool reaches_header(^World w, []const char8 h)` — Whether a reached `foreign` block names header `h`.
-* `[]const char8 foreign_heads(^World w)` — What the reached `foreign` blocks put before the prelude: `define`s, then…
-* `bool export_fn(^World w, u32 i)` — The build manifest's facts about the C a program brings: `inline-c <file>…
+* `u32 resolve_type(^World w, u32 f, u32 n)`
+* `void foreign_facts(^World w)`
+* `void file_blocks(^World w, u32 f, ^ref []u32 out)`
+* `u32 c_name(^World w, u32 d)`
+* `void reach_foreign(^World w, u32 f, u32 n)`
+* `[]const char8 block_header(^World w, u64 key)`
+* `bool block_defines(^World w, u64 key)`
+* `bool binds_header(^World w, u32 pk, []const char8 h)`
+* `bool reaches_header(^World w, []const char8 h)`
+* `[]const char8 foreign_heads(^World w)` — `flags "-Wno-X"` quiets one header: it is wrapped in `#pragma GCC diagnostic` push, ignored, pop.
+* `bool export_fn(^World w, u32 i)` — Whether function `i` is an `export`: a package function compiled under its own name (`c-export`).
 * `[]const char8 c_facts(^World w)`
-* `type Spawn` — A `threads.spawn` call: its body's declaration (NONE outside one) and where.
+* `type Spawn`
 * `type Where`
-* `Where where(^World w, u32 f, u32 item, u32 n)` — Where node `n` of file `f` starts (`item` is the node it is relative to).
-* `[]const char8 nearest([]const char8 wrong, [][]const char8 pool)` — The one name of `pool` near enough to `wrong` to offer (a third of the…
+* `Where where(^World w, u32 f, u32 item, u32 n)`
+* `[]const char8 nearest([]const char8 wrong, [][]const char8 pool)` — The one name of `pool` near enough to `wrong` to offer, else "".
 * `[]const char8 vis_word(u32 v)`
 * `i64 bitfield(^World w, u32 f, u32 m, u32 mt, []const char8 tn)` — A foreign member's width `: W` (ERR1023 when C could not lay it out so); -1 when refused.
 * `void detached(^World w, u32 f, u32 n, []const char8 under)` — ERR0524: names in a member list no binding views (under `[N]`, `^`, …).
-* `bool flex(^World w, u32 f, u32 n)` — `[_]T`, C's flexible array member.
+* `bool flex(^World w, u32 f, u32 n)`
 * `bool flex_beside(^World w, u32 f, u32 n, u32 e)` — A header struct ending in `[_]T` laid out beside another (ERR1022).
-* `u32 c_named_list(^World w, u32 f, u32 tn, []const char8 tag)` — A header struct's member list written with a name, `(i32 x, …) inner`: a…
-* `u32 cnl_shape(^World w, u32 t)` — `t` resolved, a header's named member list taken for its shape.
-* `u32 fs_row(^World w, u32 ty)` — The header struct row `ty` names (through Dado names and qualifiers), or NONE.
-* `u32 fpos_refused(^World w, u32 ty)` — Rust's `foreign_position_refused`: the shape of a header struct (or a…
-* `u32 fwin_refused(^World w, u32 ty)` — Rust's `foreign_window_refused`: no window over a header struct's slots…
-* `bool fs_nominal(^World w, u32 ty)` — A header struct with no Dado shape to be one type with (bits, a flexible tail).
-* `bool two_spellings(^World w, u32 x, u32 y)` — Pointees `x` and `y` are one type spelled twice in C: a header's…
-* `u32 incomplete_in(^World w, u32 ty, i64 depth)` — The `@incomplete` foreign type `ty` holds by value (a run's elements…
+* `u32 c_named_list(^World w, u32 f, u32 tn, []const char8 tag)` — A header struct's member list written with a name, `(i32 x, …) inner`: a distinct type.
+* `u32 cnl_shape(^World w, u32 t)`
+* `u32 fs_row(^World w, u32 ty)`
+* `u32 fpos_refused(^World w, u32 ty)` — A header struct shape whose slots a computed index cannot reach in C, or NONE.
+* `u32 fwin_refused(^World w, u32 ty)`
+* `bool fs_nominal(^World w, u32 ty)`
+* `bool two_spellings(^World w, u32 x, u32 y)`
+* `u32 incomplete_in(^World w, u32 ty, i64 depth)` — The `@incomplete` foreign type `ty` holds by value, or NONE.
 * `bool inc_refuse(^World w, u32 f, u32 lo, u32 hi, u32 ty, []const char8 what, u32 base = 0)` — ERR1002 where `what` (written `lo..hi` of file `f`) holds an `@incomplete` type by value.
-* `bool unbroken(^World w, u32 x, u32 to, ^ref []u32 seen)` — Whether `x` reaches named row `to` through names, pointers, windows, maps…
-* `bool anon_find(^World w, u32 ty, []const char8 s, ^ref []u32 path)` — The slot path to `s` through type `ty`'s anonymous members, into `path`.
-* `bool anon_node(^World w, u32 f, u32 tn, []const char8 s, ^ref []u32 path)` — The same through member list node `tn` of file `f` (nested lists recursed).
-* `bool contract_decl(^World w, u32 d)` — A `contract`: a `type` of function references, tagged.
+* `bool unbroken(^World w, u32 x, u32 to, ^ref []u32 seen)` — Whether `x` reaches row `to` through names, pointers, windows, maps and function types alone.
+* `bool anon_find(^World w, u32 ty, []const char8 s, ^ref []u32 path)`
+* `bool anon_node(^World w, u32 f, u32 tn, []const char8 s, ^ref []u32 path)`
+* `bool contract_decl(^World w, u32 d)`
 * `bool contract_slots(^World w, u32 d, bool say_)` — Every slot a function reference; ERR0520 said where one is not (`say`).
-* `u32 contract_reached(^World w, u32 ty, bool top, ^ref []u32 seen)` — The contract declaration `ty` reaches, as written (`top`: `ty` itself counts).
+* `u32 contract_reached(^World w, u32 ty, bool top, ^ref []u32 seen)`
 * `bool contract_refused(^World w, u32 f, u32 base, u32 lo, u32 hi, u32 ty, []const char8 what)` — ERR0921: a contract written where a value is stored (`what`, over `lo..hi`).

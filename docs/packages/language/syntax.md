@@ -1,13 +1,12 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:syntax
 
-Items and declarations: types, signatures, attributes, channels, and a
-script's classes.
+Items and declarations: types, signatures, attributes, channels, script classes.
 
 ## Declarations
 
-743 declarations, 451 public.
+746 declarations, 453 public.
 
 * `u32 package_decl(^Parser p)`
 * `u32 import_decl(^Parser p)`
@@ -21,6 +20,8 @@ script's classes.
 * `u32 take_pending_item(^Parser p)`
 * `bool at_freestanding_mark(^Parser p)`
 * `bool at_build_const(^Parser p)`
+* `bool at_ownership_header(^Parser p)`
+* `void ownership_header(^Parser p)` — `@ownership(<level>)` lines above `package`, kept on the tree's `own` fields, not as a node.
 * `bool at_test_marker(^Parser p)`
 * `u32 test_marker(^Parser p)`
 * `bool at_union_head(^Parser p)`
@@ -30,7 +31,7 @@ script's classes.
 * `bool at_class_head(^Parser p, i64 skip)`
 * `bool at_script_header(^Parser p)`
 * `bool at_exported_script_header(^Parser p)`
-* `bool at_qualifier(^Parser p)` — Whether the token ahead is a type qualifier in front of a type.
+* `bool at_qualifier(^Parser p)`
 * `bool starts_type(u8 k)`
 * `u32 trait_decl(^Parser p, u32 vis)`
 * `u32 trait_line(^Parser p)`
@@ -44,20 +45,20 @@ script's classes.
 * `u32 const_decl(^Parser p, u32 vis, u32 sigil)`
 * `u32 enum_decl(^Parser p, u32 vis, u32 dist)`
 * `u32 type_decl(^Parser p, u32 vis, u32 dist)`
-* `u32 binder_list(^Parser p)` — `($T, $U)` after a type's or trait's name: pushes N_BINDERs.
-* `u32 decl_tail(^Parser p, u32 kind, u32 name)` — `extends A, B` / `using C` (kind 1 type, 2 trait, 3 class): pushes the…
-* `u32 type_body_with_methods(^Parser p)` — The body after `type Name:`; methods are pushed after it is answered.
-* `void method_block(^Parser p, bool keep)` — Methods indented under a head line that wrote the shape; pushed when…
+* `u32 binder_list(^Parser p)`
+* `u32 decl_tail(^Parser p, u32 kind, u32 name)` — `extends A, B` / `using C` (kind 1 type, 2 trait, 3 class): pushes extends, then using.
+* `u32 type_body_with_methods(^Parser p)`
+* `void method_block(^Parser p, bool keep)` — Methods under a head line that wrote the shape: pushed if `keep`, else misplaced.
 * `u32 type_body(^Parser p, bool fgn)`
 * `bool tuple_return_ahead(^Parser p)`
 * `void misplaced_method_block(^Parser p)`
 * `bool at_plain_method_line(^Parser p)`
 * `u32 member_list_parenthesized(^Parser p, bool fgn)`
 * `u32 member_list_inline(^Parser p, bool fgn)`
-* `u32 member_list(^Parser p, bool fgn, bool methods)` — An indented member list; with `methods`, the methods it holds are pushed…
+* `u32 member_list(^Parser p, bool fgn, bool methods)` — An indented member list; with `methods`, its methods are pushed after the list.
 * `u32 member_line_promised(^Parser p, bool fgn, bool methods)`
 * `bool listed_promise_refused(^Parser p)`
-* `u32 member_line(^Parser p, bool fgn)` — A slot (N_MEMBER) or a method (N_FN).
+* `u32 member_line(^Parser p, bool fgn)`
 * `bool nested_declaration_refused(^Parser p)`
 * `void method_misplaced(^Parser p, u32 m)`
 * `u32 member(^Parser p, bool fgn)`
@@ -66,10 +67,10 @@ script's classes.
 * `u32 anonymous_cunion(^Parser p, bool fgn)`
 * `u32 bit_width(^Parser p, bool fgn)`
 * `u32 fn_decl_after(^Parser p, u32 vis, u32 lo, u32 ret, u32 fl, u32 name, u32 symbol)`
-* `u32 signature(^Parser p, i64 base, bool method)` — `(receiver?, params...) where?`: the receiver and constraint go in the…
+* `u32 signature(^Parser p, i64 base, bool method)` — `(receiver?, params...) where?`: receiver and constraint at `base + 3`, `base + 4`.
 * `u32 where_clause(^Parser p)`
 * `u32 receiver(^Parser p)`
-* `u32 method_after(^Parser p, u32 vis, u32 lo, u32 ret, u32 fl, u32 name, bool in_trait)` — A method's signature and body; a trait's may be bodiless (F_REQUIRED).
+* `u32 method_after(^Parser p, u32 vis, u32 lo, u32 ret, u32 fl, u32 name, bool in_trait)`
 * `u32 param(^Parser p, bool defaults)`
 * `u32 param_default(^Parser p, bool allowed)`
 * `type Place` — A line and a column (in characters), from 1.
@@ -172,8 +173,8 @@ script's classes.
 * `const u32 H_CHANNEL = 49`
 * `const u32 H_SIGNAL = 50`
 * `const u32 W_WORDS = 53`
-* `types.Interner names()` — The one string interner (`types.Interner`), holding the positional words…
-* `void intern(^Tokens t, []const char8 src, ^types.Interner n)` — Fills `t.sym` with the id of each IDENT and HASH_NAME token.
+* `types.Interner names()`
+* `void intern(^Tokens t, []const char8 src, ^types.Interner n)`
 * `type Diag` — A diagnostic. Its message is `text[msg..<mend]`, its help `text[help..<stop]`.
 * `type Tokens` — One file's tokens (struct of arrays) and lex diagnostics.
 * `void Tokens.free(^self)`
@@ -203,9 +204,9 @@ script's classes.
 * `void unparse_type(^Parser p, u32 t, ^ref []char8 out)` — dado_parse's unparse_type, an expression written as its source text.
 * `const u32 BAD = 0xFFFFFFFE`
 * `` const [12][]const char8 LAYOUT_WORDS = ("end of line", "an indented block", "the end of an indented block", "end of file", "an identifier", "a `#` compiler definition", "an integer literal", "a float literal", "a string literal", "a character literal", "", "") ``
-* `[]const char8 describe_tag(u8 t, ^ref []char8 out)` — How the grammar names a token kind in a message: "`(`", "an identifier".
-* `Ast parse([]const char8 src, ^Tokens t, bool dados = false)` — Parses one file's tokens (interned: `intern`); `dados` is a `.dados` file.
-* `bool test_header([]const char8 src)` — dado_span's test_header: whether the first line is `@test`, optionally a status.
+* `[]const char8 describe_tag(u8 t, ^ref []char8 out)`
+* `Ast parse([]const char8 src, ^Tokens t, bool dados = false)`
+* `bool test_header([]const char8 src)` — dado_span's test_header: the first line is `@test`, optionally a status.
 * `[]const char8 trim([]const char8 s)`
 * `u32 block(^Parser p)`
 * `u32 stmt(^Parser p)`
@@ -304,12 +305,12 @@ script's classes.
 * `bool closes(u8 t)`
 * `u8 keyword([]const char8 w)` — The keyword spelled by `w`, or IDENT.
 * `const u32 NONE = 0xFFFFFFFF`
-* `const u8 S_LEAF = 0` — Shapes: what `a` and `b` hold.
+* `const u8 S_LEAF = 0`
 * `const u8 S_A = 1`
 * `const u8 S_AB = 2`
-* `const u8 S_L = 3` — `b` is a list; `a` is flags.
+* `const u8 S_L = 3`
 * `const u8 S_B = 4`
-* `const u8 N_FILE = 0` — Layouts. main is a token; lists are written [slots..., rest...].
+* `const u8 N_FILE = 0` — Layouts. main is a token; lists are [slots..., rest...].
 * `const u8 N_TEST = 1`
 * `const u8 N_PACKAGE = 2`
 * `const u8 N_SCRIPT = 3`
@@ -350,7 +351,7 @@ script's classes.
 * `const u8 N_ALIAS = 38`
 * `const u8 N_WHERE = 39`
 * `const u8 N_THREAD_LOCAL = 40`
-* `const u8 T_NAME = 41` — types…
+* `const u8 T_NAME = 41`
 * `const u8 T_PATH = 42`
 * `const u8 T_POINTER = 43`
 * `const u8 T_REF = 44`
@@ -368,7 +369,7 @@ script's classes.
 * `const u8 T_QUAL = 56`
 * `const u8 T_PACK = 57`
 * `const u8 T_CHANNEL = 58`
-* `const u8 E_INT = 59` — expressions…
+* `const u8 E_INT = 59`
 * `const u8 E_FLOAT = 60`
 * `const u8 E_STR = 61`
 * `const u8 E_CHAR = 62`
@@ -395,7 +396,7 @@ script's classes.
 * `const u8 E_COND = 83`
 * `const u8 E_LAMBDA = 84`
 * `const u8 E_USING = 85`
-* `const u8 S_BLOCK = 86` — statements…
+* `const u8 S_BLOCK = 86`
 * `const u8 S_RETURN = 87`
 * `const u8 S_VIEW = 88`
 * `const u8 S_FOR = 89`
@@ -425,7 +426,7 @@ script's classes.
 * `const u8 N_SIGNAL = 113`
 * `const u8 N_TAGS = 114`
 * `const [114]u8 SHAPES = (3, 0, 0, 3, 0, 3, 0, 2, 3, 3, 3, 3, 3, 1, 3, 3, 0, 3, 1, 1, 1, 3, 1, 3, 3, 3, 2, 3, 3, 3, 3, 0, 1, 3, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 1, 2, 3, 1, 2, 3, 3, 0, 0, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 3, 3, 3, 2, 2, 2, 3, 3, 1, 1, 2, 3, 1, 1, 2, 1, 2, 1, 2, 3, 3, 3, 3, 1, 3, 2, 3, 0, 3, 3, 3, 1, 0, 0, 0, 0, 1, 1, 2, 1, 3, 3, 1, 3, 2, 2, 1, 2, 2, 3)`
-* `const u32 F_VIS = 7` — Flags (in `a` of declarations).
+* `const u32 F_VIS = 7`
 * `const u32 F_DISTINCT = 8`
 * `const u32 F_CONTRACT = 16`
 * `const u32 F_RAW = 32`
@@ -447,14 +448,14 @@ script's classes.
 * `const u32 VIS_PACKAGE = 2`
 * `const u32 VIS_FILE = 3`
 * `const u32 VIS_EXPORT = 4`
-* `type Ast` — One file's tree.
+* `type Ast`
 * `void Ast.free(^self)`
 * `i64 Ast.count(^self)`
 * `[]const char8 Ast.message(^self, Diag d)`
 * `[]const char8 Ast.help(^self, Diag d)`
-* `[]u32 Ast.list(^self, u32 x)` — The entries of list `x` (an index into extra).
-* `void Ast.kids(^self, u32 n, ^ref []u32 out)` — Node `n`'s children, absent ones skipped, appended to `out`.
-* `void dump_tree(^ref []char8 out, []const char8 src, ^Tokens t, ^Ast a)` — Appends the dump of `a` to `out`.
+* `[]u32 Ast.list(^self, u32 x)`
+* `void Ast.kids(^self, u32 n, ^ref []u32 out)`
+* `void dump_tree(^ref []char8 out, []const char8 src, ^Tokens t, ^Ast a)`
 * `u32 type_expr(^Parser p)`
 * `u32 async_value(^Parser p, u32 mark, u32 ty)`
 * `void async_misplaced(^Parser p, u32 mark)`

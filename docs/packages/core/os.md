@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # core:os
 
@@ -51,7 +51,7 @@ everything else is safe from any thread.
 
 ## Declarations
 
-265 declarations, 37 public.
+266 declarations, 37 public.
 
 * `distinct enum i32 Error` — Why the system refused, in the numbers 1 to 99, the same on every system.
 * `[]const char8 message(Error why)` — A sentence for `why`, for a person: what went wrong and, where there is…
@@ -64,7 +64,7 @@ everything else is safe from any thread.
 * `Error![]const char8 executable_path()` — Where the running program's executable is: an absolute path with every…
 * `type EnvVar` — One variable of an `Environment`: views into the environment's own bytes,…
 * `type Environment` — A copy of the whole environment: one block of bytes and one slice of views…
-* `void Environment.destroy(self)` — Free the two blocks `environment` made. Safe on an empty environment.
+* `void Environment.destroy(^self)` — Free the two blocks `environment` made. Safe on an empty environment.
 * `Error!ref []char8 hostname()` — The name this machine goes by on its network, owned by the caller.
 * `Error!ref []char8 user_name()` — The name of the user this process runs as, owned by the caller. Fails…
 * `Error!ref []char8 config_dir()` — The directory this user's settings belong in, owned by the caller:

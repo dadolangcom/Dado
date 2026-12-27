@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.4 -->
-<!-- commit 9fddd51732b8 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:geom/clip
 
 Polygon set operations, triangulation and cleanup, for any float.

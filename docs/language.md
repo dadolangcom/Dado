@@ -1745,7 +1745,8 @@ the head line, so the block under them holds methods only.
 
 A method's first parameter is its receiver, written with no type:
 `self` for a copy of the value it was called on, `^self` for a pointer
-to it. The word is a receiver only there — `self` is an ordinary name
+to it, `^const self` for a pointer that only reads: a large value is
+read where it is, and a write through it is refused. The word is a receiver only there — `self` is an ordinary name
 everywhere else, including a typed parameter called `self`.
 
 A method is promised to raise into a script as a function is:
@@ -1894,8 +1895,8 @@ through the pair would write it.
 
 **A call through a trait value dispatches at run time**: it reaches
 the method of whichever implementer the value views, its own or its
-default. `self` gets a copy of the implementer and `^self` the
-implementer itself, so a write through a pair writes the original.
+default. `self` gets a copy of the implementer, `^self` and
+`^const self` the implementer itself, so a write through a pair writes the original.
 A call through an empty value stops the program, naming the trait.
 A method whose signature mentions `Self` beyond its receiver, or that
 binds a type of its own, cannot be called through a value — the pair
@@ -1967,8 +1968,8 @@ with it; a `view` renames slots in its own scope and touches no
 method. Inside a method, `self` is viewed by the declaration that wrote
 the method, whatever the caller's view called its slots.
 
-Every method takes a receiver, `self` or `^self`, written first with no
-type; a function of no receiver is a package-level function. `Self`
+Every method takes a receiver, `self`, `^self` or `^const self`, written
+first with no type; a function of no receiver is a package-level function. `Self`
 names the declaration inside its own body. A slot and a method may not
 share a name, because `v.name` answers exactly one of them, and a
 method is no more visible than its type — an unmarked method is
@@ -1977,7 +1978,8 @@ declaration holds no methods: declare a `type` over it and write them
 there.
 
 A method is a function in every other way. `Vec2.len2` names it as a
-value — `f32(Vec2)`, or `void(^Vec2, f32)` for `^self` — and it is
+value — `f32(Vec2)`, `void(^Vec2, f32)` for `^self`, or
+`f32(^const Vec2)` for `^const self` — and it is
 emitted as a direct function, dropped when nothing reaches it.
 
 ### Embedding promotes methods
@@ -1986,8 +1988,8 @@ A declaration that embeds another by name takes its methods on for
 calls: `type Sprite: (Vec2, i32 id)` makes `s.len2()` call `Vec2.len2`
 on a `Vec2` rebuilt from the positions `Vec2`'s slots were spliced
 into. Embedding splices slots, so there is no `Vec2` object inside a
-`Sprite` for a `^self` method to point at: a promoted `^self` method is
-refused at the call, naming the member to hold instead. Two embedded
+`Sprite` for a `^self` or `^const self` method to point at: a promoted
+one is refused at the call, naming the member to hold instead. Two embedded
 members bringing one method name, or a method and a slot, are refused
 at the declaration, as two slots are; a method the embedder writes
 itself collides with a promoted one rather than hiding it.
@@ -2014,12 +2016,14 @@ receiver was typed with, once no slot of that name answers — a direct call, th
 call to a function makes. The receiver is passed first, the way the
 method takes it:
 
-| receiver written | `self` | `^self` |
-|---|---|---|
-| a place: a name, `s[i]`, `p^` | a copy of it | its address |
-| a temporary `make()`, a `const` | a copy of it | refused — bind it first |
-| a `^T` | a copy of what it points at | passed as is |
-| a `ref T` | a copy of what it holds | the pointer it lends |
+| receiver written | `self` | `^self` | `^const self` |
+|---|---|---|---|
+| a place: a name, `s[i]`, `p^` | a copy of it | its address | its address |
+| a place reached through `const`, a by-value `self` | a copy of it | refused | its address |
+| a temporary `make()`, a constant | a copy of it | refused — bind it first | refused — bind it first |
+| a `^T` | a copy of what it points at | passed as is | passed as is |
+| a `^const T` | a copy of what it points at | refused | passed as is |
+| a `ref T` | a copy of what it holds | the pointer it lends | the pointer it lends |
 
 Through at most one `^` or `ref`: a `^^Vec2` is not a receiver. A
 method is called, so `v.len` with no call is refused and names the
@@ -3464,7 +3468,10 @@ a `dado.json`, else the top of the git work tree the package is in, so
 a package in a larger repository builds into that repository's `build/`
 unless a `dado.json` (`{}` is enough) marks its own root. `-o` names
 the program's path, and `DADO_BUILD_DIR` the whole build directory.
-`dado where` prints the directory as `build`.
+`dado where` prints the directory as `build`. The compiled objects kept
+there are held to 512 MB, least recently used removed first;
+`DADO_CACHE_LIMIT_MB` sets another limit (0: none), and `dado clean`
+removes the whole directory.
 
 **`dado test` tells each test where its package is.** It sets
 `DADO_TEST_DIR` to the absolute directory of the test's package, so a

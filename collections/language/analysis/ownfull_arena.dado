@@ -1,0 +1,613 @@
+// Ownership level 3: an arena outlives its blocks. A source is a place whose address made an
+// allocator of this body; each tracked place keeps the sources its block may be made from.
+package analysis
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+private const i64 SRC_MAX = 8
+
+// The source standing for `core:runtime`'s scratch: no body has its place, so none releases it
+// here. A frame's end is `WRN0803`'s to follow.
+private const u32 SRC_SCRATCH = ir.ROOT_GLOBAL | 0x7FFFFFFF
+
+// What a finding says an arena suffers while a block made from it is live.
+private const u8 AR_LENT = 0
+private const u8 AR_MOVED = 1
+private const u8 AR_RETURNED = 2
+private const u8 AR_STORED = 3
+private const u8 AR_SENT = 4
+private const u8 AR_KEPT = 5
+
+// Whether `ty` is an allocator's two words: a procedure of six that answers a `rawptr`, and one.
+private bool of_is_alloc(^Full c, u32 ty):
+    u32 r = of_core(c, ty)
+    if r == ir.NONE || c.o.w.t.tag[r] != types.T_TUPLE: return false
+    []u32 ms = c.o.w.t.list(r)
+    if #len(ms) != 2 || of_core(c, ms[1]) != u32(types.P_RAWPTR): return false
+    u32 fun = of_core(c, ms[0])
+    if fun == ir.NONE || c.o.w.t.tag[fun] != types.T_FUNC: return false
+    []u32 ps = c.o.w.t.params(fun)
+    return #len(ps) == 6
+
+// Whether a value of `ty` may hold a pointer to an arena.
+private bool of_can_point(^Full c, u32 ty, i64 depth):
+    u32 r = of_core(c, ty)
+    if r == ir.NONE: return false
+    if r == u32(types.P_RAWPTR): return true
+    u8 g = c.o.w.t.tag[r]
+    if g == types.T_PTR: return true
+    if g != types.T_TUPLE && g != types.T_UNION || depth > 3: return false
+    []u32 ms = c.o.w.t.list(r)
+    for m in ms:
+        if of_can_point(c, m, depth + 1): return true
+    return false
+
+private bool of_is_ptr(^Full c, u32 ty):
+    u32 r = of_core(c, ty)
+    return r != ir.NONE && c.o.w.t.tag[r] == types.T_PTR
+
+// The slot or global operand `x` is rooted at.
+private u32 of_base(^Full c, u32 x):
+    ^ir.Fn f = c.f
+    u32 r = f.root[x]
+    if (r & ir.ROOT_GLOBAL) == 0 && f.plo[x] != f.phi[x]: r = c.z.canon[r]
+    return r
+
+private bool of_derefs(^ir.Fn f, u32 x):
+    for j in f.plo[x]..<f.phi[x]:
+        if f.step[j] == ir.ST_DEREF: return true
+    return false
+
+private u32 of_fields_end(^ir.Fn f, u32 x):
+    u32 j = f.plo[x]
+    for j < f.phi[x] && f.step[j] == ir.ST_FIELD:
+        j += 1
+    return j
+
+private u8 of_source(^Full c, u32 root, u32 lo, u32 hi, bool outer, u32 opd):
+    ^ir.Fn f = c.f
+    for k in 0..<#len(c.srot):
+        if c.srot[k] != root || c.shi[k] - c.slo[k] != hi - lo: continue
+        bool same = true
+        for j in 0..<i64(hi - lo):
+            if f.step_val[i64(c.slo[k]) + j] != f.step_val[i64(lo) + j]: same = false
+        if same: return u8(1) << u8(k)
+    if #len(c.srot) >= SRC_MAX: return u8(1) << u8(SRC_MAX - 1)
+    u8 bit = u8(1) << u8(#len(c.srot))
+    c.srot = #append(c.srot, root)
+    c.slo = #append(c.slo, lo)
+    c.shi = #append(c.shi, hi)
+    c.sout = #append(c.sout, outer)
+    c.sop = #append(c.sop, opd)
+    return bit
+
+// The sources the value in operand `x` may point at, followed back through its definitions.
+private u8 of_trace(^Full c, u32 x, ^ref []bool seen):
+    ^ir.Fn f = c.f
+    if x == ir.NONE || ir.is_const(x): return 0
+    u32 r = of_base(c, x)
+    if (r & ir.ROOT_GLOBAL) != 0:
+        return of_source(c, r, 0, 0, true, ir.NONE) if of_is_ptr(c, f.glob_ty[r & ~ir.ROOT_GLOBAL]) else 0
+    if seen^[r]: return 0
+    seen^[r] = true
+    u8 m = 0
+    for i in 0..<ir.count(f):
+        u8 op = f.op[i]
+        u32 d = f.dst[i]
+        if op == ir.O_SCOPE_END || op == ir.O_CHECK || d == ir.NONE || ir.is_const(d) || of_base(c, d) != r: continue
+        u32 a = f.a[i]
+        if op == ir.O_SET || op == ir.O_CONV:
+            if a == ir.NONE || ir.is_const(a) || of_derefs(f, a) && !of_is_ptr(c, f.place_ty[a]): continue
+            m = m | of_trace(c, a, seen)
+        else if op == ir.O_ADDR:
+            if of_derefs(f, a): m = m | of_trace(c, a, seen)
+            else:
+                u32 at = of_base(c, a)
+                m = m | of_source(c, at, f.plo[a], of_fields_end(f, a), (at & ir.ROOT_GLOBAL) != 0, a)
+                m = m | of_trace(c, a, seen)
+        else if op == ir.O_MAKE || of_call_op(op) && (of_is_alloc(c, f.place_ty[d]) || of_can_point(c, f.place_ty[d], 0)):
+            for y in ir.args(f, i):
+                m = m | of_trace(c, y, seen)
+    // A pointer from elsewhere: a parameter, or a call's answer under a name.
+    if m == 0 && (f.slot_flags[r] & ir.S_TEMP) == 0 && of_is_ptr(c, f.slot_ty[r]): m = of_source(c, r, 0, 0, true, ir.NONE)
+    return m
+
+// The sources whose place operand `a` holds or lies in.
+private u8 of_overlap(^Full c, u32 a):
+    ^ir.Fn f = c.f
+    u32 r = of_base(c, a)
+    u8 m = 0
+    for k in 0..<#len(c.srot):
+        if c.srot[k] != r: continue
+        u32 n = c.shi[k] - c.slo[k]
+        bool apart = false
+        for j in 0..<i64(n):
+            i64 at = i64(f.plo[a]) + j
+            if at >= i64(f.phi[a]) || f.step[at] != ir.ST_FIELD: break
+            if f.step_val[at] != f.step_val[i64(c.slo[k]) + j]: apart = true
+        if !apart: m = m | (u8(1) << u8(k))
+    return m
+
+private u8 of_mask(^Full c, []u8 by, u32 x):
+    if x == ir.NONE || ir.is_const(x) || (c.f.root[x] & ir.ROOT_GLOBAL) != 0: return 0
+    return by[of_base(c, x)]
+
+private u8 of_args_mask(^Full c, []u8 by, u32 i):
+    u8 m = 0
+    for x in ir.args(c.f, i):
+        m = m | of_mask(c, by, x)
+    return m
+
+// The arena types: `T` where some call of the program takes a `^T` and answers an allocator.
+private void of_arena_types(^Full c):
+    if c.typed: return
+    c.typed = true
+    ^ir.Fn was = c.f
+    for fi in 0..<#len(c.o.w.fns):
+        ^ir.Fn f = &c.o.w.fns[fi]
+        if (f.flags & ir.H_BROKEN) != 0 || f.dialect != ir.D_DADO: continue
+        c.f = f
+        for i in 0..<ir.count(f):
+            if !of_call_op(f.op[i]) || f.dst[i] == ir.NONE || !of_is_alloc(c, f.place_ty[f.dst[i]]): continue
+            for x in ir.args(f, i):
+                if ir.is_const(x): continue
+                u32 t = of_pointee_ty(c, f.place_ty[x])
+                if t != ir.NONE: c.arenas[t] = true
+    c.f = was
+
+private u32 of_pointee_ty(^Full c, u32 ty):
+    u32 r = of_core(c, ty)
+    if r == ir.NONE || c.o.w.t.tag[r] != types.T_PTR: return ir.NONE
+    return of_core(c, c.o.w.t.a[r])
+
+// The function op `i` calls to get an allocator, when package `key` declares it; else NONE.
+private u32 of_allocator_of(^Full c, u32 i, []const char8 key):
+    ^ir.Fn f = c.f
+    if f.op[i] != ir.O_CALL || f.dst[i] == ir.NONE || !of_is_alloc(c, f.place_ty[f.dst[i]]): return ir.NONE
+    u32 g = callee_fn(c.o, f, i)
+    return g if g != ir.NONE && c.o.w.p.pkgs[c.o.w.p.files[c.o.w.fns[g].file].pkg].key == key else ir.NONE
+
+// Whether op `i` is `runtime.temp()` or `runtime.enter_temp()`, an arena's allocator.
+private bool of_scratch(^Full c, u32 i):
+    u32 g = of_allocator_of(c, i, "core:runtime")
+    if g == ir.NONE: return false
+    []const char8 n = callee_name(c.o, c.o.w.fns[g].name)
+    return n == "temp" || n == "enter_temp"
+
+// Whether op `i` answers the allocator of an arena.
+private bool of_arena_alloc(^Full c, u32 i):
+    return of_allocator_of(c, i, "core:mem/arena") != ir.NONE || of_scratch(c, i)
+
+// The slots every definition of which is such a call, or a copy of another such slot.
+private void of_must(^Full c):
+    ^ir.Fn f = c.f
+    ref []bool not
+    defer #delete(not)
+    for sl in 0..<#len(f.slot_ty):
+        c.must = #append(c.must, false)
+        not = #append(not, sl < f.params)
+    bool changed = true
+    for changed:
+        changed = false
+        ref []bool def
+        defer #delete(def)
+        ref []bool bad = #copy(not)
+        defer #delete(bad)
+        for _ in 0..<#len(f.slot_ty):
+            def = #append(def, false)
+        for i in 0..<ir.count(f):
+            u8 op = f.op[i]
+            if op == ir.O_SCOPE_END || op == ir.O_CHECK: continue
+            u32 a = f.a[i]
+            if op == ir.O_ADDR && a != ir.NONE && !ir.is_const(a) && (f.root[a] & ir.ROOT_GLOBAL) == 0: bad[f.root[a]] = true
+            u32 d = f.dst[i]
+            if d == ir.NONE || ir.is_const(d) || (f.root[d] & ir.ROOT_GLOBAL) != 0: continue
+            bool copy = (op == ir.O_SET || op == ir.O_CONV) && of_bare(f, a) && c.must[f.root[a]]
+            if of_bare(f, d) && (copy || of_arena_alloc(c, i)): def[f.root[d]] = true
+            else: bad[f.root[d]] = true
+        for sl in 0..<#len(f.slot_ty):
+            if def[sl] && !bad[sl] && !c.must[sl]:
+                c.must[sl] = true
+                changed = true
+
+// The sources of the body, and which slots point at one or allocate from one.
+private void of_sources(^Full c):
+    of_arena_types(c)
+    ^ir.Fn f = c.f
+    for _ in 0..<#len(f.slot_ty):
+        c.ptrm = #append(c.ptrm, 0)
+        c.alm = #append(c.alm, 0)
+    ref []bool seen
+    defer #delete(seen)
+    for _ in 0..<#len(f.slot_ty):
+        seen = #append(seen, false)
+    bool any = false
+    for i in 0..<ir.count(f):
+        u8 op = f.op[i]
+        if op == ir.O_INTRINSIC && f.sub[i] == check.B_AL_PUSH: c.push = #append(c.push, f.root[f.dst[i]])
+        if !of_call_op(op): continue
+        if of_scratch(c, i):
+            c.alm[f.root[f.dst[i]]] |= of_source(c, SRC_SCRATCH, 0, 0, true, ir.NONE)
+            any = true
+        bool makes = f.dst[i] != ir.NONE && of_is_alloc(c, f.place_ty[f.dst[i]])
+        for x in ir.args(f, i):
+            if ir.is_const(x) || !of_can_point(c, f.place_ty[x], 0): continue
+            // Any callee given an arena may answer blocks made from it.
+            u32 of = of_pointee_ty(c, f.place_ty[x])
+            if !makes && (of == ir.NONE || !(of in c.arenas)): continue
+            any = true
+            for k in 0..<#len(seen):
+                seen[k] = false
+            _ = of_trace(c, x, &seen)
+    if !any || #len(c.srot) == 0: return
+    for k in 0..<#len(c.srot):
+        if c.sout[k] && c.sop[k] == ir.NONE && (c.srot[k] & ir.ROOT_GLOBAL) == 0: c.ptrm[c.srot[k]] |= u8(1) << u8(k)
+    bool changed = true
+    for changed:
+        changed = false
+        for i in 0..<ir.count(f):
+            u8 op = f.op[i]
+            u32 d = f.dst[i]
+            if op == ir.O_SCOPE_END || op == ir.O_CHECK || d == ir.NONE || ir.is_const(d) || (f.root[d] & ir.ROOT_GLOBAL) != 0: continue
+            u32 a = f.a[i]
+            u8 pt = 0
+            u8 al = 0
+            if op == ir.O_ADDR:
+                pt = of_overlap(c, a) | of_mask(c, c.ptrm[:], a)
+                al = of_mask(c, c.alm[:], a)
+            else if op == ir.O_SET || op == ir.O_CONV:
+                al = of_mask(c, c.alm[:], a)
+                if of_can_point(c, f.place_ty[d], 0): pt = of_mask(c, c.ptrm[:], a)
+            else if op == ir.O_MAKE:
+                pt = of_args_mask(c, c.ptrm[:], i)
+                al = of_args_mask(c, c.alm[:], i)
+            else if of_call_op(op):
+                if of_is_alloc(c, f.place_ty[d]): al = of_args_mask(c, c.ptrm[:], i) | of_args_mask(c, c.alm[:], i)
+                else if of_can_point(c, f.place_ty[d], 0) && !of_holds(c, f.place_ty[d]):
+                    pt = of_args_mask(c, c.ptrm[:], i)
+                    al = of_args_mask(c, c.alm[:], i)
+            u32 to = of_base(c, d)
+            if (c.ptrm[to] | pt) != c.ptrm[to] || (c.alm[to] | al) != c.alm[to]: changed = true
+            c.ptrm[to] |= pt
+            c.alm[to] |= al
+    of_must(c)
+    of_views(c)
+    for _ in 0..<#len(f.slot_ty):
+        c.vat = #append(c.vat, ir.NONE)
+
+private u8 of_local_sources(^Full c):
+    u8 m = 0
+    for k in 0..<#len(c.srot):
+        if !c.sout[k]: m = m | (u8(1) << u8(k))
+    return m
+
+// The state holds the allocator in force and, per `using`, the one it replaced: its sources,
+// then whether it is certainly an arena's, then whether a `using` of the body is open.
+private i64 of_am(^Full c):
+    return c.pb * i64(#len(c.proot))
+
+private i64 of_am_width(^Full c):
+    return i64(#len(c.srot)) + 2
+
+private i64 of_state_bits(^Full c):
+    return of_am(c) + of_am_width(c) * i64(1 + #len(c.push)) + of_vbits(c)
+
+private u8 of_ambient(^Full c, ^ref []u64 s):
+    u8 m = 0
+    i64 base = of_am(c)
+    for k in 0..<#len(c.srot):
+        if has(s, base + k): m = m | (u8(1) << u8(k))
+    return m
+
+private bool of_amb_certain(^Full c, ^ref []u64 s):
+    return has(s, of_am(c) + i64(#len(c.srot)))
+
+private bool of_under(^Full c, ^ref []u64 s):
+    return has(s, of_am(c) + i64(#len(c.srot)) + 1)
+
+private void of_using_op(^Full c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    []u32 xs = ir.args(f, i)
+    bool push = f.sub[i] == check.B_AL_PUSH
+    u32 t = f.root[f.dst[i] if push else xs[0]]
+    i64 base = of_am(c)
+    i64 n = #len(c.srot)
+    i64 w = of_am_width(c)
+    for j in 0..<#len(c.push):
+        if c.push[j] != t: continue
+        i64 kept = base + w * (1 + j)
+        for k in 0..<w:
+            if !push: set(s, base + k, has(s, kept + k))
+            else:
+                set(s, kept + k, has(s, base + k))
+                bool on = true
+                if k < n: on = (of_mask(c, c.alm[:], xs[0]) >> u8(k)) & 1 != 0
+                else if k == n: on = n > 0 && of_must_opd(c, xs[0])
+                set(s, base + k, on)
+
+private bool of_must_opd(^Full c, u32 x):
+    return of_bare(c.f, x) && c.must[c.f.root[x]]
+
+// The allocator operand mint `i` names, or NONE for the one in force.
+private u32 of_named_alloc(^Full c, u32 i):
+    u8 b = c.f.sub[i]
+    []u32 xs = ir.args(c.f, i)
+    i64 at = -1
+    if b == check.B_MAKE || b == check.B_AL_COPY || b == check.B_MAP_MAKE || b == check.B_MAP_COPY: at = 1
+    else if b == check.B_AL_NEW || b == check.B_AL_FORMAT: at = 0
+    return ir.NONE if at < 0 || at >= #len(xs) || xs[at] == c.o.dflt else xs[at]
+
+// Whether the block mint `i` answers is certainly an arena's this body follows.
+private bool of_certain(^Full c, ^ref []u64 s, u32 i, u8 from):
+    if from == 0: return false
+    u32 x = of_named_alloc(c, i)
+    return of_amb_certain(c, s) if x == ir.NONE else of_must_opd(c, x)
+
+// The sources the block that op `i` answers may be made from.
+private u8 of_minted(^Full c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    if #len(c.srot) == 0: return 0
+    if of_call_op(f.op[i]): return of_ambient(c, s) | of_args_mask(c, c.alm[:], i) | of_args_mask(c, c.ptrm[:], i)
+    u32 x = of_named_alloc(c, i)
+    return of_ambient(c, s) if x == ir.NONE else of_mask(c, c.alm[:], x)
+
+// The first tracked place that may hold a block made from a source in `m`, else NONE.
+private u32 of_holder(^Full c, ^ref []u64 s, u8 m, []const u32 moved):
+    for p in 0..<#len(c.proot):
+        bool gone = false
+        for q in moved:
+            if q == u32(p): gone = true
+        if gone: continue
+        Bits v = of_get(c, s, u32(p))
+        if v.live && !v.dead && v.from & m != 0: return u32(p)
+    return ir.NONE
+
+private void of_check_holder(^Full c, ^Flow fl, ^ref []u64 s, u32 i, u8 m, u8 what, []const u32 moved):
+    if m == 0 || !fl.report: return
+    for k in 0..<#len(c.srot):
+        if (m >> u8(k)) & 1 == 0: continue
+        u32 p = of_holder(c, s, u8(1) << u8(k), moved)
+        if p != ir.NONE: of_arena_hit(c, c.f.node[i], u32(k), p, what)
+
+// The sources call `i` may release: those it is given a pointer to that is not `const`.
+private u8 of_arena_call(^Full c, ^Flow fl, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    if #len(c.srot) == 0: return 0
+    if f.dst[i] != ir.NONE && of_is_alloc(c, f.place_ty[f.dst[i]]): return 0
+    if f.op[i] == ir.O_CALL && (f.ref_flags[f.a[i]] & ir.R_DIVERGES) != 0: return 0
+    []u32 xs = ir.args(f, i)
+    u8 m = 0
+    for k in 0..<#len(xs):
+        u32 x = xs[k]
+        u8 to = of_mask(c, c.ptrm[:], x)
+        // An `Allocator` value or implementer is lent to allocate, as its two words are.
+        if to == 0 || of_is_alloc(c, f.place_ty[x]) || check.allocator_of(c.o.w, f.place_ty[x]) || of_reads_only(c, i, k, x): continue
+        m = m | to
+    if fl.report:
+        for k in 0..<#len(c.srot):
+            if (m >> u8(k)) & 1 != 0: of_still_reached(c, s, i, u32(k))
+    return m
+
+// The first live place made from a source in `m` at, above or below the walked path, else NONE.
+private u32 of_reached(^Full c, ^ref []u64 s, Path p, u8 m):
+    u32 q = of_first(c, p.root)
+    for q != ir.NONE:
+        Bits v = of_get(c, s, q)
+        if of_rel(c, q) != 0 && v.live && !v.dead && v.from & m != 0: return q
+        q = c.pnext[q]
+    return ir.NONE
+
+// Whether place `p` is one a callee may get to by itself: a global's, or one behind a pointer.
+private bool of_open(^Full c, u32 p):
+    u32 r = c.proot[p]
+    if (r & ir.ROOT_GLOBAL) != 0: return true
+    for k in 0..<i64(c.pn[p]):
+        if c.ps[i64(c.plo[p]) + k] & PS_KIND == PS_DEREF: return true
+    u32 t = of_core(c, c.f.slot_ty[r])
+    return r < c.f.params && t != ir.NONE && c.o.w.t.tag[t] == types.T_SLICE
+
+// A call that may release source `k` is also given, or can get to, a live block of it: the
+// callee could release the arena and then use it. What the call takes is the callee's.
+private void of_still_reached(^Full c, ^ref []u64 s, u32 i, u32 k):
+    ^ir.Fn f = c.f
+    u8 m = u8(1) << u8(k)
+    []u32 xs = ir.args(f, i)
+    for j in 0..<#len(xs):
+        u32 x = xs[j]
+        if x == ir.NONE || ir.is_const(x): continue
+        u32 ad = of_addr(c, i, x)
+        u32 y = of_forwarded(c, i, x, ad)
+        u32 cr = of_core(c, f.place_ty[x])
+        bool ptr = ad != ir.NONE || cr != ir.NONE && c.o.w.t.tag[cr] == types.T_PTR
+        bool moved = false
+        if !ptr && of_moves_arg(c, i, j, y):
+            Path p = of_path(c, y)
+            moved = p.flags & PL_LENT == 0
+        if !moved:
+            Path p = of_pointee(c, y, ad) if ptr else of_path(c, y)
+            u32 q = of_reached(c, s, p, m)
+            if q != ir.NONE:
+                of_arena_hit(c, f.node[i], k, q, AR_LENT)
+                return
+        if (of_seen(c, s, x) & m) != 0:
+            of_say_view_lent(c, i, x, k)
+            return
+    for p in 0..<#len(c.proot):
+        if !of_open(c, u32(p)): continue
+        Bits v = of_get(c, s, u32(p))
+        if v.live && !v.dead && v.from & m != 0:
+            of_arena_hit(c, f.node[i], k, u32(p), AR_LENT)
+            return
+    if has(s, of_escaped(c) + i64(k)): of_say_view_lent(c, i, ir.NONE, k)
+
+// The local arenas that operand `x`, a place or a copy of one, holds whole.
+private u8 of_covered(^Full c, u32 i, u32 x):
+    ^ir.Fn f = c.f
+    for _ in 0..<4:
+        if x == ir.NONE || ir.is_const(x) || !of_temp(f, x): break
+        u32 j = of_def(f, i, x)
+        if j == ir.NONE || f.op[j] != ir.O_SET: return 0
+        x = f.a[j]
+    if x == ir.NONE || ir.is_const(x) || of_derefs(f, x) || of_is_ptr(c, f.place_ty[x]): return 0
+    u32 r = of_base(c, x)
+    u8 m = 0
+    for k in 0..<#len(c.srot):
+        if c.sout[k] || c.srot[k] != r: continue
+        u32 n = f.phi[x] - f.plo[x]
+        if n > c.shi[k] - c.slo[k]: continue
+        bool same = true
+        for j in 0..<i64(n):
+            if f.step[i64(f.plo[x]) + j] != ir.ST_FIELD || f.step_val[i64(f.plo[x]) + j] != f.step_val[i64(c.slo[k]) + j]: same = false
+        if same: m = m | (u8(1) << u8(k))
+    return m
+
+// A source copied elsewhere while a block made from it is live; stored over, its blocks die.
+private void of_arena_moved(^Full c, ^Flow fl, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    if #len(c.srot) == 0: return
+    u8 op = f.op[i]
+    u32 d = f.dst[i]
+    if op == ir.O_MAKE:
+        for x in ir.args(f, i):
+            of_check_holder(c, fl, s, i, of_covered(c, i, x), AR_MOVED, nil)
+    else if op == ir.O_RETURN: of_check_holder(c, fl, s, i, of_covered(c, i, f.a[i]), AR_MOVED, nil)
+    else if op == ir.O_SET && d != ir.NONE && !of_temp(f, d):
+        of_check_holder(c, fl, s, i, of_covered(c, i, f.a[i]), AR_MOVED, nil)
+        of_release(c, s, of_covered(c, i, d), i, nil)
+
+// The body `lo..<hi` is left: an arena declared in it takes its blocks with it.
+private void of_arena_leave(^Full c, ^Flow fl, ^ref []u64 s, u32 lo, u32 hi):
+    ^ir.Fn f = c.f
+    u8 m = 0
+    for k in 0..<#len(c.srot):
+        u32 r = c.srot[k]
+        if !c.sout[k] && r >= f.params && c.rlo[r] != ir.NONE && c.rlo[r] >= lo && c.rhi[r] <= hi: m = m | (u8(1) << u8(k))
+    if fl.report: of_arena_kept(c, s, m)
+    of_release(c, s, m, ir.NONE, nil)
+
+// A block certainly made from a source in `m` that nothing on the way here released.
+private void of_arena_kept(^Full c, ^ref []u64 s, u8 m):
+    for k in 0..<#len(c.srot):
+        if (m >> u8(k)) & 1 == 0 || c.srot[k] < c.f.params: continue
+        for p in 0..<#len(c.proot):
+            Bits v = of_get(c, s, u32(p))
+            if c.pflag[p] & PL_SHARED != 0 || !v.live || v.owed || (v.from >> u8(k)) & 1 == 0: continue
+            of_arena_hit(c, c.f.slot_node[c.srot[k]], u32(k), u32(p), AR_KEPT)
+            break
+
+// The sources of every run or map above the walked path.
+private u8 of_from_above(^Full c, ^ref []u64 s, Path p):
+    u8 m = 0
+    u32 q = of_first(c, p.root)
+    for q != ir.NONE:
+        if of_rel(c, q) == 2: m = m | of_get(c, s, q).from
+        q = c.pnext[q]
+    return m
+
+// A block made from `from` is put in shared place `p`: a local's own run or map keeps it,
+// anything else may outlive a local arena.
+private void of_arena_stored(^Full c, ^Flow fl, ^ref []u64 s, u32 i, u32 p, u8 from):
+    bool kept = false
+    i64 n = i64(c.pn[p])
+    u32 q = of_first(c, c.proot[p])
+    for q != ir.NONE:
+        i64 m = i64(c.pn[q])
+        if m < n && c.pflag[q] & PL_SHARED == 0 && of_leafy(c, c.pty[q]) && of_prefix(c, q, p):
+            bool through = false
+            for k in m..<n:
+                if c.ps[i64(c.plo[p]) + k] & PS_KIND == PS_DEREF: through = true
+            if !through:
+                Bits v = of_get(c, s, q)
+                v.from |= from
+                of_set(c, s, q, v)
+                kept = true
+        q = c.pnext[q]
+    u8 m = from & of_local_sources(c)
+    if kept || m == 0 || !fl.report: return
+    for k in 0..<#len(c.srot):
+        if (m >> u8(k)) & 1 != 0: of_arena_hit(c, c.f.node[i], u32(k), p, AR_STORED)
+
+// A callee may store what it makes behind the shared path `p` it is handed.
+private void of_arena_handed(^Full c, ^Flow fl, ^ref []u64 s, u32 i, Path p, u8 from):
+    if from == 0: return
+    bool kept = false
+    u32 q = of_first(c, p.root)
+    for q != ir.NONE:
+        u8 rel = of_rel(c, q)
+        if (rel == 1 || rel == 2) && c.pflag[q] & PL_SHARED == 0 && of_leafy(c, c.pty[q]):
+            Bits v = of_get(c, s, q)
+            v.from |= from
+            of_set(c, s, q, v)
+            kept = true
+        q = c.pnext[q]
+    u8 m = from & of_local_sources(c)
+    if kept || m == 0 || !fl.report: return
+    u32 at = of_first(c, p.root)
+    for k in 0..<#len(c.srot):
+        if (m >> u8(k)) & 1 != 0 && at != ir.NONE: of_arena_hit(c, c.f.node[i], u32(k), at, AR_STORED)
+
+private []const char8 of_source_name(^Full c, u32 k):
+    if c.sop[k] != ir.NONE: return of_src_name(c, c.sop[k])
+    []const char8 x = of_slot_name(c, c.srot[k])
+    return x if x != "" else "the arena"
+
+private void of_arena_hit(^Full c, u32 node, u32 k, u32 p, u8 what):
+    if c.quiet: return
+    c.ahit = #append(c.ahit, ArenaHit(node, k, p, what))
+
+// How much a finding says about one block and one arena: the least is said.
+private i64 of_arena_rank(u8 what):
+    if what == AR_RETURNED: return 0
+    if what == AR_STORED || what == AR_SENT: return 1
+    if what == AR_KEPT: return 4
+    return 2 if what == AR_LENT else 3
+
+private bool of_same_hit(^Full c, ArenaHit a, ArenaHit b):
+    if a.k != b.k: return false
+    u32 x = c.born[a.p]
+    u32 y = c.born[b.p]
+    return a.p == b.p if x == ir.NONE || y == ir.NONE else c.f.node[x] == c.f.node[y]
+
+// One finding per arena and block.
+private void of_emit_arena(^Full c):
+    i64 n = #len(c.ahit)
+    for i in 0..<n:
+        ArenaHit h = c.ahit[i]
+        bool said = false
+        for j in 0..<n:
+            ArenaHit o = c.ahit[j]
+            i64 d = of_arena_rank(o.what) - of_arena_rank(h.what)
+            if j != i && of_same_hit(c, h, o) && (d < 0 || d == 0 && j < i): said = true
+            // An arena moved away is its new holder's to release.
+            if h.what == AR_KEPT && o.what == AR_MOVED && o.k == h.k: said = true
+        if !said: of_say_arena(c, h.node, h.k, h.p, h.what)
+
+// LNT0838: source `k` is released, or may be, while place `p` holds a block made from it.
+private void of_say_arena(^Full c, u32 node, u32 k, u32 p, u8 what):
+    ^ir.Fn f = c.f
+    if !of_first_say(c, node, 838, c.srot[k]): return
+    []const char8 a = of_source_name(c, k)
+    []const char8 x = of_name(c, p)
+    []const char8 close = of_keep(#format("close what is made from `", a, "` first: `#delete(", x, ")` (on an arena block it does nothing when the program runs), or move it on; with `defer`, write the arena's `defer` first, so that it runs last"))
+    []const char8 msg = ""
+    []const char8 help = close
+    if what == AR_LENT:
+        msg = of_keep(#format("`", a, "` is lent for change while `", x, "`, made from it, is still live"))
+        help = of_keep(#format("the call is given or can get to `", x, "`, and may release `", a, "` before using it: pass a copy made by another allocator (`#copy(", x, ", #heap)`), or `#delete(", x, ")` before the call"))
+    else if what == AR_KEPT:
+        []const char8 held = "a block" if of_slot_name(c, c.proot[p]) == "" else of_keep(#format("`", x, "`"))
+        msg = of_keep(#format("`", a, "` is never released on this path, and ", held, " is made from it"))
+        help = of_keep(#format("`defer arena.destroy(&", a, ")` right after `", a, "` is made"))
+    else if what == AR_MOVED: msg = of_keep(#format("`", a, "` is moved while `", x, "`, made from it, is still live"))
+    else if what == AR_RETURNED:
+        msg = of_keep(#format("`", x, "` is returned, but it is made from the local `", a, "`: the block dies with it"))
+        help = of_keep(#format("return a copy made by another allocator (`#copy(", x, ", #heap)`), or take the arena from the caller (a `^arena.Arena` parameter)"))
+    else:
+        []const char8 where = "sent away" if what == AR_SENT else "stored where it may outlive it"
+        msg = of_keep(#format("a block made from the local `", a, "` is ", where, ", in `", x, "`"))
+        help = of_keep(#format("keep it in a local and close it before `", a, "` goes, or store a copy made by another allocator (`#copy(.., #heap)`)"))
+    of_say(c, node, 838, msg, help)
+    u32 b = c.born[p]
+    if what != AR_RETURNED && b != ir.NONE && f.node[b] != node: of_label(c, f.node[b], of_keep(#format("`", x, "` is made here")) if of_slot_name(c, c.proot[p]) != "" else "it is made here")

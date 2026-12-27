@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:fmt
 
@@ -15,7 +15,7 @@ with the trivia beside it.
 * `void expr(^F u, u32 e)`
 * `void type_expr(^F u, u32 t)`
 * `void channel_named(^F u, u32 t, u32 name)`
-* `const u8 W_STMT = 0` — What a measured line renders (`within`), and a member list's members.
+* `const u8 W_STMT = 0`
 * `const u8 W_CONST = 1`
 * `const u8 W_VAR = 2`
 * `const u8 W_SASSERT = 3`
@@ -27,7 +27,7 @@ with the trivia beside it.
 * `const u8 L_ENUM = 2`
 * `const u8 L_FENUM = 3`
 * `const u8 L_TYPE = 4`
-* `void format([]const char8 src, ^syntax.Tokens t, ^syntax.Ast a, ^const Style s, ^ref []char8 out)` — Formats `src` (parsed as `t` and `a`) under `s` into `out`.
+* `void format([]const char8 src, ^syntax.Tokens t, ^syntax.Ast a, ^const Style s, ^ref []char8 out)`
 * `void const_decl(^F u, u32 n)`
 * `void c_body_attr(^F u, u32 n)`
 * `void param(^F u, u32 p, bool default)`

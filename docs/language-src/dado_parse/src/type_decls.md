@@ -32,7 +32,8 @@
 //@
 //@ A method's first parameter is its receiver, written with no type:
 //@ `self` for a copy of the value it was called on, `^self` for a pointer
-//@ to it. The word is a receiver only there — `self` is an ordinary name
+//@ to it, `^const self` for a pointer that only reads: a large value is
+//@ read where it is, and a write through it is refused. The word is a receiver only there — `self` is an ordinary name
 //@ everywhere else, including a typed parameter called `self`.
 //@
 //@ A method is promised to raise into a script as a function is:

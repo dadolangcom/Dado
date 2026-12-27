@@ -1,0 +1,189 @@
+// Ownership levels 2 and 3: the bodies that put no block of another allocator where a caller sees it.
+package analysis
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// A provenance is a set of the places outside the body's own locals that a value may come from.
+private const u64 KP_ELSE = u64(1) << 63
+
+private type Keep:
+    ref []u64 prov
+    ref []u32 defs
+    // The outside places met, one bit each: the root and the steps, whatever the index.
+    ref []u64 paths
+    bool bad
+
+private bool of_kp_deep(^Full c, u32 ty, i64 depth):
+    u32 r = of_core(c, ty)
+    if r == ir.NONE: return false
+    u8 g = c.o.w.t.tag[r]
+    if g == types.T_REF || g == types.T_MAP || depth > 5: return true
+    if g == types.T_PTR || g == types.T_SLICE || g == types.T_SOA: return of_kp_deep(c, c.o.w.t.a[r], depth + 1)
+    if g != types.T_TUPLE && g != types.T_UNION: return false
+    []u32 ms = c.o.w.t.list(r)
+    for m in ms:
+        if of_kp_deep(c, m, depth + 1): return true
+    return false
+
+// Whether a callee handed a value of `ty` can put a block where the caller sees it.
+private bool of_kp_writes(^Full c, u32 ty, i64 depth):
+    u32 r = of_core(c, ty)
+    if r == ir.NONE || lo_const(c.o.w, ty): return false
+    u8 g = c.o.w.t.tag[r]
+    if depth > 5: return true
+    if g == types.T_PTR || g == types.T_SLICE: return !lo_const(c.o.w, c.o.w.t.a[r]) && of_kp_deep(c, c.o.w.t.a[r], depth + 1)
+    if g == types.T_REF || g == types.T_SOA || g == types.T_CHANNEL: return of_kp_deep(c, c.o.w.t.a[r], depth + 1)
+    if g == types.T_MAP: return of_kp_deep(c, c.o.w.t.a[r], depth + 1) || of_kp_deep(c, c.o.w.t.b[r], depth + 1)
+    if g != types.T_TUPLE && g != types.T_UNION: return false
+    []u32 ms = c.o.w.t.list(r)
+    for m in ms:
+        if of_kp_writes(c, m, depth + 1): return true
+    return false
+
+private bool of_kp_window(^Full c, u32 ty):
+    u32 r = of_core(c, ty)
+    return r != ir.NONE && (c.o.w.t.tag[r] == types.T_PTR || c.o.w.t.tag[r] == types.T_SLICE)
+
+// Whether place `x` is one a caller, or a global, may see: not the body's own storage.
+private bool of_kp_outside(^Full c, u32 x):
+    ^ir.Fn f = c.f
+    if (f.root[x] & ir.ROOT_GLOBAL) != 0 || of_derefs(f, x): return true
+    return f.plo[x] != f.phi[x] && of_kp_window(c, f.slot_ty[f.root[x]])
+
+private u64 of_kp_bit(^Full c, ^Keep k, u32 x):
+    ^ir.Fn f = c.f
+    u64 h = u64(f.root[x])
+    for j in f.plo[x]..<f.phi[x]:
+        u64 step = (u64(f.step[j]) + 1) << 32
+        if f.step[j] == ir.ST_FIELD: step += u64(f.step_val[j])
+        h = (h % 2305843) * 1099511 + step
+    for i in 0..<#len(k.paths):
+        if k.paths[i] == h: return u64(1) << u64(i)
+    if #len(k.paths) >= 63: return KP_ELSE
+    k.paths = #append(k.paths, h)
+    return u64(1) << u64(#len(k.paths) - 1)
+
+// Where the value of operand `x` may come from; a block made here comes from nowhere.
+private u64 of_kp_of(^Full c, ^Keep k, u32 x):
+    ^ir.Fn f = c.f
+    if x == ir.NONE || ir.is_const(x) || !of_kp_deep(c, f.place_ty[x], 0): return 0
+    u32 r = f.root[x]
+    if (r & ir.ROOT_GLOBAL) != 0: return of_kp_bit(c, k, x)
+    if of_derefs(f, x): return of_kp_bit(c, k, x) if k.defs[r] <= 1 else KP_ELSE
+    if of_kp_outside(c, x): return k.prov[r] | of_kp_bit(c, k, x)
+    return KP_ELSE if k.defs[r] == 0 else k.prov[r]
+
+private void of_kp_add(^Keep k, u32 r, u64 v):
+    k.prov[r] |= v
+
+// A value of provenance `v` is written to `d`.
+private void of_kp_store(^Full c, ^Keep k, u32 d, u64 v):
+    ^ir.Fn f = c.f
+    if d == ir.NONE || ir.is_const(d): return
+    u32 r = f.root[d]
+    bool param = (r & ir.ROOT_GLOBAL) == 0 && r < f.params
+    if param && f.plo[d] == f.phi[d] && of_kp_window(c, f.slot_ty[r]): k.bad = true
+    if !of_kp_deep(c, f.place_ty[d], 0): return
+    if of_kp_outside(c, d):
+        u64 own = of_kp_bit(c, k, d)
+        if v & ~(own & ~KP_ELSE) != 0: k.bad = true
+        return
+    // An element of a run that came from outside is the caller's too.
+    if f.plo[d] != f.phi[d] && k.prov[r] != 0 && v != 0: k.bad = true
+    of_kp_add(k, r, v)
+
+private u64 of_kp_args(^Full c, ^Keep k, u32 i):
+    u64 v = 0
+    for x in ir.args(c.f, i):
+        v |= of_kp_of(c, k, x)
+    return v
+
+// A call to a body that does not keep: what it can write through is no longer known.
+private void of_kp_call(^Full c, ^Keep k, u32 i):
+    ^ir.Fn f = c.f
+    u32 g = callee_fn(c.o, f, i) if f.op[i] == ir.O_CALL else ir.NONE
+    if g != ir.NONE && c.o.fdone[g] && c.o.fkeep[g]: return
+    []u32 xs = ir.args(f, i)
+    for j in 0..<#len(xs):
+        u32 x = xs[j]
+        if x == ir.NONE || ir.is_const(x): continue
+        if g != ir.NONE && j < i64(c.o.w.fns[g].params) && lo_const(c.o.w, c.o.w.fns[g].slot_ty[j]): continue
+        if !of_kp_writes(c, f.place_ty[x], 0): continue
+        u32 ad = of_addr(c, i, x)
+        u32 a = f.a[ad] if ad != ir.NONE else x
+        u32 r = f.root[a]
+        bool own = !of_kp_outside(c, a) && (ad != ir.NONE || !of_kp_window(c, f.place_ty[x]) && k.prov[r] == 0)
+        if own: of_kp_add(k, r, KP_ELSE)
+        else: k.bad = true
+
+private void of_kp_intrinsic(^Full c, ^Keep k, u32 i):
+    ^ir.Fn f = c.f
+    u8 b = f.sub[i]
+    u32 d = f.dst[i]
+    if b == check.B_AL_PUSH || of_named_alloc(c, i) != ir.NONE: k.bad = true
+    bool makes = oc_mint_op(b) || oc_grow_op(b) || b == check.B_MAP_MAKE || b == check.B_MAP_COPY || b == check.B_MAP_GET || b == check.B_MAP_SLOT
+    if d != ir.NONE && of_kp_deep(c, f.place_ty[d], 0): of_kp_store(c, k, d, of_kp_args(c, k, i) if makes else KP_ELSE)
+    if makes || b == check.B_LEN || b == check.B_CAP || b == check.B_DELETE || b == check.B_TRUNCATE || b == check.B_MAP_REMOVE || b == check.B_MAP_HAS || b == check.B_ASSERT || b == check.B_EXPECT: return
+    for x in ir.args(f, i):
+        if x != ir.NONE && !ir.is_const(x) && of_kp_writes(c, f.place_ty[x], 0): k.bad = true
+
+private void of_kp_op(^Full c, ^Keep k, u32 i):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    u32 d = f.dst[i]
+    if op == ir.O_C_INLINE: k.bad = true
+    if op == ir.O_INTRINSIC:
+        of_kp_intrinsic(c, k, i)
+        return
+    if of_call_op(op):
+        of_kp_call(c, k, i)
+        if d == ir.NONE: return
+        u32 g = callee_fn(c.o, f, i) if op == ir.O_CALL else ir.NONE
+        of_kp_store(c, k, d, 0 if g != ir.NONE && c.o.fdone[g] && c.o.ffresh[g] else KP_ELSE)
+        return
+    if d == ir.NONE || ir.is_const(d) || op != ir.O_SET && op != ir.O_CONV && op != ir.O_MAKE && op != ir.O_VIEW && op != ir.O_ADDR && op != ir.O_UN && op != ir.O_BIN: return
+    u32 a = f.a[i]
+    u64 v = 0
+    if op == ir.O_MAKE: v = of_kp_args(c, k, i)
+    else if op == ir.O_SET || op == ir.O_VIEW || op == ir.O_ADDR: v = of_kp_of(c, k, a)
+    else if op == ir.O_CONV:
+        if a != ir.NONE && !ir.is_const(a) && !of_kp_deep(c, f.place_ty[a], 0): v = KP_ELSE
+        else: v = of_kp_of(c, k, a)
+        if f.sub[i] == ir.CV_TO_RAWPTR && a != ir.NONE && !ir.is_const(a) && of_kp_writes(c, f.place_ty[a], 0): k.bad = true
+    else: v = KP_ELSE
+    of_kp_store(c, k, d, v)
+
+// Whether body `c.f` puts into a place its caller or a global sees only what that place held, or
+// blocks of the allocator in force where it began.
+private bool of_keeps(^Full c):
+    ^ir.Fn f = c.f
+    bool wants = false
+    for sl in 0..<f.params:
+        u32 r = of_core(c, f.slot_ty[sl])
+        if r != ir.NONE && c.o.w.t.tag[r] == types.T_PTR && of_kp_writes(c, f.slot_ty[sl], 0): wants = true
+    if !wants: return false
+    Keep k
+    for sl in 0..<#len(f.slot_ty):
+        k.prov = #append(k.prov, KP_ELSE if sl < i64(f.params) else 0)
+        k.defs = #append(k.defs, 1 if sl < i64(f.params) else 0)
+    for i in 0..<ir.count(f):
+        u32 d = f.dst[i]
+        if d == ir.NONE || ir.is_const(d) || (f.root[d] & ir.ROOT_GLOBAL) != 0 || f.plo[d] != f.phi[d]: continue
+        k.defs[f.root[d]] += 1
+    // Until no local's provenance grows; `bad` only ever becomes true.
+    bool more = true
+    for more && !k.bad:
+        ref []u64 was = #copy(k.prov)
+        for i in 0..<ir.count(f):
+            of_kp_op(c, &k, i)
+        more = false
+        for sl in 0..<#len(was):
+            if was[sl] != k.prov[sl]: more = true
+        #delete(was)
+    bool keeps = !k.bad
+    #delete(k.prov)
+    #delete(k.defs)
+    #delete(k.paths)
+    return keeps

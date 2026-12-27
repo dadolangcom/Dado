@@ -992,7 +992,7 @@ Every constructor is `ui.name(parent, …) → ui.Control`.
 | `pixel_box` | a rectangle of cells you draw pixels into yourself |
 
 **Not there yet:** buttons, checkboxes, radio buttons, progress bars
-(`OUTLINE.md` plans them). Until then, a button is a widget of your own, exactly
+(not built yet). Until then, a button is a widget of your own, exactly
 like the todo row: a label-ish `paint` and an `input` hook that calls
 `ui.emit(c, ui.SIG_PRESSED)`, which anyone can then `ui.on_pressed` to.
 

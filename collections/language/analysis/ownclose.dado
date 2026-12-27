@@ -1,0 +1,663 @@
+// Ownership closure (level 2): a transfer flow over owner slots, and the `closes` summary.
+package analysis
+
+import "language:check"
+import "language:diag"
+import "language:index"
+import "language:ir"
+import "language:syntax"
+import "language:types"
+import "core:strings"
+
+// An anchor that is a parameter slot (`OC_PARAM | slot`), not an op.
+private const u32 OC_PARAM = 0x80000000
+
+// Everything one body's flow reads or writes; the shared `Own` is only read.
+private type Close:
+    ^Own o
+    ^ir.Fn f
+    u32 fi
+    // Tracked owner slots: slot to number (NONE: not tracked), number to slot, number to anchor.
+    ref []u32 kof
+    ref []u32 slot_of
+    ref []u32 anchor
+    // Per tracked slot: the op that last left it unsure.
+    ref []u32 unsure_at
+    // Parameters left open (or unsure) on some way out, by slot.
+    u64 bad
+    // Per tracked slot, its worst way out: 0 none, 1 open, 2 open and unsure; and where.
+    ref []u8 hit
+    ref []u32 hit_at
+    ref []bool hit_all
+    ref []u32 hit_why
+    // Per tracked slot: the first rebind of it while it owned a block, and whether on every path.
+    ref []u32 rb_at
+    ref []bool rb_all
+    // Per slot: the tracked owner a failure code or a test of one guards, and how the test reads
+    // (0 not a guard, 1 failed when true, 2 failed when false).
+    ref []u32 gk
+    ref []u8 gf
+    // Per slot: the grown owner whose `#len` it holds.
+    ref []u32 lk
+    // Per slot: the `&owner` op a temporary holds, when its one use is an argument of a call.
+    ref []u32 ad_at
+    // Per slot: the first call that takes its address and grows what it points at.
+    ref []u32 pg_at
+    // Per tracked slot: it became an owner at such a call; some op frees, moves or hands it on.
+    ref []bool pg
+    ref []bool pgc
+    ref []u32 pgk
+    bool pgd
+    // Per op: an owner copied out of a place that is dropped at once, so the copy is a new owner.
+    ref []bool mv
+    // Report run only: a hand-off to a callee that says its own parameter is a close here.
+    bool sup
+    // Findings of this body are errors.
+    bool sev
+
+// Bits per tracked slot k: open, open on every path (must), unsure; then `using`.
+private i64 oc_open(i64 k):
+    return 3 * k
+
+private i64 oc_all(i64 k):
+    return 3 * k + 1
+
+private i64 oc_unsure(i64 k):
+    return 3 * k + 2
+
+private bool oc_ref(^check.World w, u32 ty):
+    if ty == ir.NONE: return false
+    u32 r = w.t.resolve(ty)
+    return r != ir.NONE && w.t.tag[r] == types.T_REF
+
+// A whole local slot, not a global or a part of one.
+private bool oc_bare(^ir.Fn f, u32 x):
+    return x != ir.NONE && !ir.is_const(x) && f.plo[x] == f.phi[x] && (f.root[x] & ir.ROOT_GLOBAL) == 0
+
+private i64 oc_k(^Close c, u32 x):
+    if !oc_bare(c.f, x): return -1
+    u32 k = c.kof[c.f.root[x]]
+    return i64(k) if k != ir.NONE else -1
+
+private bool oc_mint_op(u8 b):
+    return b == check.B_MAKE || b == check.B_AL_NEW || b == check.B_AL_COPY || b == check.B_AL_FORMAT
+
+private bool oc_grow_op(u8 b):
+    return b == check.B_APPEND || b == check.B_RESIZE || b == check.B_RESERVE
+
+// Whether any package is held to level `n` or more.
+private bool any_level(^check.World w, u8 n):
+    for p in 0..<#len(w.p.pkgs):
+        if check.own_level(w, u32(p)) >= n: return true
+    return false
+
+// `closes` of every body that takes a `ref` by value, callees first.
+private void oc_summaries(^Own o, []u32 order):
+    for _ in o.w.fns:
+        o.closes = #append(o.closes, 0)
+        o.lost = #append(o.lost, 0)
+        o.csum = #append(o.csum, false)
+    for fi in order:
+        ^ir.Fn f = &o.w.fns[fi]
+        o.csum[fi] = true
+        if (f.flags & ir.H_BROKEN) != 0: continue
+        bool any = false
+        for sl in 0..<f.params:
+            if oc_ref(o.w, f.slot_ty[sl]): any = true
+        if !any: continue
+        Close c
+        oc_init(&c, o, fi)
+        oc_run(&c)
+        o.closes[fi] = oc_closes(&c)
+        o.lost[fi] = oc_lost(&c)
+        oc_free(&c)
+
+private void oc_init(^Close c, ^Own o, u32 fi):
+    c.o = o
+    c.fi = fi
+    c.f = &o.w.fns[fi]
+    ^ir.Fn f = c.f
+    c.sev = check.own_severe(o.w, o.w.p.files[f.file].pkg)
+    for _ in 0..<#len(f.slot_ty):
+        c.kof = #append(c.kof, ir.NONE)
+    // A `const` parameter is lent, never owed.
+    bool lends = check.own_level(o.w, o.w.p.files[f.file].pkg) >= 2
+    for sl in 0..<f.params:
+        if oc_ref(o.w, f.slot_ty[sl]) && !(lends && lo_const(o.w, f.slot_ty[sl])): oc_track(c, u32(sl), OC_PARAM | u32(sl))
+    oc_moves(c)
+    for _ in 0..<#len(f.slot_ty):
+        c.gk = #append(c.gk, ir.NONE)
+        c.gf = #append(c.gf, 0)
+        c.lk = #append(c.lk, ir.NONE)
+    // An owner: a mint or answering call writes it, or an owner is copied or grown into it.
+    // A run grown from a slot that is no owner is born here, so those are admitted last.
+    bool lone = false
+    bool grew = true
+    oc_addrs(c)
+    for grew:
+        grew = false
+        for i in 0..<ir.count(f):
+            u32 d = f.dst[i]
+            if !oc_bare(f, d) || c.kof[f.root[d]] != ir.NONE || !oc_ref(o.w, f.slot_ty[f.root[d]]): continue
+            u8 op = f.op[i]
+            u32 from = ir.NONE
+            if op == ir.O_INTRINSIC && oc_mint_op(f.sub[i]): from = i
+            else if (op == ir.O_CALL || op == ir.O_CALL_INDIRECT) && oc_ref(o.w, f.place_ty[d]): from = i
+            else if op == ir.O_SET && oc_moved(c, i): from = i
+            else if op == ir.O_SET && oc_bare(f, f.a[i]) && c.kof[f.root[f.a[i]]] != ir.NONE:
+                from = c.anchor[c.kof[f.root[f.a[i]]]]
+            else if op == ir.O_INTRINSIC && oc_grow_op(f.sub[i]):
+                []u32 xs = ir.args(f, i)
+                if #len(xs) > 0 && oc_bare(f, xs[0]) && c.kof[f.root[xs[0]]] != ir.NONE:
+                    from = c.anchor[c.kof[f.root[xs[0]]]]
+                else if lone && #len(xs) > 0 && oc_bare(f, xs[0]): from = i
+            if from == ir.NONE: continue
+            oc_track(c, f.root[d], from)
+            grew = true
+        if !grew && !lone:
+            lone = true
+            grew = true
+            continue
+        // A local `ref` that a callee grows through its address, and nothing else made an owner.
+        if !grew && !c.pgd:
+            c.pgd = true
+            for sl in 0..<#len(f.slot_ty):
+                if c.pg_at[sl] == ir.NONE || c.kof[sl] != ir.NONE: continue
+                oc_track(c, u32(sl), c.pg_at[sl])
+                c.pg[#len(c.slot_of) - 1] = true
+                c.pgk = #append(c.pgk, u32(#len(c.slot_of) - 1))
+                grew = true
+    oc_guards(c)
+
+// The addresses of owners that only a call's argument takes: the call decides what they do.
+private void oc_addrs(^Close c):
+    ^ir.Fn f = c.f
+    ref []u32 uses
+    ref []u32 defs
+    ref []u32 at
+    for _ in 0..<#len(f.slot_ty):
+        uses = #append(uses, 0)
+        defs = #append(defs, 0)
+        at = #append(at, ir.NONE)
+        c.ad_at = #append(c.ad_at, ir.NONE)
+        c.pg_at = #append(c.pg_at, ir.NONE)
+    for i in 0..<ir.count(f):
+        u8 op = f.op[i]
+        u32 d = f.dst[i]
+        if d != ir.NONE && !ir.is_const(d):
+            if oc_bare(f, d): defs[f.root[d]] += 1
+            else if (f.root[d] & ir.ROOT_GLOBAL) == 0: uses[f.root[d]] += 1
+        if op == ir.O_SCOPE_END: continue
+        for k in 0..<3:
+            if ir.field_kind(op, k) == 'p': oc_use(f, uses[:], at[:], i, sz_opd(f, i, k))
+        for x in ir.args(f, i):
+            oc_use(f, uses[:], at[:], i, x)
+    for i in 0..<ir.count(f):
+        u32 d = f.dst[i]
+        if f.op[i] != ir.O_ADDR || !oc_bare(f, d) || !oc_bare(f, f.a[i]) || !oc_ref(c.o.w, f.slot_ty[f.root[f.a[i]]]): continue
+        u32 r = f.root[d]
+        if (f.slot_flags[r] & ir.S_TEMP) == 0 || defs[r] != 1 || uses[r] != 1 || f.op[at[r]] != ir.O_CALL: continue
+        []u32 xs = ir.args(f, at[r])
+        for k in 0..<#len(xs):
+            if xs[k] != d || f.pass[f.alo[at[r]] + u32(k)] != ir.PASS_VALUE: continue
+            c.ad_at[r] = i
+            u32 x = f.root[f.a[i]]
+            if x >= f.params && (f.slot_flags[x] & ir.S_TEMP) == 0 && oc_grows(c, callee_fn(c.o, f, at[r]), u32(k)):
+                if c.pg_at[x] == ir.NONE || at[r] < c.pg_at[x]: c.pg_at[x] = at[r]
+    #delete(uses)
+    #delete(defs)
+    #delete(at)
+
+private void oc_use(^ir.Fn f, []u32 uses, []u32 at, u32 i, u32 x):
+    if x == ir.NONE || ir.is_const(x) || (f.root[x] & ir.ROOT_GLOBAL) != 0: return
+    uses[f.root[x]] += 1
+    at[f.root[x]] = i
+
+private void oc_moves(^Close c):
+    ^ir.Fn f = c.f
+    ref []u32 canon
+    for i in 0..<ir.count(f):
+        u32 d = f.dst[i]
+        u32 x = f.a[i]
+        if f.op[i] != ir.O_SET || !oc_bare(f, d) || !oc_ref(c.o.w, f.slot_ty[f.root[d]]): continue
+        if x == ir.NONE || ir.is_const(x) || oc_bare(f, x) || !oc_ref(c.o.w, f.place_ty[x]): continue
+        if #len(canon) == 0:
+            for sl in 0..<#len(f.slot_ty):
+                canon = #append(canon, u32(sl))
+            sz_canon(f, canon)
+        if !sz_moved_out(c.o, f, canon, i): continue
+        if #len(c.mv) == 0:
+            for _ in 0..<ir.count(f):
+                c.mv = #append(c.mv, false)
+        c.mv[i] = true
+    #delete(canon)
+
+private bool oc_moved(^Close c, u32 i):
+    return i < u32(#len(c.mv)) && c.mv[i]
+
+// Whether `x` is the integer constant 0 or 1: its value, else -1.
+private i64 oc_bit(^Close c, u32 x):
+    if !ir.is_const(x): return -1
+    u32 n = x & ~ir.OPD_CONST
+    if c.o.w.k.kind[n] != types.C_INT || c.o.w.k.w1[n] != 0 || c.o.w.k.w0[n] > 1: return -1
+    return i64(c.o.w.k.w0[n])
+
+// Whether `k` was grown from nothing, so it holds a block only when it is not empty.
+private bool oc_born(^Close c, i64 k):
+    u32 a = c.anchor[k]
+    return a < OC_PARAM && c.f.op[a] == ir.O_INTRINSIC && oc_grow_op(c.f.sub[a])
+
+// Whether a `#truncate` or `#resize` of `k` (or a slot moved through) is anywhere in the body.
+private bool oc_shrunk(^Close c, i64 k):
+    for i in 0..<ir.count(c.f):
+        if c.f.op[i] != ir.O_INTRINSIC || (c.f.sub[i] != check.B_TRUNCATE && c.f.sub[i] != check.B_RESIZE): continue
+        []u32 xs = ir.args(c.f, i)
+        if #len(xs) > 0 && oc_k(c, xs[0]) == k: return true
+    return false
+
+private bool oc_lens(^Close c, u32 x):
+    return c.lk[c.f.root[x]] != ir.NONE
+
+// A test of `#len(xs) == 0` and its kin: 1 when true says empty, 2 when false does, else 0.
+private u8 oc_empty(u8 rel, i64 n):
+    if n == 0:
+        if rel == ir.B_EQ || rel == ir.B_LE: return 1
+        return 2 if rel == ir.B_NE || rel == ir.B_GT else 0
+    if rel == ir.B_LT: return 1
+    return 2 if rel == ir.B_GE else 0
+
+// The failure code of a failable call, a nil test or an emptiness test of an owner, and the tests
+// of them, guard it.
+private void oc_guards(^Close c):
+    ^ir.Fn f = c.f
+    for i in 0..<ir.count(f):
+        u8 op = f.op[i]
+        if op == ir.O_INTRINSIC && f.sub[i] == check.B_LEN && oc_bare(f, f.dst[i]):
+            []u32 xs = ir.args(f, i)
+            i64 k = oc_k(c, xs[0]) if #len(xs) == 1 else -1
+            if k >= 0 && oc_born(c, k) && !oc_shrunk(c, k): c.lk[f.root[f.dst[i]]] = u32(k)
+        else if op == ir.O_BIN && oc_bare(f, f.dst[i]) && oc_bare(f, f.a[i]) && oc_lens(c, f.a[i]):
+            i64 n = oc_bit(c, f.b[i])
+            u8 e = oc_empty(f.sub[i], n) if n >= 0 else 0
+            if e != 0:
+                c.gk[f.root[f.dst[i]]] = c.lk[f.root[f.a[i]]]
+                c.gf[f.root[f.dst[i]]] = e
+            continue
+        if (op == ir.O_CALL || op == ir.O_CALL_INDIRECT) && f.c[i] != ir.NONE:
+            i64 k = oc_k(c, f.dst[i])
+            if k >= 0 && oc_bare(f, f.c[i]):
+                c.gk[f.root[f.c[i]]] = u32(k)
+                c.gf[f.root[f.c[i]]] = 1
+        else if op == ir.O_BIN && (f.sub[i] == ir.B_NE || f.sub[i] == ir.B_EQ) && ir.is_const(f.b[i]) && oc_k(c, f.a[i]) >= 0 && oc_bare(f, f.dst[i]):
+            c.gk[f.root[f.dst[i]]] = u32(oc_k(c, f.a[i]))
+            c.gf[f.root[f.dst[i]]] = 1 if f.sub[i] == ir.B_EQ else 2
+        else if (op == ir.O_BIN && (f.sub[i] == ir.B_NE || f.sub[i] == ir.B_EQ) || op == ir.O_UN && f.sub[i] == ir.U_NOT) && oc_bare(f, f.dst[i]) && oc_bare(f, f.a[i]):
+            u32 src = f.root[f.a[i]]
+            if c.gk[src] == ir.NONE: continue
+            if op == ir.O_BIN && !ir.is_const(f.b[i]): continue
+            u32 d = f.root[f.dst[i]]
+            c.gk[d] = c.gk[src]
+            bool flip = op == ir.O_UN || f.sub[i] == ir.B_EQ
+            c.gf[d] = u8(3 - c.gf[src]) if flip else c.gf[src]
+
+// Where a failure code or a nil test says there is no block, the owner is closed.
+private void oc_arm(rawptr ctx, ^Flow fl, u32 h, bool then, ^ref []u64 s):
+    ^Close c = ^Close(ctx)
+    u32 x = c.f.a[h]
+    if !oc_bare(c.f, x): return
+    u32 sl = c.f.root[x]
+    if c.gk[sl] == ir.NONE: return
+    bool failed = (c.gf[sl] == 1) == then
+    if failed: oc_close(s, i64(c.gk[sl]))
+
+private void oc_track(^Close c, u32 sl, u32 anchor):
+    c.kof[sl] = u32(#len(c.slot_of))
+    c.slot_of = #append(c.slot_of, sl)
+    c.anchor = #append(c.anchor, anchor)
+    c.unsure_at = #append(c.unsure_at, ir.NONE)
+    c.hit = #append(c.hit, 0)
+    c.hit_at = #append(c.hit_at, ir.NONE)
+    c.hit_all = #append(c.hit_all, false)
+    c.hit_why = #append(c.hit_why, ir.NONE)
+    c.rb_at = #append(c.rb_at, ir.NONE)
+    c.rb_all = #append(c.rb_all, false)
+    c.pg = #append(c.pg, false)
+    c.pgc = #append(c.pgc, false)
+
+private void oc_free(^Close c):
+    #delete(c.kof)
+    #delete(c.lk)
+    #delete(c.slot_of)
+    #delete(c.anchor)
+    #delete(c.unsure_at)
+    #delete(c.hit)
+    #delete(c.hit_at)
+    #delete(c.hit_all)
+    #delete(c.hit_why)
+    #delete(c.rb_at)
+    #delete(c.rb_all)
+    #delete(c.gk)
+    #delete(c.gf)
+    #delete(c.mv)
+    #delete(c.ad_at)
+    #delete(c.pg_at)
+    #delete(c.pg)
+    #delete(c.pgc)
+    #delete(c.pgk)
+
+// The parameters (bit per slot) closed on every way out.
+private u64 oc_closes(^Close c):
+    u64 mask = 0
+    for k in 0..<#len(c.slot_of):
+        u32 sl = c.slot_of[k]
+        if c.anchor[k] == (OC_PARAM | sl) && sl < 64: mask = mask | (u64(1) << u64(sl))
+    return mask & ~c.bad
+
+// The flow over the whole body; leaves the parameters left open in `c.bad`.
+private void oc_run(^Close c):
+    i64 n = #len(c.slot_of)
+    if n == 0: return
+    Flow fl = flow(c.f, 3 * n + 1, rawptr(c), oc_step)
+    fl.arm = oc_arm
+    for k in 0..<n:
+        must_bit(&fl, oc_all(k))
+    ref []u64 s = entry(&fl)
+    for k in 0..<n:
+        if c.anchor[k] == (OC_PARAM | c.slot_of[k]):
+            set(&s, oc_open(k), true)
+            set(&s, oc_all(k), true)
+    if walk(&fl, &s): oc_exit(c, &s, ir.NONE)
+    #delete(s)
+    done(&fl)
+
+private void oc_close(^ref []u64 s, i64 k):
+    set(s, oc_open(k), false)
+    set(s, oc_all(k), false)
+    set(s, oc_unsure(k), false)
+
+// The bit set between a `using` push and its pop.
+private i64 oc_using(^Close c):
+    return 3 * i64(#len(c.slot_of))
+
+// A mint into `k` is an obligation only off a `using` and when `own` (the default heap).
+private void oc_mint_if(^Close c, ^ref []u64 s, i64 k, bool own):
+    if own && !has(s, oc_using(c)): oc_mint(s, k)
+    else: oc_close(s, k)
+
+// Whether mint op `i` names an allocator other than the default one.
+private bool oc_explicit(^Close c, u32 i):
+    return oc_explicit_at(c.o, c.f, i)
+
+private bool oc_explicit_at(^Own o, ^ir.Fn f, u32 i):
+    u8 b = f.sub[i]
+    []u32 xs = ir.args(f, i)
+    u32 al = ir.NONE
+    if b == check.B_MAKE || b == check.B_AL_COPY: al = xs[1] if #len(xs) > 1 else ir.NONE
+    else: al = xs[0] if #len(xs) > 0 else ir.NONE
+    return al != ir.NONE && al != o.dflt
+
+private void oc_mint(^ref []u64 s, i64 k):
+    set(s, oc_open(k), true)
+    set(s, oc_all(k), true)
+    set(s, oc_unsure(k), false)
+
+// The owner state of `from` moves to `to`.
+private void oc_move(^Close c, ^ref []u64 s, i64 from, i64 to):
+    if has(s, oc_unsure(from)): c.unsure_at[to] = c.unsure_at[from]
+    set(s, oc_open(to), has(s, oc_open(from)))
+    set(s, oc_all(to), has(s, oc_all(from)))
+    set(s, oc_unsure(to), has(s, oc_unsure(from)))
+    oc_close(s, from)
+
+// A way out of the body.
+private void oc_exit(^Close c, ^ref []u64 s, u32 at):
+    for k in 0..<#len(c.slot_of):
+        if !has(s, oc_open(i64(k))): continue
+        u32 a = c.anchor[k]
+        if a >= OC_PARAM && (a & ~OC_PARAM) < 64: c.bad = c.bad | (u64(1) << u64(a & ~OC_PARAM))
+        if !has(s, oc_unsure(i64(k))):
+            if c.hit[k] == 1: continue
+            c.hit[k] = 1
+            c.hit_at[k] = at
+            c.hit_all[k] = has(s, oc_all(i64(k)))
+        else if c.hit[k] == 0:
+            c.hit[k] = 2
+            c.hit_at[k] = at
+            c.hit_why[k] = c.unsure_at[k]
+
+// Clears every by-value tracked argument of op `i` from argument `from` on.
+private void oc_clear_args(^Close c, ^ref []u64 s, u32 i, i64 from):
+    ^ir.Fn f = c.f
+    []u32 xs = ir.args(f, i)
+    for k in from..<#len(xs):
+        if f.pass[f.alo[i] + u32(k)] != ir.PASS_VALUE: continue
+        i64 t = oc_k(c, xs[k])
+        if t >= 0: oc_close(s, t)
+
+private void oc_step(rawptr ctx, ^Flow fl, u32 i, ^ref []u64 s):
+    ^Close c = ^Close(ctx)
+    u64 was = 0
+    for j in 0..<#len(c.pgk):
+        if j < 64 && has(s, oc_open(i64(c.pgk[j]))): was = was | (u64(1) << u64(j))
+    oc_op(c, fl, i, s)
+    // A run grown through its address that some op frees or hands on is left to its owner's code;
+    // a declaration's `nil` is none.
+    if c.f.op[i] == ir.O_SET && ir.is_const(c.f.a[i]): return
+    for j in 0..<#len(c.pgk):
+        if j >= 64 || (was >> u64(j)) & 1 != 0 && !has(s, oc_open(i64(c.pgk[j]))): c.pgc[c.pgk[j]] = true
+
+private void oc_op(^Close c, ^Flow fl, u32 i, ^ref []u64 s):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    if op == ir.O_SET: oc_set(c, s, i)
+    else if op == ir.O_INTRINSIC: oc_intrinsic(c, s, i)
+    else if op == ir.O_CALL || op == ir.O_CALL_INDIRECT: oc_call(c, s, i)
+    else if op == ir.O_MAKE: oc_clear_args(c, s, i, 0)
+    else if op == ir.O_MOVE:
+        i64 k = oc_k(c, f.a[i])
+        if f.sub[i] == ir.MV_FREE && k >= 0: oc_close(s, k)
+        else if f.sub[i] == ir.MV_REBIND && k >= 0 && fl.report && c.rb_at[k] == ir.NONE:
+            if has(s, oc_open(k)) && !has(s, oc_unsure(k)):
+                c.rb_at[k] = i
+                c.rb_all[k] = has(s, oc_all(k))
+    else if op == ir.O_ADDR:
+        i64 k = oc_k(c, f.a[i])
+        if k >= 0 && !oc_by_call(c, i):
+            set(s, oc_unsure(k), true)
+            c.unsure_at[k] = i
+    else if op == ir.O_RETURN:
+        i64 k = oc_k(c, f.a[i])
+        if k >= 0: oc_close(s, k)
+        if fl.report: oc_exit(c, s, i)
+    else if op == ir.O_RETURN_FAIL:
+        if fl.report: oc_exit(c, s, i)
+
+// Whether the address op `i` is left to the call that takes it.
+private bool oc_by_call(^Close c, u32 i):
+    u32 d = c.f.dst[i]
+    return oc_bare(c.f, d) && c.ad_at[c.f.root[d]] == i
+
+private void oc_set(^Close c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    i64 kd = oc_k(c, f.dst[i])
+    if ir.is_const(f.a[i]):
+        if kd >= 0: oc_close(s, kd)
+        return
+    if kd >= 0 && oc_moved(c, i):
+        oc_mint_if(c, s, kd, true)
+        return
+    i64 ka = oc_k(c, f.a[i])
+    if ka < 0 || ka == kd: return
+    if kd >= 0: oc_move(c, s, ka, kd)
+    else: oc_close(s, ka)
+
+private void oc_intrinsic(^Close c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    u8 b = f.sub[i]
+    if b == check.B_AL_PUSH: set(s, oc_using(c), true)
+    else if b == check.B_AL_POP: set(s, oc_using(c), false)
+    else if b == check.B_PANIC: s^[0] = 0
+    else if b == check.B_SEND: oc_clear_args(c, s, i, 0)
+    else if oc_mint_op(b):
+        i64 kd = oc_k(c, f.dst[i])
+        if kd >= 0: oc_mint_if(c, s, kd, !oc_explicit(c, i))
+    else if oc_grow_op(b):
+        []u32 xs = ir.args(f, i)
+        i64 k0 = oc_k(c, xs[0]) if #len(xs) > 0 else -1
+        oc_clear_args(c, s, i, 1)
+        i64 kd = oc_k(c, f.dst[i])
+        if kd >= 0: oc_grown(c, s, k0, kd)
+
+// A grown run is an owner off a `using`, whether its source was open, nil or closed.
+private void oc_grown(^Close c, ^ref []u64 s, i64 k0, i64 kd):
+    bool un = has(s, oc_unsure(k0)) if k0 >= 0 else has(s, oc_unsure(kd))
+    if un && k0 >= 0 && k0 != kd: c.unsure_at[kd] = c.unsure_at[k0]
+    if k0 >= 0 && k0 != kd: oc_close(s, k0)
+    if has(s, oc_using(c)):
+        oc_close(s, kd)
+        return
+    oc_mint(s, kd)
+    set(s, oc_unsure(kd), un)
+
+private void oc_call(^Close c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    ^Own o = c.o
+    bool indirect = f.op[i] == ir.O_CALL_INDIRECT
+    u32 callee = ir.NONE if indirect else callee_fn(o, f, i)
+    []u32 xs = ir.args(f, i)
+    for k in 0..<#len(xs):
+        if f.pass[f.alo[i] + u32(k)] != ir.PASS_VALUE: continue
+        if oc_bare(f, xs[k]) && c.ad_at[f.root[xs[k]]] != ir.NONE:
+            oc_pointed(c, s, c.ad_at[f.root[xs[k]]], callee, u32(k))
+            continue
+        i64 t = oc_k(c, xs[k])
+        if t < 0 || sz_lent(o, f, i, k): continue
+        if oc_consumes(c, callee, u32(k)) || oc_explained(c, callee, u32(k)) || oc_taken(c, i, callee):
+            oc_close(s, t)
+        else:
+            set(s, oc_unsure(t), true)
+            c.unsure_at[t] = i
+    i64 kd = oc_k(c, f.dst[i])
+    if kd >= 0: oc_mint_if(c, s, kd, true)
+    if !indirect && (f.ref_flags[f.a[i]] & ir.R_DIVERGES) != 0: s^[0] = 0
+
+// `&owner` is argument `k` of a call: it closes the owner, leaves it as is, or may do anything.
+private void oc_pointed(^Close c, ^ref []u64 s, u32 ad, u32 callee, u32 k):
+    ^Own o = c.o
+    i64 t = oc_k(c, c.f.a[ad])
+    if t < 0: return
+    bool known = callee != ir.NONE && o.rep[callee] != o.rep[c.fi] && k < 64 && k < o.w.fns[callee].params
+    if known && (o.pclose[callee] >> u64(k)) & 1 != 0:
+        oc_close(s, t)
+    else if !known || (o.pkeep[callee] >> u64(k)) & 1 == 0:
+        set(s, oc_unsure(t), true)
+        c.unsure_at[t] = ad
+    if c.pg[t] && oc_grows(c, callee, k): oc_pg_mint(c, s, t)
+
+// A run a callee grew through a pointer is an owner off a `using`, unsure as it was.
+private void oc_pg_mint(^Close c, ^ref []u64 s, i64 t):
+    if has(s, oc_using(c)):
+        oc_close(s, t)
+        return
+    bool un = has(s, oc_unsure(t))
+    oc_mint(s, t)
+    set(s, oc_unsure(t), un)
+
+// Whether the call to `callee` may grow the owner behind its pointer argument `k`, not close it.
+private bool oc_grows(^Close c, u32 callee, u32 k):
+    ^Own o = c.o
+    if callee == ir.NONE || k >= 64 || k >= o.w.fns[callee].params: return false
+    return (o.pgrow[callee] >> u64(k)) & 1 != 0 && (o.pclose[callee] >> u64(k)) & 1 == 0
+
+// Whether call `i` is through a function value or to a `foreign` function: it takes a `ref`.
+private bool oc_taken(^Close c, u32 i, u32 callee):
+    ^ir.Fn f = c.f
+    if f.op[i] == ir.O_CALL: return callee == ir.NONE && (f.ref_flags[f.a[i]] & ir.R_FOREIGN) != 0
+    u32 p = f.a[i]
+    if ir.is_const(p): return true
+    u32 r = c.o.w.t.resolve(f.place_ty[p])
+    return r != ir.NONE && c.o.w.t.tag[r] == types.T_FUNC
+
+// Whether the call to `callee` takes argument `k` and closes it: itself, or by its summary.
+private bool oc_consumes(^Close c, u32 callee, u32 k):
+    ^Own o = c.o
+    if callee == ir.NONE: return false
+    if o.rep[callee] == o.rep[c.fi]: return true
+    if k >= 64 || k >= o.w.fns[callee].params: return false
+    return (o.closes[callee] >> u64(k)) & 1 != 0
+
+// The parameters (bit per slot) left open on some way out and said as LNT0834 (not as LNT0836).
+private u64 oc_lost(^Close c):
+    if check.own_level(c.o.w, c.o.w.p.files[c.f.file].pkg) < 2: return 0
+    u64 m = c.bad
+    for sl in 0..<c.f.params:
+        if sl < 64 && sz_pack(c.f, sl): m = m & ~(u64(1) << u64(sl))
+    for k in 0..<#len(c.slot_of):
+        u32 a = c.anchor[k]
+        if c.rb_at[k] != ir.NONE && a >= OC_PARAM && (a & ~OC_PARAM) < 64:
+            m = m & ~(u64(1) << u64(a & ~OC_PARAM))
+    return m
+
+// The callee's parameter is itself said (LNT0834): the defect is reported there, not again here.
+private bool oc_explained(^Close c, u32 callee, u32 k):
+    ^Own o = c.o
+    if !c.sup || callee == ir.NONE || k >= 64 || k >= o.w.fns[callee].params: return false
+    if (o.lost[callee] >> u64(k)) & 1 == 0: return false
+    return !c.sev || check.own_severe(o.w, o.w.p.files[o.w.fns[callee].file].pkg)
+
+// A function used as a function value is taken to consume its `ref` parameters: LNT0834.
+private void oc_values(^Own o, u32 fi):
+    ^ir.Fn f = &o.w.fns[fi]
+    if (f.flags & ir.H_BROKEN) != 0: return
+    Close cl
+    cl.o = o
+    cl.fi = fi
+    cl.f = f
+    cl.sev = check.own_severe(o.w, o.w.p.files[f.file].pkg)
+    cl.sup = true
+    defer oc_free(&cl)
+    ref []u32 said
+    for i in 0..<ir.count(f):
+        u8 op = f.op[i]
+        if op == ir.O_SCOPE_END: continue
+        for k in 0..<3:
+            if ir.field_kind(op, k) == 'p': oc_value(&cl, &said, i, sz_opd(f, i, k))
+        for x in ir.args(f, i):
+            oc_value(&cl, &said, i, x)
+    #delete(said)
+
+private void oc_value(^Close c, ^ref []u32 said, u32 i, u32 x):
+    ^Own o = c.o
+    if x == ir.NONE || !ir.is_const(x): return
+    u32 n = x & ~ir.OPD_CONST
+    if o.w.k.kind[n] != types.C_FN || o.w.k.w0[n] != 0 || !(o.w.k.b[n] in o.by_name): return
+    try u32 g = o.by_name[o.w.k.b[n]] else: return
+    ^ir.Fn t = &o.w.fns[g]
+    if (t.flags & ir.H_BROKEN) != 0 || !o.csum[g]: return
+    for e in said^:
+        if e == g: return
+    for k in 0..<t.params:
+        if !oc_ref(o.w, t.slot_ty[k]) || k < 64 && (o.closes[g] >> u64(k)) & 1 != 0 || oc_explained(c, g, u32(k)): continue
+        said^ = #append(said^, g)
+        oc_say_value(c, i, g, u32(k))
+        return
+
+// LNT0834 at a function used as a function value whose `ref` parameter some way out leaves open.
+private void oc_say_value(^Close c, u32 i, u32 g, u32 k):
+    ^Own o = c.o
+    ^ir.Fn t = &o.w.fns[g]
+    []const char8 gname = callee_name(o, t.name)
+    []const char8 nm = oc_text(c, t.slot_name[k]) if t.slot_name[k] != ir.NONE else "_"
+    []const char8 shape = check.shown(o.w, t.slot_ty[k])
+    if strings.starts_with(shape, "ref "): shape = shape[4..<#len(shape)]
+    []const char8 msg = index.keep(#format("`", gname, "` is used here as a function value, which takes the `ref` it is given, but `", gname, "` does not close `", nm, "` on every way out"))
+    []const char8 help = index.keep(#format("`#delete(", nm, ")`, return it or store it on every way out of `", gname, "`; or take `", shape, " ", nm, "` in it and in the function type"))
+    oc_say_at(c, 834, c.f.node[i], msg, help)
+
+private void oc_say_at(^Close c, u16 code, u32 n, []const char8 msg, []const char8 help):
+    ^ir.Fn f = c.f
+    ^syntax.Ast a = &c.o.w.p.files[f.file].a
+    check.say(c.o.w, f.file, a.lo[f.item], a.lo[n], a.hi[n], diag.LNT + code, msg, help)
+
+private []const char8 oc_text(^Close c, u32 name):
+    return index.keep_copy(c.o.w.t.text(name))

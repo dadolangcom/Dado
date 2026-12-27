@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit 6c56ce20508a (dirty) -->
+<!-- dadoc 1.0.0-rc.11.2 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:mem/slab
 
 core:mem/slab — size classes over large chunks, behind the allocator interface.

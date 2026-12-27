@@ -1,0 +1,488 @@
+// Places of the ownership checker: moves a body makes at once, and how a place is written.
+package analysis
+
+import "language:check"
+import "language:diag"
+import "language:index"
+import "language:ir"
+import "language:syntax"
+import "language:types"
+
+private type Size:
+    ^check.World w
+    ^Own o
+    ^ir.Fn f
+    u32 fi
+    // Each temporary that only copies a slot answers for that slot.
+    ref []u32 canon
+    bool diag
+    // What `sz_text` named last: 0 the root, 1 a field, 2 an element, 3 a pointee.
+    u8 last
+
+private void sz_free(^Size z):
+    #delete(z.canon)
+
+private bool sz_owner_ty(^check.World w, u32 ty):
+    if ty == ir.NONE: return false
+    u32 r = w.t.resolve(ty)
+    return r != ir.NONE && w.t.tag[r] == types.T_REF
+
+private bool sz_bare(^ir.Fn f, u32 x):
+    return !ir.is_const(x) && f.plo[x] == f.phi[x] && (f.root[x] & ir.ROOT_GLOBAL) == 0
+
+private bool sz_fresh_field(^Size z, ^ir.Fn f, u32 x):
+    return sz_fresh_c(f, z.canon, z.diag, x)
+
+private bool sz_fresh_c(^ir.Fn f, []const u32 canon, bool diag, u32 x):
+    if (f.slot_flags[f.root[x]] & ir.S_TEMP) == 0: return false
+    if diag && (f.slot_flags[canon[f.root[x]]] & ir.S_TEMP) == 0: return false
+    for k in f.plo[x]..<f.phi[x]:
+        if f.step[k] != ir.ST_FIELD: return false
+    return true
+
+private bool sz_deref(^ir.Fn f, []bool al, u32 x, u32 sl):
+    if ir.is_const(x) || f.phi[x] != f.plo[x] + 1 || f.step[f.plo[x]] != ir.ST_DEREF: return false
+    return f.root[x] == sl || (f.root[x] & ir.ROOT_GLOBAL) == 0 && al[f.root[x]]
+
+private u32 sz_opd(^ir.Fn f, u32 i, i64 k):
+    if k == 0: return f.a[i]
+    if k == 1: return f.b[i]
+    return f.c[i]
+
+// Whether parameter `k` of `g` is an element of its `..#any` pack: bound by no name of its own.
+private bool sz_pack(^ir.Fn g, i64 k):
+    return k < g.params && (g.slot_flags[k] & (ir.S_PARAM | ir.S_USER)) == ir.S_PARAM
+
+// Whether argument `k` of op `i` is only lent: to a `const` parameter, or to a `..#any` pack whose
+// body does not close it.
+private bool sz_lent(^Own o, ^ir.Fn f, u32 i, i64 k):
+    if o == nil: return false
+    if check.own_level(o.w, o.w.p.files[f.file].pkg) >= 2 && lo_const_arg(o, f, i, k): return true
+    if f.op[i] != ir.O_CALL: return false
+    u32 g = callee_fn(o, f, i)
+    if g == ir.NONE || !sz_pack(&o.w.fns[g], k): return false
+    return k >= 64 || g >= u32(#len(o.closes)) || (o.closes[g] >> u64(k)) & 1 == 0
+
+private bool sz_same_c(^ir.Fn f, []const u32 canon, u32 p, u32 q):
+    if p == q: return true
+    if ir.is_const(p) || ir.is_const(q) || f.phi[p] - f.plo[p] != f.phi[q] - f.plo[q]: return false
+    u32 rp = f.root[p]
+    u32 rq = f.root[q]
+    if (rp & ir.ROOT_GLOBAL) == 0: rp = canon[rp]
+    if (rq & ir.ROOT_GLOBAL) == 0: rq = canon[rq]
+    if rp != rq: return false
+    for k in 0..<f.phi[p] - f.plo[p]:
+        u32 a = f.plo[p] + k
+        u32 b = f.plo[q] + k
+        if f.step[a] != f.step[b] || f.step_val[a] != f.step_val[b]: return false
+    return true
+
+// Each temporary that only copies a slot answers for that slot.
+private void sz_canon(^ir.Fn f, []u32 canon):
+    for i in 0..<ir.count(f):
+        u32 d = f.dst[i]
+        if f.op[i] != ir.O_SET || d == ir.NONE || ir.is_const(d) || !sz_bare(f, d) || (f.slot_flags[f.root[d]] & ir.S_TEMP) == 0: continue
+        u32 a = f.a[i]
+        if ir.is_const(a) || !sz_bare(f, a) || canon[f.root[d]] != f.root[d]: continue
+        canon[f.root[d]] = canon[f.root[a]]
+
+// Op `i` copies an owner place out and drops it at once: a pop, or a `nil` store to the place.
+private bool sz_moved_out(^Own o, ^ir.Fn f, []const u32 canon, u32 i):
+    if f.op[i] != ir.O_SET: return false
+    u32 x = f.a[i]
+    if x == ir.NONE || ir.is_const(x): return false
+    if (f.root[x] & ir.ROOT_GLOBAL) == 0 && (f.plo[x] == f.phi[x] || sz_fresh_c(f, canon, true, x)): return false
+    if sz_walk_taken(o, f, canon, i) || sz_dying(o, f, canon, i, x): return true
+    u32 hi = ir.count(f)
+    if i + 160 < hi: hi = i + 160
+    for j in i + 1..<hi:
+        u8 op = f.op[j]
+        u32 d = f.dst[j]
+        bool near = j < i + 16
+        if near && op == ir.O_SET && d != ir.NONE && !ir.is_const(d) && ir.is_const(f.a[j]) && sz_same_c(f, canon, d, x): return true
+        if op == ir.O_INTRINSIC && f.sub[j] == check.B_TRUNCATE && sz_drops(f, canon, i, x, j): return true
+        if op == ir.O_MOVE && f.sub[j] == ir.MV_REBIND && sz_same_c(f, canon, f.a[j], x): continue
+        if !sz_inert(f, canon, j, x): return false
+    return false
+
+// A whole local struct whose owner field `x` is copied at `i` and never used again: the copy is
+// the one owner. Its address goes only to calls that do not keep it.
+private bool sz_dying(^Own o, ^ir.Fn f, []const u32 canon, u32 i, u32 x):
+    if o == nil || (f.root[x] & ir.ROOT_GLOBAL) != 0 || f.phi[x] == f.plo[x]: return false
+    for k in f.plo[x]..<f.phi[x]:
+        if f.step[k] != ir.ST_FIELD: return false
+    u32 r = canon[f.root[x]]
+    if r < f.params || (f.slot_flags[r] & ir.S_TEMP) != 0: return false
+    u32 first = i + 1
+    for l in 0..<i:
+        if f.op[l] == ir.O_LOOP && l + f.a[l] >= i:
+            first = l + 1
+            break
+    for j in 0..<ir.count(f):
+        u8 op = f.op[j]
+        if j == i && first > i || op == ir.O_SCOPE_END: continue
+        bool later = j >= first
+        u32 d = f.dst[j]
+        if sz_dying_hit(f, canon, d, x, r, later) && (later || !sz_dying_init(f, canon, j, r)): return false
+        for k in 0..<3:
+            u32 q = sz_opd(f, j, k)
+            if ir.field_kind(op, k) != 'p' || !sz_dying_hit(f, canon, q, x, r, later): continue
+            if later || op != ir.O_ADDR || !sz_dying_addr(o, f, j, i): return false
+        for q in ir.args(f, j):
+            if sz_dying_hit(f, canon, q, x, r, later): return false
+    return true
+
+// Whether place `q` uses the struct `r` where `x` lies: later, any part of `x`; before, a whole.
+private bool sz_dying_hit(^ir.Fn f, []const u32 canon, u32 q, u32 x, u32 r, bool later):
+    if q == ir.NONE || ir.is_const(q) || sz_croot(f, canon, q) != r || !sz_prefix(f, q, x): return false
+    return later || f.phi[q] - f.plo[q] < f.phi[x] - f.plo[x]
+
+// Op `j` sets the whole struct to its zero, a call's answer or a destructured tuple.
+private bool sz_dying_init(^ir.Fn f, []const u32 canon, u32 j, u32 r):
+    u32 d = f.dst[j]
+    if !sz_bare(f, d) || f.root[d] != r: return false
+    u8 op = f.op[j]
+    if op == ir.O_SET: return ir.is_const(f.a[j]) || (f.root[f.a[j]] & ir.ROOT_GLOBAL) == 0 && sz_fresh_c(f, canon, true, f.a[j])
+    return op == ir.O_CALL || op == ir.O_CALL_INDIRECT || op == ir.O_MAKE
+
+// The address taken at `j` is a temporary used only as a by-value argument of calls before `i`
+// whose callee does not keep that pointer.
+private bool sz_dying_addr(^Own o, ^ir.Fn f, u32 j, u32 i):
+    u32 t = f.dst[j]
+    if t == ir.NONE || ir.is_const(t) || !sz_bare(f, t) || (f.slot_flags[f.root[t]] & ir.S_TEMP) == 0: return false
+    bool used = false
+    {u64: u8} memo
+    defer #delete(memo)
+    for k in 0..<ir.count(f):
+        u8 op = f.op[k]
+        if k == j || op == ir.O_SCOPE_END: continue
+        u32 d = f.dst[k]
+        if d != ir.NONE && !ir.is_const(d) && f.root[d] == f.root[t]: return false
+        for kk in 0..<3:
+            u32 q = sz_opd(f, k, kk)
+            if ir.field_kind(op, kk) == 'p' && q != ir.NONE && !ir.is_const(q) && f.root[q] == f.root[t]: return false
+        []u32 xs = ir.args(f, k)
+        for y in 0..<#len(xs):
+            if ir.is_const(xs[y]) || f.root[xs[y]] != f.root[t]: continue
+            if op != ir.O_CALL || k >= i || !sz_bare(f, xs[y]) || f.pass[f.alo[k] + u32(y)] != ir.PASS_VALUE: return false
+            u32 callee = callee_fn(o, f, k)
+            if callee == ir.NONE || sz_kept(o, &memo, callee, u32(y), 0): return false
+            used = true
+    return used
+
+// Whether body `fi` may keep pointer parameter `j`: store it, return it, or hand it to a callee
+// that may. Reading and writing through it, and nil checks, keep nothing.
+private bool sz_kept(^Own o, ^{u64: u8} memo, u32 fi, u32 j, i64 depth):
+    ^ir.Fn g = &o.w.fns[fi]
+    if depth > 16 || j >= g.params || (g.flags & ir.H_BROKEN) != 0: return true
+    u64 key = (u64(fi) << 32) | u64(j)
+    if key in memo^:
+        try u8 v = memo^[key] else: return true
+        return v != 1
+    memo^[key] = 3
+    ref []bool al
+    defer #delete(al)
+    for sl in 0..<#len(g.slot_ty):
+        al = #append(al, u32(sl) == j)
+    for k in 0..<ir.count(g):
+        u32 d = g.dst[k]
+        u32 a = g.a[k]
+        if g.op[k] != ir.O_SET || d == ir.NONE || ir.is_const(d) || !sz_bare(g, d) || (g.slot_flags[g.root[d]] & ir.S_TEMP) == 0: continue
+        if !ir.is_const(a) && sz_bare(g, a) && al[g.root[a]]: al[g.root[d]] = true
+    bool kept = false
+    for k in 0..<ir.count(g):
+        if kept: break
+        u8 op = g.op[k]
+        if op == ir.O_SCOPE_END || op == ir.O_CHECK: continue
+        u32 d = g.dst[k]
+        bool alias = op == ir.O_SET && d != ir.NONE && !ir.is_const(d) && sz_bare(g, d) && al[g.root[d]] && g.root[d] != j
+        if alias: continue
+        if d != ir.NONE && !ir.is_const(d) && (g.root[d] & ir.ROOT_GLOBAL) == 0 && sz_bare(g, d) && al[g.root[d]]: kept = true
+        for kk in 0..<3:
+            u32 q = sz_opd(g, k, kk)
+            if ir.field_kind(op, kk) != 'p' || q == ir.NONE || ir.is_const(q) || (g.root[q] & ir.ROOT_GLOBAL) != 0 || !al[g.root[q]]: continue
+            if sz_bare(g, q) || op == ir.O_ADDR: kept = true
+        []u32 xs = ir.args(g, k)
+        for y in 0..<#len(xs):
+            u32 q = xs[y]
+            if q == ir.NONE || ir.is_const(q) || (g.root[q] & ir.ROOT_GLOBAL) != 0 || !al[g.root[q]] || !sz_bare(g, q): continue
+            if op != ir.O_CALL || g.pass[g.alo[k] + u32(y)] != ir.PASS_VALUE: kept = true
+            else:
+                u32 c = callee_fn(o, g, k)
+                if c == ir.NONE || sz_kept(o, memo, c, u32(y), depth + 1): kept = true
+    memo^[key] = 2 if kept else 1
+    return kept
+
+// The innermost loop around op `i`, or NONE.
+private u32 sz_around(^ir.Fn f, u32 i):
+    u32 l = i
+    for l > 0:
+        l = l - 1
+        if f.op[l] == ir.O_LOOP && l + f.a[l] >= i: return l
+    return ir.NONE
+
+// The `for x in place` head that op `i` copies the element of into the loop variable, else NONE.
+private u32 sz_walk_var(^ir.Fn f, []const u32 canon, u32 i):
+    u32 x = f.a[i]
+    u32 d = f.dst[i]
+    if f.op[i] != ir.O_SET || x == ir.NONE || ir.is_const(x) || d == ir.NONE || ir.is_const(d) || !sz_bare(f, d): return ir.NONE
+    u32 m = f.phi[x] - f.plo[x]
+    if m == 0 || f.step[f.plo[x] + m - 1] != ir.ST_INDEX: return ir.NONE
+    u32 lp = sz_around(f, i)
+    if lp == ir.NONE || f.b[lp] == ir.NONE || ir.is_const(f.b[lp]): return ir.NONE
+    u32 w = f.b[lp]
+    if f.phi[w] - f.plo[w] != m - 1 || sz_croot(f, canon, w) != sz_croot(f, canon, x): return ir.NONE
+    for k in 0..<m - 1:
+        u32 a = f.plo[x] + k
+        u32 b = f.plo[w] + k
+        if f.step[a] != f.step[b] || f.step_val[a] != f.step_val[b]: return ir.NONE
+    u32 e = lp + f.a[lp]
+    u32 v = f.step_val[f.plo[x] + m - 1]
+    if f.op[e] != ir.O_BIN || f.sub[e] != ir.B_ADD || ir.is_const(v) || !sz_bare(f, v) || !sz_bare(f, f.dst[e]): return ir.NONE
+    return lp if f.root[v] == f.root[f.dst[e]] else ir.NONE
+
+private u32 sz_croot(^ir.Fn f, []const u32 canon, u32 x):
+    u32 r = f.root[x]
+    if (r & ir.ROOT_GLOBAL) == 0: return canon[r]
+    return r
+
+// Whether the loop variable that op `i` sets is moved, stored, passed on or reset in the loop `lp`.
+private bool sz_cons(^Own o, ^ir.Fn f, []const u32 canon, u32 lp, u32 i):
+    u32 d = f.dst[i]
+    u32 dr = canon[f.root[d]]
+    for j in lp + 1..<lp + 1 + f.a[lp]:
+        if j == i: continue
+        u8 op = f.op[j]
+        u32 dj = f.dst[j]
+        u32 a = f.a[j]
+        bool pl = a != ir.NONE && !ir.is_const(a)
+        if dj != ir.NONE && !ir.is_const(dj) && f.root[dj] == f.root[d]: return true
+        if (op == ir.O_MOVE || op == ir.O_RETURN || op == ir.O_ADDR) && pl && sz_croot(f, canon, a) == dr: return true
+        if op == ir.O_SET && pl && sz_bare(f, a) && sz_croot(f, canon, a) == dr:
+            bool copy = dj != ir.NONE && !ir.is_const(dj) && sz_bare(f, dj) && (f.slot_flags[f.root[dj]] & ir.S_TEMP) != 0 && canon[f.root[dj]] == dr
+            if !copy: return true
+        bool call = op == ir.O_CALL || op == ir.O_CALL_INDIRECT || op == ir.O_MAKE
+        bool app = op == ir.O_INTRINSIC && f.sub[j] == check.B_APPEND
+        if !call && !app && !(op == ir.O_INTRINSIC && f.sub[j] == check.B_SEND): continue
+        []u32 xs = ir.args(f, j)
+        for k in 0..<#len(xs):
+            if app && k == 0 || f.pass[f.alo[j] + u32(k)] != ir.PASS_VALUE || sz_lent(o, f, j, k): continue
+            if xs[k] != ir.NONE && !ir.is_const(xs[k]) && sz_croot(f, canon, xs[k]) == dr: return true
+    return false
+
+// Whether the place walked by loop `lp` is freed or stored over right after it.
+private bool sz_dropped(^ir.Fn f, []const u32 canon, u32 lp):
+    u32 w = f.b[lp]
+    u32 from = lp + 1 + f.a[lp]
+    u32 hi = ir.count(f)
+    if from + 16 < hi: hi = from + 16
+    for j in from..<hi:
+        u8 op = f.op[j]
+        u32 d = f.dst[j]
+        if op == ir.O_MOVE && f.sub[j] == ir.MV_FREE && sz_same_c(f, canon, f.a[j], w): return true
+        if op == ir.O_SET && d != ir.NONE && !ir.is_const(d) && ir.is_const(f.a[j]) && sz_same_c(f, canon, d, w): return true
+        if op != ir.O_CHECK && !sz_inert(f, canon, j, w): return false
+    return false
+
+// The loop variable takes the element: consumed in the loop, its run dropped right after.
+private bool sz_walk_taken(^Own o, ^ir.Fn f, []const u32 canon, u32 i):
+    u32 lp = sz_walk_var(f, canon, i)
+    return lp != ir.NONE && sz_cons(o, f, canon, lp, i) && sz_dropped(f, canon, lp)
+
+// An op that writes only a temporary or a place apart from `x` and reads nothing of `x`.
+private bool sz_inert(^ir.Fn f, []const u32 canon, u32 j, u32 x):
+    u8 op = f.op[j]
+    if op == ir.O_MOVE: return f.sub[j] == ir.MV_REBIND && !sz_overlap(f, canon, f.a[j], x)
+    bool plain = op == ir.O_CHECK || op == ir.O_BIN || op == ir.O_UN || op == ir.O_CONV || op == ir.O_SET
+    bool trunc = op == ir.O_INTRINSIC && f.sub[j] == check.B_TRUNCATE
+    if !plain && !trunc && !(op == ir.O_INTRINSIC && f.sub[j] == check.B_LEN): return false
+    u32 d = f.dst[j]
+    if d != ir.NONE:
+        if ir.is_const(d): return false
+        if !sz_bare(f, d):
+            if sz_overlap(f, canon, d, x): return false
+        else if (f.slot_flags[f.root[d]] & ir.S_TEMP) == 0: return false
+    []u32 xs = ir.args(f, j)
+    if trunc && (#len(xs) == 0 || sz_overlap(f, canon, xs[0], x)): return false
+    for k in 0..<3:
+        if ir.field_kind(op, k) == 'p' && sz_touches(f, canon, sz_opd(f, j, k), x): return false
+    for y in xs:
+        if sz_touches(f, canon, y, x): return false
+    return true
+
+// Whether place `q` is `x` or lies under it.
+private bool sz_touches(^ir.Fn f, []const u32 canon, u32 q, u32 x):
+    if q == ir.NONE || ir.is_const(q) || f.phi[q] - f.plo[q] < f.phi[x] - f.plo[x]: return false
+    return sz_overlap(f, canon, q, x)
+
+// Whether `p` and `q` may share storage; two pointees may alias.
+private bool sz_overlap(^ir.Fn f, []const u32 canon, u32 p, u32 q):
+    if p == ir.NONE || q == ir.NONE || ir.is_const(p) || ir.is_const(q): return false
+    if sz_croot(f, canon, p) == sz_croot(f, canon, q): return sz_prefix(f, p, q)
+    for k in f.plo[p]..<f.phi[p]:
+        if f.step[k] == ir.ST_DEREF: return true
+    for k in f.plo[q]..<f.phi[q]:
+        if f.step[k] == ir.ST_DEREF: return true
+    return false
+
+// Whether two places of one root agree along the steps they share.
+private bool sz_prefix(^ir.Fn f, u32 p, u32 q):
+    u32 np = f.phi[p] - f.plo[p]
+    u32 nq = f.phi[q] - f.plo[q]
+    u32 n = np if np < nq else nq
+    for k in 0..<n:
+        u32 a = f.plo[p] + k
+        u32 b = f.plo[q] + k
+        if f.step[a] != f.step[b]: return true
+        if f.step[a] == ir.ST_FIELD && f.step_val[a] != f.step_val[b]: return false
+    return true
+
+// Whether `#truncate` at `j` drops the element `x` copied at `i`.
+private bool sz_drops(^ir.Fn f, []const u32 canon, u32 i, u32 x, u32 j):
+    u32 m = f.phi[x] - f.plo[x]
+    if m == 0 || f.step[f.plo[x] + m - 1] != ir.ST_INDEX: return false
+    []u32 xs = ir.args(f, j)
+    if #len(xs) != 2 || ir.is_const(xs[0]) || f.phi[xs[0]] - f.plo[xs[0]] != m - 1: return false
+    u32 rb = f.root[xs[0]]
+    u32 rx = f.root[x]
+    if (rb & ir.ROOT_GLOBAL) == 0: rb = canon[rb]
+    if (rx & ir.ROOT_GLOBAL) == 0: rx = canon[rx]
+    if rb != rx: return false
+    for k in 0..<m - 1:
+        u32 a = f.plo[x] + k
+        u32 b = f.plo[xs[0]] + k
+        if f.step[a] != f.step[b] || f.step_val[a] != f.step_val[b]: return false
+    return sz_valeq(f, canon, i, f.step_val[f.plo[x] + m - 1], j, xs[1])
+
+private bool sz_temp(^ir.Fn f, u32 v):
+    return !ir.is_const(v) && f.plo[v] == f.phi[v] && (f.root[v] & ir.ROOT_GLOBAL) == 0 && (f.slot_flags[f.root[v]] & ir.S_TEMP) != 0
+
+// The op that wrote temporary `v` just before op `at` in the same run of ops, or NONE.
+private u32 sz_def(^ir.Fn f, u32 at, u32 v):
+    if !sz_temp(f, v): return ir.NONE
+    u32 lo = at - 12 if at > 12 else 0
+    u32 j = at
+    for j > lo:
+        j = j - 1
+        u8 op = f.op[j]
+        if op == ir.O_IF || op == ir.O_LOOP || op == ir.O_BLOCK || op == ir.O_BREAK || op == ir.O_CONTINUE || op == ir.O_RETURN || op == ir.O_RETURN_FAIL: return ir.NONE
+        u32 d = f.dst[j]
+        if d != ir.NONE && sz_bare(f, d) && f.root[d] == f.root[v]: return j
+    return ir.NONE
+
+// Whether `v` read at `i` and `n` read at `j` are one value: a place, or `base - k` of one.
+private bool sz_valeq(^ir.Fn f, []const u32 canon, u32 i, u32 v, u32 j, u32 n):
+    if v == ir.NONE || n == ir.NONE: return false
+    if ir.is_const(v) || ir.is_const(n): return v == n
+    if !sz_temp(f, v) && !sz_temp(f, n): return sz_same_c(f, canon, v, n)
+    u32 dv = sz_def(f, i, v)
+    u32 dn = sz_def(f, j, n)
+    if dv == ir.NONE || dn == ir.NONE: return false
+    if f.op[dv] != ir.O_BIN || f.op[dn] != ir.O_BIN || f.sub[dv] != ir.B_SUB || f.sub[dn] != ir.B_SUB: return false
+    if !ir.is_const(f.b[dv]) || f.b[dv] != f.b[dn]: return false
+    u32 p = f.a[dv]
+    u32 q = f.a[dn]
+    if !sz_temp(f, p) && !sz_temp(f, q): return sz_same_c(f, canon, p, q)
+    u32 lp = sz_def(f, dv, p)
+    u32 lq = sz_def(f, dn, q)
+    if lp == ir.NONE || lq == ir.NONE: return false
+    if f.op[lp] != ir.O_INTRINSIC || f.op[lq] != ir.O_INTRINSIC || f.sub[lp] != check.B_LEN || f.sub[lq] != check.B_LEN: return false
+    []u32 ap = ir.args(f, lp)
+    []u32 aq = ir.args(f, lq)
+    return #len(ap) == 1 && #len(aq) == 1 && sz_same_c(f, canon, ap[0], aq[0])
+
+private void sz_place(^Size z, u32 node, ^ref []char8 out):
+    ^ir.Fn f = z.f
+    u32 n = node if node != ir.NONE else f.item
+    ^syntax.Ast a = &z.w.p.files[f.file].a
+    diag.Place p = z.w.p.map.place(z.w.p.map.base[f.file] + a.lo[n])
+    diag.put_num(out, p.line)
+    out^ = #append(out^, ':')
+    diag.put_num(out, p.col)
+
+private []const char8 sz_slot(^Size z, u32 sl):
+    u32 n = z.f.slot_name[sl]
+    if n == ir.NONE: return "?"
+    return z.w.t.text(n)
+
+private []const char8 sz_callee(^Size z, u32 cname):
+    for j in z.w.jobs:
+        if j.cname != cname: continue
+        check.Decl d = z.w.decls[j.decl]
+        if d.kind == check.K_METHOD && d.value != ir.NONE: return index.keep(#format(check.name_of(z.w, z.w.decls[d.block].name), ".", check.name_of(z.w, d.name)))
+        return check.name_of(z.w, d.name)
+    return index.keep_copy(z.w.t.text(cname))
+
+// A place as written; `z.last`: 0 the root, 1 a field, 2 an element, 3 a pointee.
+private []const char8 sz_text(^Size z, u32 p):
+    ^ir.Fn f = z.f
+    ref []char8 s
+    u32 r = f.root[p]
+    u32 t = ir.NONE
+    z.last = 0
+    if (r & ir.ROOT_GLOBAL) != 0:
+        s = #append(s, ..z.w.t.text(f.glob_name[r & ~ir.ROOT_GLOBAL]))
+        t = f.glob_ty[r & ~ir.ROOT_GLOBAL]
+    else:
+        if f.slot_name[r] == ir.NONE: r = z.canon[r]
+        s = #append(s, ..sz_slot(z, r))
+        t = f.slot_ty[r]
+    for j in f.plo[p]..<f.phi[p]:
+        sz_unwrap(z, &s, &t)
+        if t == ir.NONE: break
+        u32 q = z.w.t.resolve(t)
+        if f.step[j] == ir.ST_FIELD:
+            t = z.w.t.bare(t)
+            []u32 ns = z.w.t.slot_names(t)
+            if f.step_val[j] < u32(#len(ns)):
+                z.last = 1
+                s = #append(s, '.')
+                s = #append(s, ..z.w.t.text(ns[f.step_val[j]]))
+            else:
+                z.last = 2
+                s = #append(s, '[')
+                diag.put_num(&s, i64(f.step_val[j]))
+                s = #append(s, ']')
+            []u32 sl = z.w.t.slots(t)
+            t = check.slot_ty(&z.w.t, t, f.step_val[j]) if f.step_val[j] < u32(#len(sl)) else ir.NONE
+        else if f.step[j] == ir.ST_INDEX:
+            z.last = 2
+            s = #append(s, .."[…]")
+            u32 el = ir.NONE
+            i64 n = 0
+            if q != ir.NONE && z.w.t.tag[q] == types.T_REF: q = z.w.t.resolve(z.w.t.a[q])
+            if q != ir.NONE && z.w.t.tag[q] == types.T_SLICE: el = z.w.t.a[q]
+            else if q != ir.NONE: _ = z.w.t.uniform(t, &el, &n)
+            t = el
+        else:
+            z.last = 3
+            if j + 1 == f.phi[p]: s = #append(s, '^')
+            t = z.w.t.a[q] if q != ir.NONE && z.w.t.tag[q] == types.T_PTR else ir.NONE
+    sz_unwrap(z, &s, &t)
+    return index.keep(s)
+
+private void sz_unwrap(^Size z, ^ref []char8 s, ^u32 t):
+    for _ in 0..<8:
+        u32 x = t^
+        if x == ir.NONE || z.w.t.tag[x] != types.T_NAMED || z.w.t.body[x] == ir.NONE: return
+        []u32 ns = z.w.t.slot_names(x)
+        if #len(ns) != 1: return
+        z.last = 1
+        s^ = #append(s^, '.')
+        s^ = #append(s^, ..z.w.t.text(ns[0]))
+        t^ = z.w.t.body[x]
+
+private []const char8 sz_into(^Size z, u32 i):
+    ^ir.Fn f = z.f
+    u8 op = f.op[i]
+    if op == ir.O_SET:
+        u32 d = f.dst[i]
+        if d == ir.NONE || ir.is_const(d): return "a temporary"
+        u32 r = f.root[d]
+        if (r & ir.ROOT_GLOBAL) == 0 && f.slot_name[r] == ir.NONE && f.slot_name[z.canon[r]] == ir.NONE: return "a temporary"
+        return index.keep(#format("`", sz_text(z, d), "`"))
+    if op == ir.O_CALL: return index.keep(#format("the call to `", sz_callee(z, f.ref_name[f.a[i]]), "`"))
+    if op == ir.O_CALL_INDIRECT: return "a call through a function value"
+    if op == ir.O_MAKE: return "a value built here"
+    if f.sub[i] == check.B_APPEND: return "`#append`"
+    return "`#send`"

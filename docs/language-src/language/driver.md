@@ -150,7 +150,10 @@
 //@ a package in a larger repository builds into that repository's `build/`
 //@ unless a `dado.json` (`{}` is enough) marks its own root. `-o` names
 //@ the program's path, and `DADO_BUILD_DIR` the whole build directory.
-//@ `dado where` prints the directory as `build`.
+//@ `dado where` prints the directory as `build`. The compiled objects kept
+//@ there are held to 512 MB, least recently used removed first;
+//@ `DADO_CACHE_LIMIT_MB` sets another limit (0: none), and `dado clean`
+//@ removes the whole directory.
 //@
 //@ **`dado test` tells each test where its package is.** It sets
 //@ `DADO_TEST_DIR` to the absolute directory of the test's package, so a

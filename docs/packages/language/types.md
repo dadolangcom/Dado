@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:types
 
@@ -7,7 +7,7 @@ Interned types: one row per distinct type, its content hash beside it.
 
 ## Declarations
 
-200 declarations, 170 public.
+201 declarations, 170 public.
 
 * `const u8 C_INT = 0`
 * `const u8 C_FLOAT = 1`
@@ -65,7 +65,7 @@ Interned types: one row per distinct type, its content hash beside it.
 * `bool laid(^Types t, u32 x)` — Whether `x` has a C layout; then `size_of`, `align_of` and `offsets` answer.
 * `u64 size_of(^Types t, u32 x)`
 * `u64 align_of(^Types t, u32 x)`
-* `[]u64 offsets(^Types t, u32 x)` — One offset per member: a tuple's slots, a run's pointer and length, a…
+* `[]u64 offsets(^Types t, u32 x)` — One offset per member of the C struct or union: a tuple's slots, a slice's pointer and length, a…
 * `type Pool($T)`
 * `void Pool.free(^self)`
 * `u32 Pool.open(^self, i64 n)` — Starts list `count()` with room for `n`; `add` fills it.

@@ -36,8 +36,8 @@
 //@
 //@ **A call through a trait value dispatches at run time**: it reaches
 //@ the method of whichever implementer the value views, its own or its
-//@ default. `self` gets a copy of the implementer and `^self` the
-//@ implementer itself, so a write through a pair writes the original.
+//@ default. `self` gets a copy of the implementer, `^self` and
+//@ `^const self` the implementer itself, so a write through a pair writes the original.
 //@ A call through an empty value stops the program, naming the trait.
 //@ A method whose signature mentions `Self` beyond its receiver, or that
 //@ binds a type of its own, cannot be called through a value — the pair

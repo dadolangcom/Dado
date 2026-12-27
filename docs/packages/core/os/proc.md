@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.10.3 -->
+<!-- dadoc 1.0.0-rc.11.2 -->
 <!-- self-hosted (tools/dadoc) -->
 # core:os/proc
 
@@ -66,7 +66,7 @@ table of children started is not locked either.
 
 ## Declarations
 
-290 declarations, 33 public.
+291 declarations, 33 public.
 
 * `Pipe!i64 drain(^io.FILE stream, []char8 into, i32 timeout_ms = 0)`
 * `enum i32 Errors` — What `duplex` does with the child's standard error.

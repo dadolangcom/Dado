@@ -1,0 +1,285 @@
+// Ownership closure (level 2): what a body does to the owner behind each pointer parameter.
+package analysis
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// Everything one body's flow reads or writes; the shared `Own` is only read.
+private type Ptr:
+    ^Own o
+    ^ir.Fn f
+    u32 fi
+    // Per slot: itself, or the slot a temporary copies.
+    ref []u32 canon
+    // Tracked pointer parameters: number to slot, slot to number (NONE: not tracked).
+    ref []u32 slot_of
+    ref []u32 tof
+    // Parameters whose pointer escapes the body.
+    u64 bad
+    // Per tracked parameter, over the ways out: 1 held, 2 gone, 4 moved out, 8 lost.
+    ref []u8 seen
+    // Per tracked parameter: its owner is grown or replaced here; the pointer goes on to its cycle.
+    ref []bool grew
+    ref []bool again
+    // Some tracked parameter's owner is grown or replaced in this body.
+    bool grew_any
+
+// Bits per tracked parameter t: the owner is held, gone (nil or freed), moved out, lost.
+private i64 pt_held(i64 t):
+    return 4 * t
+
+private i64 pt_gone(i64 t):
+    return 4 * t + 1
+
+private i64 pt_out(i64 t):
+    return 4 * t + 2
+
+private i64 pt_lost(i64 t):
+    return 4 * t + 3
+
+// A parameter that points at an owner.
+private bool pt_param(^check.World w, ^ir.Fn f, u32 sl):
+    if sl >= f.params || sl >= 64 || f.slot_ty[sl] == ir.NONE: return false
+    u32 r = w.t.resolve(f.slot_ty[sl])
+    if r == ir.NONE || w.t.tag[r] != types.T_PTR: return false
+    return sz_owner_ty(w, w.t.a[r])
+
+private bool pt_any(^check.World w, ^ir.Fn f):
+    for sl in 0..<f.params:
+        if pt_param(w, f, u32(sl)): return true
+    return false
+
+// `pkeep` and `pclose` of every body that takes such a parameter, callees first.
+private void pt_summaries(^Own o, []u32 order):
+    for _ in o.w.fns:
+        o.pkeep = #append(o.pkeep, 0)
+        o.pclose = #append(o.pclose, 0)
+        o.pgrow = #append(o.pgrow, 0)
+    for fi in order:
+        ^ir.Fn f = &o.w.fns[fi]
+        if (f.flags & ir.H_BROKEN) != 0 || !pt_any(o.w, f): continue
+        Ptr c
+        c.o = o
+        c.f = f
+        c.fi = fi
+        pt_run(&c)
+        #delete(c.canon)
+        #delete(c.slot_of)
+        #delete(c.tof)
+        #delete(c.seen)
+        #delete(c.grew)
+        #delete(c.again)
+
+private void pt_run(^Ptr c):
+    ^ir.Fn f = c.f
+    for sl in 0..<#len(f.slot_ty):
+        c.canon = #append(c.canon, u32(sl))
+        c.tof = #append(c.tof, ir.NONE)
+    sz_canon(f, c.canon)
+    for sl in 0..<f.params:
+        if !pt_param(c.o.w, f, u32(sl)): continue
+        c.tof[sl] = u32(#len(c.slot_of))
+        c.slot_of = #append(c.slot_of, u32(sl))
+        c.seen = #append(c.seen, 0)
+        c.grew = #append(c.grew, false)
+        c.again = #append(c.again, false)
+    pt_scan(c)
+    pt_grows(c)
+    i64 n = #len(c.slot_of)
+    Flow fl = flow(f, 4 * n, rawptr(c), pt_step)
+    ref []u64 s = entry(&fl)
+    for t in 0..<n:
+        set(&s, pt_held(t), true)
+    if walk(&fl, &s): pt_exit(c, &s)
+    #delete(s)
+    done(&fl)
+    for t in 0..<n:
+        u32 sl = c.slot_of[t]
+        u64 bit = u64(1) << u64(sl)
+        if c.grew[t] || c.again[t] && c.grew_any: c.o.pgrow[c.fi] = c.o.pgrow[c.fi] | bit
+        if (c.bad & bit) != 0: continue
+        if c.seen[t] == 1: c.o.pkeep[c.fi] = c.o.pkeep[c.fi] | bit
+        else if c.seen[t] == 2: c.o.pclose[c.fi] = c.o.pclose[c.fi] | bit
+
+// The tracked parameter a whole slot is (or a temporary copying it), else -1.
+private i64 pt_ptr(^Ptr c, u32 x):
+    ^ir.Fn f = c.f
+    if x == ir.NONE || ir.is_const(x) || f.plo[x] != f.phi[x] || (f.root[x] & ir.ROOT_GLOBAL) != 0: return -1
+    u32 t = c.tof[c.canon[f.root[x]]]
+    return i64(t) if t != ir.NONE else -1
+
+// The tracked parameter whose owner `p^` the place is, else -1.
+private i64 pt_place(^Ptr c, u32 x):
+    ^ir.Fn f = c.f
+    if x == ir.NONE || ir.is_const(x) || f.phi[x] - f.plo[x] != 1 || f.step[f.plo[x]] != ir.ST_DEREF: return -1
+    if (f.root[x] & ir.ROOT_GLOBAL) != 0: return -1
+    u32 t = c.tof[c.canon[f.root[x]]]
+    return i64(t) if t != ir.NONE else -1
+
+private bool pt_alias(^Ptr c, u32 i):
+    ^ir.Fn f = c.f
+    u32 d = f.dst[i]
+    if f.op[i] != ir.O_SET || d == ir.NONE || ir.is_const(d) || (f.root[d] & ir.ROOT_GLOBAL) != 0: return false
+    if (f.slot_flags[f.root[d]] & ir.S_TEMP) == 0: return false
+    return pt_ptr(c, d) >= 0 && pt_ptr(c, d) == pt_ptr(c, f.a[i])
+
+// Intrinsics that leave the owner a place holds where it is.
+private bool pt_benign(u8 b):
+    return b == check.B_LEN || b == check.B_CAP || b == check.B_DELETE || b == check.B_TRUNCATE || b == check.B_COPY || b == check.B_COPY_INTO || b == check.B_FORMAT || b == check.B_RENDER || b == check.B_AL_FORMAT || b == check.B_ASSERT || b == check.B_EXPECT || oc_grow_op(b) || b == check.B_SEND
+
+// A pointer kept, stored or compared, or its owner met by an op not followed, ends the summary.
+private void pt_scan(^Ptr c):
+    ^ir.Fn f = c.f
+    for i in 0..<ir.count(f):
+        u8 op = f.op[i]
+        if op == ir.O_SCOPE_END: continue
+        bool alias = pt_alias(c, i)
+        i64 t = pt_ptr(c, f.dst[i])
+        if t >= 0 && !alias: pt_stop(c, t)
+        if alias: continue
+        for k in 0..<3:
+            if ir.field_kind(op, k) == 'p': pt_use(c, i, sz_opd(f, i, k), -1)
+        []u32 xs = ir.args(f, i)
+        for k in 0..<#len(xs):
+            pt_use(c, i, xs[k], i64(k))
+
+private void pt_stop(^Ptr c, i64 t):
+    c.bad = c.bad | (u64(1) << u64(c.slot_of[t]))
+
+private void pt_use(^Ptr c, u32 i, u32 x, i64 k):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    i64 t = pt_ptr(c, x)
+    if t >= 0:
+        bool call = op == ir.O_CALL || op == ir.O_CALL_INDIRECT
+        if !call || k < 0 || f.pass[f.alo[i] + u32(k)] != ir.PASS_VALUE: pt_stop(c, t)
+        return
+    t = pt_place(c, x)
+    if t < 0: return
+    bool bad = op == ir.O_ADDR || op == ir.O_C_INLINE
+    if op == ir.O_INTRINSIC && !pt_benign(f.sub[i]): bad = true
+    if bad: pt_stop(c, t)
+
+// Which pointer parameters' owners a body grows or replaces, directly or through a callee.
+private void pt_grows(^Ptr c):
+    ^ir.Fn f = c.f
+    for i in 0..<ir.count(f):
+        u8 op = f.op[i]
+        if op == ir.O_SCOPE_END: continue
+        i64 td = pt_place(c, f.dst[i])
+        bool call = op == ir.O_CALL || op == ir.O_CALL_INDIRECT
+        // A store of anything but nil or a `#truncate` puts a block behind the pointer.
+        bool store = op == ir.O_SET && !ir.is_const(f.a[i]) && pt_place(c, f.a[i]) != td
+        if td >= 0 && (store || call || op == ir.O_MAKE || op == ir.O_INTRINSIC && f.sub[i] != check.B_TRUNCATE):
+            pt_grew(c, td)
+        []u32 xs = ir.args(f, i)
+        if op == ir.O_INTRINSIC && oc_grow_op(f.sub[i]) && #len(xs) > 0 && pt_place(c, xs[0]) >= 0:
+            pt_grew(c, pt_place(c, xs[0]))
+        if op != ir.O_CALL: continue
+        u32 callee = callee_fn(c.o, f, i)
+        for k in 0..<#len(xs):
+            i64 t = pt_ptr(c, xs[k])
+            if t < 0 || f.pass[f.alo[i] + u32(k)] != ir.PASS_VALUE || callee == ir.NONE || k >= 64: continue
+            if c.o.rep[callee] == c.o.rep[c.fi]: c.again[t] = true
+            else if k < c.o.w.fns[callee].params && (c.o.pgrow[callee] >> u64(k)) & 1 != 0: pt_grew(c, t)
+
+private void pt_grew(^Ptr c, i64 t):
+    c.grew[t] = true
+    c.grew_any = true
+
+// The owner of `t` is as `bit` alone.
+private void pt_only(^ref []u64 s, i64 t, i64 bit):
+    set(s, pt_held(t), false)
+    set(s, pt_gone(t), false)
+    set(s, pt_out(t), false)
+    set(s, pt_lost(t), false)
+    set(s, bit, true)
+
+// What `held` was is now moved out.
+private void pt_moved(^ref []u64 s, i64 t):
+    if has(s, pt_held(t)):
+        set(s, pt_held(t), false)
+        set(s, pt_out(t), true)
+
+// Stored nil: what was moved out is gone, what was held is lost.
+private void pt_nil(^ref []u64 s, i64 t):
+    bool h = has(s, pt_held(t))
+    bool o = has(s, pt_out(t))
+    set(s, pt_held(t), false)
+    set(s, pt_out(t), false)
+    if o: set(s, pt_gone(t), true)
+    if h: set(s, pt_lost(t), true)
+
+// Whatever the owner was, it is now not known.
+private void pt_unknown(^ref []u64 s, i64 t):
+    pt_only(s, t, pt_lost(t))
+
+private void pt_step(rawptr ctx, ^Flow fl, u32 i, ^ref []u64 s):
+    ^Ptr c = ^Ptr(ctx)
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    if op == ir.O_SET: pt_set(c, s, i)
+    else if op == ir.O_MOVE:
+        i64 t = pt_place(c, f.a[i])
+        if f.sub[i] == ir.MV_FREE && t >= 0: pt_only(s, t, pt_gone(t))
+    else if op == ir.O_CALL || op == ir.O_CALL_INDIRECT || op == ir.O_MAKE || op == ir.O_INTRINSIC:
+        pt_args(c, s, i)
+        if op == ir.O_CALL && (f.ref_flags[f.a[i]] & ir.R_DIVERGES) != 0: s^[0] = 0
+        if op == ir.O_INTRINSIC && f.sub[i] == check.B_PANIC: s^[0] = 0
+    else if op == ir.O_RETURN:
+        i64 t = pt_place(c, f.a[i])
+        if t >= 0: pt_moved(s, t)
+        if fl.report: pt_exit(c, s)
+    else if op == ir.O_RETURN_FAIL:
+        if fl.report: pt_exit(c, s)
+
+private void pt_set(^Ptr c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    u32 d = f.dst[i]
+    u32 a = f.a[i]
+    i64 ta = pt_place(c, a)
+    i64 td = pt_place(c, d)
+    if ta >= 0 && ta != td && d != ir.NONE && sz_owner_ty(c.o.w, f.place_ty[d]): pt_moved(s, ta)
+    if td < 0 || ta == td: return
+    if ir.is_const(a): pt_nil(s, td)
+    else: pt_only(s, td, pt_held(td))
+
+// By-value uses of the owners, the pointers handed on, and the stores an op makes.
+private void pt_args(^Ptr c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    u8 op = f.op[i]
+    bool grow = op == ir.O_INTRINSIC && oc_grow_op(f.sub[i])
+    bool byval = op != ir.O_INTRINSIC || f.sub[i] == check.B_SEND || f.sub[i] == check.B_APPEND
+    []u32 xs = ir.args(f, i)
+    for k in 0..<#len(xs):
+        i64 t = pt_place(c, xs[k])
+        bool value = f.pass[f.alo[i] + u32(k)] == ir.PASS_VALUE
+        if t >= 0:
+            if grow && k == 0 || byval && value && !sz_lent(c.o, f, i, k): pt_moved(s, t)
+            continue
+        t = pt_ptr(c, xs[k])
+        if t >= 0 && value: pt_handed(c, s, i, u32(k), t)
+    i64 td = pt_place(c, f.dst[i])
+    if td >= 0: pt_only(s, td, pt_held(td))
+
+// The pointer of `t` is argument `k` of call `i`: the callee's summary says what it did.
+private void pt_handed(^Ptr c, ^ref []u64 s, u32 i, u32 k, i64 t):
+    ^ir.Fn f = c.f
+    ^Own o = c.o
+    u32 callee = ir.NONE if f.op[i] != ir.O_CALL else callee_fn(o, f, i)
+    if callee != ir.NONE && o.rep[callee] != o.rep[c.fi] && k < 64 && k < o.w.fns[callee].params:
+        if (o.pclose[callee] >> u64(k)) & 1 != 0:
+            pt_only(s, t, pt_gone(t))
+            return
+        if (o.pkeep[callee] >> u64(k)) & 1 != 0: return
+    pt_unknown(s, t)
+
+// A way out: what each owner may be there.
+private void pt_exit(^Ptr c, ^ref []u64 s):
+    for t in 0..<#len(c.slot_of):
+        i64 n = i64(t)
+        if has(s, pt_held(n)): c.seen[t] = c.seen[t] | 1
+        if has(s, pt_gone(n)): c.seen[t] = c.seen[t] | 2
+        if has(s, pt_out(n)): c.seen[t] = c.seen[t] | 4
+        if has(s, pt_lost(n)): c.seen[t] = c.seen[t] | 8
