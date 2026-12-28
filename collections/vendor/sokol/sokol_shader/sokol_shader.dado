@@ -1,0 +1,704 @@
+// vendor:sokol/sokol_shader: a `core:shader` shader on sokol_gfx's GL backends. Experimental.
+// `load` answers a `Handle`, a plain value: the library keeps the shader behind it.
+@ownership(full)
+package sokol_shader
+
+import "core:fmt"
+import os "core:os"
+import "core:runtime"
+import "core:shader"
+import "core:strings"
+import "vendor:sokol/sokol_gfx"
+
+// A loaded shader. Zero names none, and so does one freed: using either stops the program.
+distinct type Handle: u32
+
+private type Slot:
+    sokol_gfx.sg_shader sh
+    shader.Bundle bundle
+    u32 generation
+    bool live
+
+private ref []Slot g_slots
+
+// A `[]const T` table on the GPU: made once by `table`, given to any number of shaders by
+// `set_table`, and freed once by `free_table`. `--ownership=full` finds a free forgotten or doubled.
+type Table($T): (u32 id, ref []u8 until_free_table, ^T element)
+
+// A shader takes a table as a texture, as a buffer headed by its count (`glsl430`, no kernel), or
+// as a bare buffer (`glsl430` with one). Each is made the first time a shader needs it.
+private const i64 AS_TEXTURE = 0
+private const i64 AS_HEADED = 1
+private const i64 AS_BUFFER = 2
+
+private type Form:
+    sokol_gfx.sg_image image
+    sokol_gfx.sg_buffer buffer
+    sokol_gfx.sg_view view_
+
+private type Held:
+    u32 generation
+    bool live
+    i64 count
+    i64 size           // of the elements, in bytes
+    ref []u8 bytes     // kept, to make another form from and for `update`
+    [3]Form forms
+
+// The table a shader was given as its `at`th.
+private type Given:
+    Handle owner
+    i64 at
+    u32 id
+
+foreign "string.h":
+    private i32 memcmp(const rawptr a, const rawptr b, #c.size_t n)
+
+private ref []Held g_tables
+private ref []Given g_given
+private ref []u32 g_words               // the packing buffer
+private u32 g_empty                     // the table of one never given
+private sokol_gfx.sg_sampler g_fetch    // tables are fetched, never filtered
+
+// sokol_gfx's own limits.
+private const i64 BLOCKS = 8
+private const i64 MEMBERS = 16
+private const i64 SCRATCH = 65536
+
+// The bundle of `s` for the backend sokol_gfx runs on, or `nil` when the build made none.
+private ^const shader.Bundle pick(shader.Shader s):
+    sokol_gfx.sg_backend be = sokol_gfx.sg_query_backend()
+    if be == sokol_gfx.sg_backend.SG_BACKEND_GLES3: return shader.bundle(s, "essl300")
+    if be != sokol_gfx.sg_backend.SG_BACKEND_GLCORE: return nil
+    ^const shader.Bundle b = shader.bundle(s, "glsl330")
+    if b == nil: b = shader.bundle(s, "glsl410")
+    if b == nil: b = shader.bundle(s, "glsl430")
+    return b
+
+// Prints one line: `what` is not used, why `pick` answered `nil`, and what is drawn `instead`.
+void say_fallback([]const char8 what, []const char8 instead):
+    fmt.eprintln("sokol_shader: not using ", what, ": ", lacks(), "; drawing with ", instead)
+
+// The backend sokol_gfx runs on, and the profile it lacked.
+private []const char8 lacks():
+    switch sokol_gfx.sg_query_backend():
+        case sokol_gfx.sg_backend.SG_BACKEND_GLCORE: return "sokol_gfx runs on GLCORE and the build made no `glsl330`, `glsl410` or `glsl430` profile"
+        case sokol_gfx.sg_backend.SG_BACKEND_GLES3: return "sokol_gfx runs on GLES3 and the build made no `essl300` profile"
+        case sokol_gfx.sg_backend.SG_BACKEND_D3D11: return "sokol_gfx runs on D3D11, which has no profile here"
+        case sokol_gfx.sg_backend.SG_BACKEND_METAL_IOS, sokol_gfx.sg_backend.SG_BACKEND_METAL_MACOS, sokol_gfx.sg_backend.SG_BACKEND_METAL_SIMULATOR:
+            return "sokol_gfx runs on Metal, and sokol_shader takes no `msl` profile (build with `-D BACKEND=gl`)"
+        case sokol_gfx.sg_backend.SG_BACKEND_WGPU: return "sokol_gfx runs on WebGPU, and sokol_shader takes no `wgsl` profile"
+        else: return "sokol_gfx runs on a backend with no profile here"
+
+private sokol_gfx.sg_uniform_type uniform_type(shader.UniformType t):
+    switch t:
+        case shader.UniformType.Float: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_FLOAT
+        case shader.UniformType.Vec2: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_FLOAT2
+        case shader.UniformType.Vec3: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_FLOAT3
+        case shader.UniformType.Vec4: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_FLOAT4
+        case shader.UniformType.Int: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_INT
+        case shader.UniformType.Ivec2: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_INT2
+        case shader.UniformType.Ivec3: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_INT3
+        case shader.UniformType.Ivec4: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_INT4
+        case shader.UniformType.Mat4: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_MAT4
+        case shader.UniformType.Uint, shader.UniformType.Uvec2, shader.UniformType.Uvec3, shader.UniformType.Uvec4, shader.UniformType.Mat2, shader.UniformType.Mat2x3, shader.UniformType.Mat2x4, shader.UniformType.Mat3x2, shader.UniformType.Mat3, shader.UniformType.Mat3x4, shader.UniformType.Mat4x2, shader.UniformType.Mat4x3:
+            return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_INVALID
+        else: return sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_INVALID
+
+// Bytes of one element, as sokol_gfx packs them.
+private i64 element(shader.UniformType t):
+    switch t:
+        case shader.UniformType.Float, shader.UniformType.Int: return 4
+        case shader.UniformType.Vec2, shader.UniformType.Ivec2: return 8
+        case shader.UniformType.Vec3, shader.UniformType.Ivec3: return 12
+        case shader.UniformType.Mat4: return 64
+        case shader.UniformType.Vec4, shader.UniformType.Ivec4: return 16
+        case shader.UniformType.Uint, shader.UniformType.Uvec2, shader.UniformType.Uvec3, shader.UniformType.Uvec4, shader.UniformType.Mat2, shader.UniformType.Mat2x3, shader.UniformType.Mat2x4, shader.UniformType.Mat3x2, shader.UniformType.Mat3, shader.UniformType.Mat3x4, shader.UniformType.Mat4x2, shader.UniformType.Mat4x3:
+            return 0
+        else: return 0
+
+// The sokol_gfx block holding uniform `i`: a struct's uniforms, at most 16 to a block.
+private i64 block_of([]shader.Uniform u, i64 i):
+    i64 block = 0
+    i64 members = 0
+    for k in 1..<i + 1:
+        members += 1
+        if u[k].slot != u[k - 1].slot || members == MEMBERS:
+            block += 1
+            members = 0
+    return block
+
+private ref []char8 g_why
+private ref []char8 g_said     // the complaints already made, one a line
+
+// A mistake a `false` alone would hide: said the first time.
+private void say_once([]const char8 line):
+    ref []char8 keyed = #format(line, "\n") using runtime.enter_temp()
+    defer runtime.close_temp()
+    defer #delete(keyed)
+    if strings.contains(g_said[:], keyed[:]): return
+    using #heap: g_said = #append(g_said, ..keyed[:])
+    fmt.eprintln(line)
+
+// The source name of the uniform GL calls `u`.
+private []const char8 source_name(^const shader.Bundle b, shader.Uniform u):
+    for bl in b.blocks:
+        if bl.slot == u.slot: return bl.name
+    return u.name
+
+// "sokol_gfx cannot set the uniform `name`: why"; stands until the next call.
+private []const char8 cannot(^const shader.Bundle b, shader.Uniform u, []const char8 why):
+    #delete(g_why)
+    using #heap: g_why = #format("sokol_gfx cannot set the uniform `", source_name(b, u), "`: ", why)
+    return g_why[:]
+
+// Why sokol_gfx cannot take `b`, or "". The text stands until the next call.
+private []const char8 why_not(^const shader.Bundle b):
+    if b == nil: return "this build made no shader for the backend sokol_gfx runs on"
+    for u in b.uniforms:
+        if u.kind == shader.UniformType.Uint || u.kind == shader.UniformType.Uvec2 || u.kind == shader.UniformType.Uvec3 || u.kind == shader.UniformType.Uvec4:
+            return cannot(b, u, "it has no unsigned uniforms, so declare the member `i32` in the shader and convert it with `u32()`, which keeps its bits")
+        if uniform_type(u.kind) == sokol_gfx.sg_uniform_type.SG_UNIFORMTYPE_INVALID:
+            return cannot(b, u, "it sets no matrix uniform but a 4 by 4, so declare `[4,4]f32`, or pass the columns as vectors")
+    i64 n = #len(b.uniforms)
+    if n > 0 && block_of(b.uniforms, n - 1) >= BLOCKS: return "sokol_gfx takes 8 uniform blocks of 16 uniforms: group the values into vectors"
+    for k in b.blocks:
+        if i64(k.size) > SCRATCH: return "a uniform struct is larger than 64 KiB"
+    for u in b.uniforms:
+        if i64(u.count) * element(u.kind) > SCRATCH: return "a uniform struct is larger than 64 KiB"
+    if view_count(b) + #len(b.tables) > 32 || #len(b.textures) + #len(b.tables) > 32 || #len(b.attributes) > 16: return "more textures or vertex attributes than sokol_gfx takes"
+    return ""
+
+private i64 free_slot():
+    for i in 0..<#len(g_slots):
+        if !g_slots[i].live: return i
+    Slot fresh
+    using #heap: g_slots = #append(g_slots, fresh)
+    return #len(g_slots) - 1
+
+// The slot of `h`; a handle that names no shader stops the program, naming `verb`.
+private i64 held(Handle h, []const char8 verb):
+    u32 v = u32(h)
+    i64 i = i64(v & 0xffff) - 1
+    if i < 0 || i >= #len(g_slots) || !g_slots[i].live || g_slots[i].generation != v >> 16:
+        fmt.eprintln("sokol_shader.", verb, ": this handle names no shader: it is zero, or its shader was freed")
+        os.exit(1)
+    return i
+
+private i32 view_count(^const shader.Bundle b):
+    i32 n = 0
+    for i in 0..<#len(b.textures):
+        bool first = true
+        for k in 0..<i:
+            if b.textures[k].slot == b.textures[i].slot: first = false
+        if first: n += 1
+    return n
+
+private i32 sampler_count(^const shader.Bundle b):
+    i32 n = 0
+    for i in 0..<#len(b.textures):
+        bool first = true
+        for k in 0..<i:
+            if b.textures[k].sampler_slot == b.textures[i].sampler_slot: first = false
+        if first: n += 1
+    return n
+
+private i32 view_of(^const shader.Bundle b, shader.TextureName texture):
+    i32 n = 0
+    for i in 0..<#len(b.textures):
+        bool first = true
+        for k in 0..<i:
+            if b.textures[k].slot == b.textures[i].slot: first = false
+        if !first: continue
+        if shader.is_texture(b.shader, texture, b.textures[i].name): return n
+        n += 1
+    return -1
+
+private i32 sampler_of(^const shader.Bundle b, []const char8 sampler):
+    i32 n = 0
+    for i in 0..<#len(b.textures):
+        bool first = true
+        for k in 0..<i:
+            if b.textures[k].sampler_slot == b.textures[i].sampler_slot: first = false
+        if !first: continue
+        if b.textures[i].sampler == sampler: return n
+        n += 1
+    return -1
+
+// The place of a texture, `Lit.albedo` or its name, among `sg_bindings.views`; -1 when none.
+i32 view_slot(Handle h, shader.TextureName texture):
+    i64 i = held(h, "view_slot")
+    return view_of(&g_slots[i].bundle, texture)
+
+// The place of a sampler among `sg_bindings.samplers`; -1 when none.
+i32 sampler_slot(Handle h, []const char8 sampler):
+    i64 i = held(h, "sampler_slot")
+    return sampler_of(&g_slots[i].bundle, sampler)
+
+// The state the shader declares for `sampler`, to make it with.
+sokol_gfx.sg_sampler_desc sampler_desc(Handle h, []const char8 sampler):
+    i64 i = held(h, "sampler_desc")
+    sokol_gfx.sg_sampler_desc d
+    for t in g_slots[i].bundle.textures:
+        if t.sampler != sampler: continue
+        sokol_gfx.sg_filter f = sokol_gfx.sg_filter.SG_FILTER_LINEAR if t.linear else sokol_gfx.sg_filter.SG_FILTER_NEAREST
+        sokol_gfx.sg_wrap w = sokol_gfx.sg_wrap.SG_WRAP_REPEAT if t.repeat else sokol_gfx.sg_wrap.SG_WRAP_CLAMP_TO_EDGE
+        d.min_filter = f
+        d.mag_filter = f
+        d.wrap_u = w
+        d.wrap_v = w
+    return d
+
+// A copy of `s` that C reads, kept in `held` until the shader is made.
+private cstring held_text(^ref [](ref []char8) held, []const char8 s):
+    held^ = #append(held^, #format(s))
+    cstring c = held^[#len(held^) - 1]
+    return c
+
+private sokol_gfx.sg_shader make_shader(^const shader.Bundle b):
+    ref [](ref []char8) held
+    defer:
+        for &h in held: #delete(h^)
+        #delete(held)
+    sokol_gfx.sg_shader_desc d
+    d.vertex_func.source = held_text(&held, b.vertex)
+    d.fragment_func.source = held_text(&held, b.fragment)
+    for a in b.attributes:
+        bool signed_ = a.format == shader.VertexFormat.I32 || a.format == shader.VertexFormat.I32x2 || a.format == shader.VertexFormat.I32x3 || a.format == shader.VertexFormat.I32x4
+        bool unsigned_ = a.format == shader.VertexFormat.U32 || a.format == shader.VertexFormat.U32x2 || a.format == shader.VertexFormat.U32x3 || a.format == shader.VertexFormat.U32x4
+        d.attrs[a.location].base_type = sokol_gfx.sg_shader_attr_base_type.SG_SHADERATTRBASETYPE_SINT if signed_ else sokol_gfx.sg_shader_attr_base_type.SG_SHADERATTRBASETYPE_UINT if unsigned_ else sokol_gfx.sg_shader_attr_base_type.SG_SHADERATTRBASETYPE_FLOAT
+        d.attrs[a.location].glsl_name = held_text(&held, a.name)
+    i64 member = 0
+    for i in 0..<#len(b.uniforms):
+        shader.Uniform u = b.uniforms[i]
+        i64 k = block_of(b.uniforms, i)
+        if i > 0 && block_of(b.uniforms, i - 1) != k: member = 0
+        d.uniform_blocks[k].stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+        for bl in b.blocks:
+            if bl.slot == u.slot && bl.vertex: d.uniform_blocks[k].stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_VERTEX
+        d.uniform_blocks[k].layout = sokol_gfx.sg_uniform_layout.SG_UNIFORMLAYOUT_NATIVE
+        d.uniform_blocks[k].size += u32(element(u.kind) * i64(u.count))
+        d.uniform_blocks[k].glsl_uniforms[member].type_ = uniform_type(u.kind)
+        d.uniform_blocks[k].glsl_uniforms[member].array_count = u16(u.count)
+        d.uniform_blocks[k].glsl_uniforms[member].glsl_name = held_text(&held, u.name)
+        member += 1
+    for i in 0..<#len(b.textures):
+        shader.Texture t = b.textures[i]
+        i32 at = view_of(b, t.name)
+        i32 sam = sampler_of(b, t.sampler)
+        d.views[at].texture.stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+        d.views[at].texture.image_type = sokol_gfx.sg_image_type.SG_IMAGETYPE_ARRAY if t.kind == 3 else sokol_gfx.sg_image_type.SG_IMAGETYPE_2D
+        d.views[at].texture.sample_type = sokol_gfx.sg_image_sample_type.SG_IMAGESAMPLETYPE_SINT if t.kind == 1 else sokol_gfx.sg_image_sample_type.SG_IMAGESAMPLETYPE_UINT if t.kind == 2 else sokol_gfx.sg_image_sample_type.SG_IMAGESAMPLETYPE_FLOAT
+        d.samplers[sam].stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+        // A texture only fetched from has the sampler "", which filters nothing.
+        d.samplers[sam].sampler_type = sokol_gfx.sg_sampler_type.SG_SAMPLERTYPE_NONFILTERING if #len(t.sampler) == 0 else sokol_gfx.sg_sampler_type.SG_SAMPLERTYPE_FILTERING
+        d.texture_sampler_pairs[i].stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+        d.texture_sampler_pairs[i].view_slot = u8(at)
+        d.texture_sampler_pairs[i].sampler_slot = u8(sam)
+        d.texture_sampler_pairs[i].glsl_name = held_text(&held, t.gl_name)
+    // The tables follow the textures: a view each, and one sampler for all of them.
+    i64 pairs = #len(b.textures)
+    for i in 0..<#len(b.tables):
+        shader.Table t = b.tables[i]
+        i32 at = view_count(b) + i32(i)
+        if #len(t.gl_name) == 0:
+            d.views[at].storage_buffer.stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+            d.views[at].storage_buffer.readonly = true
+            d.views[at].storage_buffer.glsl_binding_n = u8(t.slot)
+            continue
+        i32 sam = sampler_count(b)
+        d.views[at].texture.stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+        d.views[at].texture.image_type = sokol_gfx.sg_image_type.SG_IMAGETYPE_2D
+        d.views[at].texture.sample_type = sokol_gfx.sg_image_sample_type.SG_IMAGESAMPLETYPE_UINT
+        d.samplers[sam].stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+        d.samplers[sam].sampler_type = sokol_gfx.sg_sampler_type.SG_SAMPLERTYPE_NONFILTERING
+        d.texture_sampler_pairs[pairs].stage = sokol_gfx.sg_shader_stage.SG_SHADERSTAGE_FRAGMENT
+        d.texture_sampler_pairs[pairs].view_slot = u8(at)
+        d.texture_sampler_pairs[pairs].sampler_slot = u8(sam)
+        d.texture_sampler_pairs[pairs].glsl_name = held_text(&held, t.gl_name)
+        pairs += 1
+    return sokol_gfx.sg_make_shader(&d)
+
+// Why sokol_gfx cannot take `s` on the backend it runs on, or "": ask before `load`.
+[]const char8 refusal(shader.Shader s):
+    return why_not(pick(s))
+
+// sokol_gfx answers a shader it could not make too: stop before anything draws with one.
+private void made(i64 i):
+    sokol_gfx.sg_shader sh = g_slots[i].sh
+    if sh.id != 0 && sokol_gfx.sg_query_shader_state(sh) == sokol_gfx.sg_resource_state.SG_RESOURCESTATE_VALID: return
+    if sh.id == 0:
+        sokol_gfx.sg_desc d = sokol_gfx.sg_query_desc()
+        fmt.eprintln("sokol_shader.load: sokol_gfx has no shader left (its pool holds ", d.shader_pool_size, "): `free` one, or raise `sg_desc.shader_pool_size` before `sg_setup`")
+    else: fmt.eprintln("sokol_shader.load: sokol_gfx could not make the shader; its log says why")
+    os.exit(1)
+
+// Makes `s` for the backend sokol_gfx runs on; call it after `sg_setup`. What sokol_gfx cannot
+// carry, or a build with no profile for it, stops the program with a message: see `refusal`.
+Handle load(shader.Shader s):
+    ^const shader.Bundle b = pick(s)
+    []const char8 why = why_not(b)
+    if #len(why) > 0:
+        fmt.eprintln("sokol_shader.load: ", why)
+        os.exit(1)
+    i64 i = free_slot()
+    g_slots[i].sh = make_shader(b)
+    made(i)
+    g_slots[i].bundle = b^
+    g_slots[i].live = true
+    g_slots[i].generation = g_slots[i].generation % 65535 + 1
+    return Handle(g_slots[i].generation << 16 | u32(i + 1))
+
+// Destroys the shader; `h` and its copies name none afterwards.
+void free(Handle h):
+    i64 i = held(h, "free")
+    for &g in g_given:
+        if g^.owner == h: g^.owner = Handle(0)
+
+    sokol_gfx.sg_destroy_shader(g_slots[i].sh)
+    g_slots[i].live = false
+
+// The sokol_gfx shader behind `h`, for `sg_pipeline_desc.shader`. `free` ends it.
+sokol_gfx.sg_shader raw(Handle h):
+    return g_slots[held(h, "raw")].sh
+
+// The entry of the table `id`; one freed or never made stops the program, naming `verb`.
+private i64 table_at(u32 id, []const char8 verb):
+    i64 k = i64(id & 0xffff) - 1
+    if k < 0 || k >= #len(g_tables) || !g_tables[k].live || g_tables[k].generation != id >> 16:
+        fmt.eprintln("sokol_shader.", verb, ": this table was freed, or never made")
+        os.exit(1)
+    return k
+
+private bool made_form(i64 k, i64 form):
+    sokol_gfx.sg_view v = g_tables[k].forms[form].view_
+    return v.id != 0 && sokol_gfx.sg_query_view_state(v) == sokol_gfx.sg_resource_state.SG_RESOURCESTATE_VALID
+
+// Makes one form of a table from its bytes. One made before is made again under the same ids, so
+// that bindings already filled in stay good.
+private bool make_form(i64 k, i64 form):
+    i64 size = g_tables[k].size
+    i64 count = g_tables[k].count
+    bool texture = form == AS_TEXTURE
+    i64 rows = shader.table_rows(size)
+    // sokol_gfx has no empty buffer: an empty headed one holds room nothing reads.
+    i64 head = 16 if form == AS_HEADED else 0
+    i64 data = size if size > 0 || form != AS_HEADED else 256
+    i64 want = rows * shader.TABLE_WIDTH * 4 if texture else (head + data + 3) / 4
+    if want == 0: return false
+    if #len(g_words) < want:
+        #delete(g_words)
+        g_words = #make([]u32, want, #heap)
+
+    []u32 words = g_words[0..<want]
+    []const u8 bytes
+    if size > 0: bytes = g_tables[k].bytes[0..<size]
+    if texture: shader.table_words(words, bytes, count)
+    else:
+        for &w in words: w^ = 0
+        if head > 0: words[0] = u32(count)
+        []u8 out = (^u8)(rawptr(&words[0]))[0..<want * 4]
+        for j in 0..<size: out[head + j] = bytes[j]
+
+    bool again = made_form(k, form)
+    Form f = g_tables[k].forms[form]
+    if again:
+        sokol_gfx.sg_uninit_view(f.view_)
+        if texture: sokol_gfx.sg_uninit_image(f.image)
+        else: sokol_gfx.sg_uninit_buffer(f.buffer)
+    else:
+        f.view_ = sokol_gfx.sg_alloc_view()
+        if texture: f.image = sokol_gfx.sg_alloc_image()
+        else: f.buffer = sokol_gfx.sg_alloc_buffer()
+
+    sokol_gfx.sg_view_desc vd
+    if texture:
+        sokol_gfx.sg_image_desc id
+        id.width = i32(shader.TABLE_WIDTH)
+        id.height = i32(rows)
+        id.pixel_format = sokol_gfx.sg_pixel_format.SG_PIXELFORMAT_RGBA32UI
+        id.data.mip_levels[0].ptr = rawptr(&words[0])
+        id.data.mip_levels[0].size = #c.size_t(want * 4)
+        sokol_gfx.sg_init_image(f.image, &id)
+        vd.texture.image = f.image
+    else:
+        sokol_gfx.sg_buffer_desc bd
+        bd.usage.storage_buffer = true
+        bd.data.ptr = rawptr(&words[0])
+        bd.data.size = #c.size_t(want * 4)
+        sokol_gfx.sg_init_buffer(f.buffer, &bd)
+        vd.storage_buffer.buffer = f.buffer
+
+    sokol_gfx.sg_init_view(f.view_, &vd)
+    g_tables[k].forms[form] = f
+    return made_form(k, form)
+
+private bool fits(i64 size, []const char8 verb):
+    if shader.table_rows(size) <= shader.TABLE_ROWS: return true
+    fmt.eprintln("sokol_shader.", verb, ": a table takes at most 32 MiB")
+    return false
+
+private void keep_bytes(i64 k, []const u8 bytes, i64 count):
+    if #len(g_tables[k].bytes) < #len(bytes):
+        #delete(g_tables[k].bytes)
+        g_tables[k].bytes = #make([]u8, #len(bytes), #heap)
+
+    for j in 0..<#len(bytes):
+        g_tables[k].bytes[j] = bytes[j]
+
+    g_tables[k].size = #len(bytes)
+    g_tables[k].count = count
+
+private u32 make_table([]const u8 bytes, i64 count):
+    if !fits(#len(bytes), "table"): os.exit(1)
+    i64 k = 0
+    for k < #len(g_tables) && g_tables[k].live:
+        k += 1
+
+    if k == #len(g_tables):
+        Held fresh
+        using #heap: g_tables = #append(g_tables, fresh)
+
+    g_tables[k].live = true
+    g_tables[k].generation = g_tables[k].generation % 65535 + 1
+    keep_bytes(k, bytes, count)
+    return g_tables[k].generation << 16 | u32(k + 1)
+
+private []const u8 bytes_of([]const $T items):
+    []const u8 bytes
+    if #len(items) > 0: bytes = (^const u8)(rawptr(&items[0]))[0..<#len(items) * i64(#size(T))]
+    return bytes
+
+// Takes a copy of `items` for the GPU; free it once with `free_table`.
+Table(T) table([]const $T items):
+    u32 id = make_table(bytes_of(items), #len(items))
+    ref []u8 owed = #make([]u8, 1, #heap)
+    return (id, owed, nil)
+
+// Replaces the table's elements, of any number; every shader given it sees them, and bindings
+// already filled in stay good.
+void update(const Table($T) t, []const T items):
+    i64 k = table_at(t.id, "update")
+    []const u8 bytes = bytes_of(items)
+    if g_tables[k].count == #len(items) && (#len(bytes) == 0 || memcmp(rawptr(&g_tables[k].bytes[0]), rawptr(&bytes[0]), #c.size_t(#len(bytes))) == 0): return
+    if !fits(#len(bytes), "update"): return
+    keep_bytes(k, bytes, #len(items))
+    for form in 0..<3:
+        if !made_form(k, form): continue
+        if !make_form(k, form): say_once("sokol_shader.update: sokol_gfx could not remake a table: see its log")
+
+// Frees the table; a shader given it must be given another before it draws again.
+void free_table(Table($T) t):
+    i64 k = table_at(t.id, "free_table")
+    for form in 0..<3:
+        if !made_form(k, form): continue
+        Form f = g_tables[k].forms[form]
+        sokol_gfx.sg_destroy_view(f.view_)
+        if form == AS_TEXTURE: sokol_gfx.sg_destroy_image(f.image)
+        else: sokol_gfx.sg_destroy_buffer(f.buffer)
+
+    g_tables[k].live = false
+    #delete(g_tables[k].bytes)
+    #delete(t.until_free_table)
+
+private i64 form_of(^const shader.Bundle b, i64 n):
+    if #len(b.tables[n].gl_name) > 0: return AS_TEXTURE
+    return AS_HEADED if #len(b.kernels) == 0 else AS_BUFFER
+
+private i64 given_to(Handle h, i64 at):
+    for k in 0..<#len(g_given):
+        if g_given[k].owner == h && g_given[k].at == at: return k
+
+    return -1
+
+private void give(Handle h, i64 at, u32 id):
+    i64 k = given_to(h, at)
+    if k < 0: k = given_to(Handle(0), at)
+    if k < 0:
+        for j in 0..<#len(g_given):
+            if g_given[j].owner == Handle(0): k = j
+
+    if k < 0:
+        Given fresh
+        using #heap: g_given = #append(g_given, fresh)
+        k = #len(g_given) - 1
+
+    g_given[k].owner = h
+    g_given[k].at = at
+    g_given[k].id = id
+
+private void say_unmade([]const char8 verb, []const char8 name):
+    ref []char8 line = #format("sokol_shader.", verb, ": sokol_gfx could not make `", name, "`: see its log, and the image, buffer and view pool sizes of `sg_desc`; a glsl430 shader with a kernel takes no empty table") using runtime.enter_temp()
+    defer runtime.close_temp()
+    defer #delete(line)
+    say_once(line[:])
+
+// Gives the shader the table it reads as `Lit.items`; `bind_tables` then puts it in place. False,
+// and nothing, when it reads none by that name.
+bool set_table(Handle h, shader.Name([]const $T) which, const Table(T) t):
+    i64 i = held(h, "set_table")
+    i64 k = table_at(t.id, "set_table")
+    ^const shader.Bundle b = &g_slots[i].bundle
+    []const char8 name = spelled(i, which.shader, which.name, "set_table")
+    for n in 0..<#len(b.tables):
+        if #len(name) == 0 || b.tables[n].name != name: continue
+        i64 form = form_of(b, n)
+        if !made_form(k, form) && !make_form(k, form):
+            say_unmade("set_table", name)
+            return false
+
+        give(h, n, t.id)
+        return true
+
+    return false
+
+// Puts `h`'s tables among `bind`'s views and samplers, before `sg_apply_bindings`. One never
+// given is empty.
+void bind_tables(Handle h, ^sokol_gfx.sg_bindings bind):
+    i64 i = held(h, "bind_tables")
+    ^const shader.Bundle b = &g_slots[i].bundle
+    for n in 0..<#len(b.tables):
+        i64 form = form_of(b, n)
+        i64 g = given_to(h, n)
+        if g < 0 && g_empty == 0:
+            []const u8 none
+            g_empty = make_table(none, 0)
+
+        i64 k = table_at(g_empty if g < 0 else g_given[g].id, "bind_tables")
+        if made_form(k, form) || make_form(k, form): bind.views[view_count(b) + i32(n)] = g_tables[k].forms[form].view_
+        else: say_unmade("bind_tables", b.tables[n].name)
+
+        if form != AS_TEXTURE: continue
+        if g_fetch.id == 0 || sokol_gfx.sg_query_sampler_state(g_fetch) != sokol_gfx.sg_resource_state.SG_RESOURCESTATE_VALID:
+            sokol_gfx.sg_sampler_desc sd
+            g_fetch = sokol_gfx.sg_make_sampler(&sd)
+        bind.samplers[sampler_count(b)] = g_fetch
+
+private sokol_gfx.sg_vertex_format vertex_format(shader.VertexFormat f):
+    switch f:
+        case shader.VertexFormat.F32: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_FLOAT
+        case shader.VertexFormat.F32x2: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_FLOAT2
+        case shader.VertexFormat.F32x3: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_FLOAT3
+        case shader.VertexFormat.F32x4: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_FLOAT4
+        case shader.VertexFormat.I32: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_INT
+        case shader.VertexFormat.I32x2: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_INT2
+        case shader.VertexFormat.I32x3: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_INT3
+        case shader.VertexFormat.I32x4: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_INT4
+        case shader.VertexFormat.U32: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_UINT
+        case shader.VertexFormat.U32x2: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_UINT2
+        case shader.VertexFormat.U32x3: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_UINT3
+        case shader.VertexFormat.U32x4: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_UINT4
+        case shader.VertexFormat.U8x4Norm: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_UBYTE4N
+        case shader.VertexFormat.I8x4Norm: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_BYTE4N
+        case shader.VertexFormat.U16x2Norm: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_USHORT2N
+        case shader.VertexFormat.U16x4Norm: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_USHORT4N
+        case shader.VertexFormat.F16x2: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_HALF2
+        case shader.VertexFormat.F16x4: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_HALF4
+        else: return sokol_gfx.sg_vertex_format.SG_VERTEXFORMAT_INVALID
+
+// The vertex layout of the shader's streams into a pipeline: one buffer a stream, in order.
+void vertex_layout(^sokol_gfx.sg_pipeline_desc pd, Handle h):
+    i64 n = held(h, "vertex_layout")
+    ^const shader.Bundle b = &g_slots[n].bundle
+    for i in 0..<#len(b.buffers):
+        pd.layout.buffers[i].stride = i32(b.buffers[i].stride)
+        pd.layout.buffers[i].step_func = sokol_gfx.sg_vertex_step.SG_VERTEXSTEP_PER_INSTANCE if b.buffers[i].per_instance else sokol_gfx.sg_vertex_step.SG_VERTEXSTEP_PER_VERTEX
+    for a in b.attributes:
+        pd.layout.attrs[a.location].buffer_index = i32(a.buffer)
+        pd.layout.attrs[a.location].offset = i32(a.offset)
+        pd.layout.attrs[a.location].format = vertex_format(a.format)
+
+private [65536]u8 g_packed
+private [65536]u8 g_laid
+
+private bool named(i64 i, []const char8 name, const rawptr value, i64 size):
+    for bl in g_slots[i].bundle.blocks:
+        if bl.name == name: return apply_bytes(&g_slots[i].bundle, bl.slot, value, size)
+    ref []char8 line = #format("sokol_shader.set_uniforms: the shader ", g_slots[i].bundle.shader, " has no uniform `", name, "`; nothing was set") using runtime.enter_temp()
+    defer runtime.close_temp()
+    defer #delete(line)
+    say_once(line[:])
+    return false
+
+// Sets the uniform the shader names `name` from `value`, after its pipeline is applied; false
+// when there is none or `value` is too small.
+bool set_uniforms(Handle h, []const char8 name, const $T value):
+    return named(held(h, "set_uniforms"), name, &value, i64(#size(T)))
+
+// What a handle's shader calls the name, or "": a library's name the shader does not reach says
+// nothing, so a value is set on every shader in a loop; another shader's own name is said.
+private []const char8 spelled(i64 i, []const char8 origin, []const char8 name, []const char8 verb):
+    ^const shader.Bundle b = &g_slots[i].bundle
+    for bl in b.blocks:
+        if shader.is_named(b.shader, origin, name, bl.name): return bl.name
+
+    for t in b.tables:
+        if shader.is_named(b.shader, origin, name, t.name): return t.name
+
+    if shader.is_shared(origin): return ""
+    ref []char8 line = #format("sokol_shader.", verb, ": the shader ", b.shader, " has no `", name, "` of the shader ", origin, "; nothing was set") if origin != b.shader else #format("sokol_shader.", verb, ": the shader ", b.shader, " has no `", name, "`; nothing was set") using runtime.enter_temp()
+    defer runtime.close_temp()
+    defer #delete(line)
+    say_once(line[:])
+    return ""
+
+// `set_uniforms` by a checked name, `Lit.lights`: the value's type is the uniform's.
+bool set(Handle h, shader.Name($V) which, const V value):
+    i64 i = held(h, "set")
+    []const char8 name = spelled(i, which.shader, which.name, "set")
+    if #len(name) == 0: return false
+    return named(i, name, &value, i64(#size(V)))
+
+// Whether the shader has the name: its own, or a library's that it reaches.
+bool has(Handle h, shader.Name($V) which):
+    i64 i = held(h, "has")
+    ^const shader.Bundle b = &g_slots[i].bundle
+    for bl in b.blocks:
+        if shader.is_named(b.shader, which.shader, which.name, bl.name): return true
+    for t in b.tables:
+        if shader.is_named(b.shader, which.shader, which.name, t.name): return true
+    return false
+
+// `set` for an array of `f32` written in place, `[1.0, 2.0, 3.0]`; a variable goes to `set`.
+bool set_vec(Handle h, shader.Name([$N]f32) which, []const f32 value):
+    if #len(value) != N:
+        say_once("sokol_shader.set_vec: the value's length is not the uniform's; nothing was set")
+        return false
+    [N]f32 whole
+    for i in 0..<N:
+        whole[i] = value[i]
+    return set(h, which, whole)
+
+private bool apply_bytes(^const shader.Bundle b, u32 slot, const rawptr value, i64 size):
+    []const u8 from = (^const u8)(value)[0..<size]
+    i64 laid = shader.lay(b.moves, slot, from, g_laid[:])
+    if laid < 0: return false
+    if laid > 0:
+        from = g_laid[0..<laid]
+        size = laid
+    i64 at = 0
+    i64 block = -1
+    for i in 0..<#len(b.uniforms):
+        shader.Uniform u = b.uniforms[i]
+        if u.slot != slot: continue
+        i64 k = block_of(b.uniforms, i)
+        if k != block:
+            if block >= 0: send(block, at)
+            block = k
+            at = 0
+        i64 one = element(u.kind)
+        i64 step = 64 if u.kind == shader.UniformType.Mat4 else 16
+        for j in 0..<i64(u.count):
+            i64 src = i64(u.offset) + j * step
+            // A packed uniform ends on a multiple of 16: what lies past the value is 0.
+            if src + one > (size + 15) / 16 * 16: return false
+            for c in 0..<one:
+                g_packed[at] = from[src + c] if src + c < size else 0
+                at += 1
+    if block >= 0: send(block, at)
+    return true
+
+private void send(i64 block, i64 size):
+    sokol_gfx.sg_range r
+    r.ptr = rawptr(&g_packed[0])
+    r.size = #c.size_t(size)
+    sokol_gfx.sg_apply_uniforms(i32(block), &r)

@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11.2 -->
+<!-- dadoc 1.0.0-rc.12 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:syntax
 
@@ -6,7 +6,7 @@ Items and declarations: types, signatures, attributes, channels, script classes.
 
 ## Declarations
 
-746 declarations, 453 public.
+764 declarations, 468 public.
 
 * `u32 package_decl(^Parser p)`
 * `u32 import_decl(^Parser p)`
@@ -58,6 +58,7 @@ Items and declarations: types, signatures, attributes, channels, script classes.
 * `u32 member_list(^Parser p, bool fgn, bool methods)` — An indented member list; with `methods`, its methods are pushed after the list.
 * `u32 member_line_promised(^Parser p, bool fgn, bool methods)`
 * `bool listed_promise_refused(^Parser p)`
+* `void requires_marks(^Parser p)` — `@requires`, `@no_emulation` and `@emulate` after the package line (R10.8 to R10.11).
 * `u32 member_line(^Parser p, bool fgn)`
 * `bool nested_declaration_refused(^Parser p)`
 * `void method_misplaced(^Parser p, u32 m)`
@@ -205,7 +206,7 @@ Items and declarations: types, signatures, attributes, channels, script classes.
 * `const u32 BAD = 0xFFFFFFFE`
 * `` const [12][]const char8 LAYOUT_WORDS = ("end of line", "an indented block", "the end of an indented block", "end of file", "an identifier", "a `#` compiler definition", "an integer literal", "a float literal", "a string literal", "a character literal", "", "") ``
 * `[]const char8 describe_tag(u8 t, ^ref []char8 out)`
-* `Ast parse([]const char8 src, ^Tokens t, bool dados = false)`
+* `Ast parse([]const char8 src, ^Tokens t, bool dados = false, bool stages = false)`
 * `bool test_header([]const char8 src)` — dado_span's test_header: the first line is `@test`, optionally a status.
 * `[]const char8 trim([]const char8 s)`
 * `u32 block(^Parser p)`
@@ -448,6 +449,20 @@ Items and declarations: types, signatures, attributes, channels, script classes.
 * `const u32 VIS_PACKAGE = 2`
 * `const u32 VIS_FILE = 3`
 * `const u32 VIS_EXPORT = 4`
+* `const u8 KIND_DADO = 0` — What a source file is, by its name: the one place a suffix is read.
+* `const u8 KIND_DADOS = 1`
+* `const u8 KIND_DADOGL = 2`
+* `u8 file_kind([]const char8 path)`
+* `const u8 MK_VERTEX = 1` — A stage `@` word on a declaration or member, parsed only in a file that has them.
+* `const u8 MK_INSTANCE = 2`
+* `const u8 MK_COMPUTE = 3`
+* `const u8 MK_POSITION = 4`
+* `const u8 MK_FLAT = 5`
+* `const u8 MK_REQUIRES = 6`
+* `const u8 MK_NO_EMULATION = 7`
+* `const u8 MK_EMULATE = 8`
+* `const u8 MK_DEPTH = 9`
+* `type AtMark`
 * `type Ast`
 * `void Ast.free(^self)`
 * `i64 Ast.count(^self)`

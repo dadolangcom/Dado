@@ -14,6 +14,8 @@ private type Keep:
     // The outside places met, one bit each: the root and the steps, whatever the index.
     ref []u64 paths
     bool bad
+    // Provenance is only clean (0: made here, or moved from behind a `^` parameter) or not.
+    bool thru
 
 private bool of_kp_deep(^Full c, u32 ty, i64 depth):
     u32 r = of_core(c, ty)
@@ -54,6 +56,7 @@ private bool of_kp_outside(^Full c, u32 x):
 
 private u64 of_kp_bit(^Full c, ^Keep k, u32 x):
     ^ir.Fn f = c.f
+    if k.thru: return 0 if of_kp_behind(c, k, x) else KP_ELSE
     u64 h = u64(f.root[x])
     for j in f.plo[x]..<f.phi[x]:
         u64 step = (u64(f.step[j]) + 1) << 32
@@ -64,6 +67,46 @@ private u64 of_kp_bit(^Full c, ^Keep k, u32 x):
     if #len(k.paths) >= 63: return KP_ELSE
     k.paths = #append(k.paths, h)
     return u64(1) << u64(#len(k.paths) - 1)
+
+// Whether place `x` is a `^` parameter's pointee, or a field of it, that it may move from.
+private bool of_kp_behind(^Full c, ^Keep k, u32 x):
+    ^ir.Fn f = c.f
+    u32 r = f.root[x]
+    if (r & ir.ROOT_GLOBAL) != 0 || r >= f.params || k.defs[r] != 1 || !of_kp_from(c, f.slot_ty[r]): return false
+    if f.plo[x] == f.phi[x] || f.step[f.plo[x]] != ir.ST_DEREF: return false
+    for j in f.plo[x] + 1..<f.phi[x]:
+        if f.step[j] != ir.ST_FIELD: return false
+    return true
+
+// Whether a parameter of type `ty` is a pointer that an owner may be moved out through.
+private bool of_kp_from(^Full c, u32 ty):
+    u32 r = of_core(c, ty)
+    return r != ir.NONE && c.o.w.t.tag[r] == types.T_PTR && !lo_const(c.o.w, c.o.w.t.a[r]) && of_holds(c, c.o.w.t.a[r])
+
+// Whether argument `k` of call `i` is one its callee may move an owner out through.
+private bool of_passes_from(^Full c, u32 i, i64 k, u32 x):
+    return of_kp_from(c, of_param_type(c, i, k, x))
+
+// Where the answer of call `i` to a passing body may come from: what its pointers lead to.
+private u64 of_kp_passed(^Full c, ^Keep k, u32 i):
+    ^ir.Fn f = c.f
+    []u32 xs = ir.args(f, i)
+    u64 v = 0
+    for j in 0..<#len(xs):
+        u32 x = xs[j]
+        if x == ir.NONE || ir.is_const(x) || !of_passes_from(c, i, j, x): continue
+        u32 ad = of_addr(c, i, x)
+        if ad != ir.NONE:
+            v |= of_kp_of(c, k, f.a[ad])
+            continue
+        // A pointer this body was handed, or a temporary copy of one.
+        for _ in 0..<4:
+            if !of_temp(f, x): break
+            u32 d = of_def(f, i, x)
+            if d == ir.NONE || f.op[d] != ir.O_SET || ir.is_const(f.a[d]): break
+            x = f.a[d]
+        if !of_bare(f, x) || f.root[x] >= f.params || k.defs[f.root[x]] != 1 || !of_kp_from(c, f.slot_ty[f.root[x]]): v |= KP_ELSE
+    return v
 
 // Where the value of operand `x` may come from; a block made here comes from nowhere.
 private u64 of_kp_of(^Full c, ^Keep k, u32 x):
@@ -141,7 +184,9 @@ private void of_kp_op(^Full c, ^Keep k, u32 i):
         of_kp_call(c, k, i)
         if d == ir.NONE: return
         u32 g = callee_fn(c.o, f, i) if op == ir.O_CALL else ir.NONE
-        of_kp_store(c, k, d, 0 if g != ir.NONE && c.o.fdone[g] && c.o.ffresh[g] else KP_ELSE)
+        u64 got = 0 if g != ir.NONE && c.o.fdone[g] && c.o.ffresh[g] else KP_ELSE
+        if k.thru && g != ir.NONE && c.o.fdone[g] && c.o.fpass[g]: got = of_kp_passed(c, k, i)
+        of_kp_store(c, k, d, got)
         return
     if d == ir.NONE || ir.is_const(d) || op != ir.O_SET && op != ir.O_CONV && op != ir.O_MAKE && op != ir.O_VIEW && op != ir.O_ADDR && op != ir.O_UN && op != ir.O_BIN: return
     u32 a = f.a[i]
@@ -159,12 +204,26 @@ private void of_kp_op(^Full c, ^Keep k, u32 i):
 // blocks of the allocator in force where it began.
 private bool of_keeps(^Full c):
     ^ir.Fn f = c.f
-    bool wants = false
     for sl in 0..<f.params:
         u32 r = of_core(c, f.slot_ty[sl])
-        if r != ir.NONE && c.o.w.t.tag[r] == types.T_PTR && of_kp_writes(c, f.slot_ty[sl], 0): wants = true
-    if !wants: return false
+        if r != ir.NONE && c.o.w.t.tag[r] == types.T_PTR && of_kp_writes(c, f.slot_ty[sl], 0): return of_kp_run(c, false)
+    return false
+
+// Whether body `c.f` keeps, and answers only blocks of the allocator in force or what a place
+// behind one of its `^` parameters held.
+private bool of_passes(^Full c):
+    ^ir.Fn f = c.f
+    for i in 0..<ir.count(f):
+        u32 a = f.a[i]
+        // A parameter whose address is taken may be pointed elsewhere.
+        if f.op[i] == ir.O_ADDR && of_bare(f, a) && f.root[a] < f.params: return false
+    return of_kp_run(c, false) && of_kp_run(c, true)
+
+// The body's provenances: false where it does not keep, or with `thru` answers from elsewhere.
+private bool of_kp_run(^Full c, bool thru):
+    ^ir.Fn f = c.f
     Keep k
+    k.thru = thru
     for sl in 0..<#len(f.slot_ty):
         k.prov = #append(k.prov, KP_ELSE if sl < i64(f.params) else 0)
         k.defs = #append(k.defs, 1 if sl < i64(f.params) else 0)
@@ -183,6 +242,9 @@ private bool of_keeps(^Full c):
             if was[sl] != k.prov[sl]: more = true
         #delete(was)
     bool keeps = !k.bad
+    if keeps && thru:
+        for i in 0..<ir.count(f):
+            if f.op[i] == ir.O_RETURN && of_owner_opd(c, f.a[i]) && of_kp_of(c, &k, f.a[i]) != 0: keeps = false
     #delete(k.prov)
     #delete(k.defs)
     #delete(k.paths)

@@ -12,7 +12,8 @@
 //@ script's own enum member is the string of its name — or, when no member
 //@ names it, as its number, so every value of the enum crosses and comes
 //@ back as itself. A value two members name crosses as the one declared
-//@ first. `Dir(5)` makes one of a number and `int(d)` reads one's number;
+//@ first. A field, slot or local of one written without a value holds its
+//@ first member. `Dir(5)` makes one of a number and `int(d)` reads one's number;
 //@ two compare with `==`, one keys a map, and one prints as its member's name
 //@ or its number. It is open, as Dado holds it, so a script's `switch` over
 //@ one needs `else`, as Dado's does. Passing an `int` where the signature
@@ -101,8 +102,18 @@
 //@ held.name()` takes the units as they are, `ref []char32` the code points,
 //@ and `ref []char8`, or a place that names no width — `auto`, an argument
 //@ of `fmt.println` — UTF-8. An answer is never a view: one bound to
-//@ `[]const char16` is a new `ref []char16` lent as it. A field and a
+//@ `[]const char16` is a new `ref []char16` lent as it. A union's member has
+//@ no `ref` to say so, so what a member of an answered union views — text, a
+//@ slice, the text a map's values hold — is a new copy on the ambient
+//@ allocator, and lasts as long as that allocator keeps it: nothing
+//@ `#delete`s a view, so answer such unions under an arena where it matters. A field and a
 //@ script's package function take a `[]const char8` only.
+//@
+//@ An answer that owns memory is bound and then freed: a map, and a tuple's text
+//@ and slices, with `#delete`; what a union's member views, and a `cstring`,
+//@ with the arena or other allocator it was made on. `_ = s.table()` drops one
+//@ unfreed, and `--ownership=closure` does not report that for a map, a tuple
+//@ or a union.
 //@
 //@ **A matrix and a `#soa` array are the arrays they are.** A matrix
 //@ `[R,C]T` is the shape it tags, `[C][R]T` — its columns, each of its rows,

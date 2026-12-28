@@ -1,0 +1,345 @@
+// One script function written again as a Dado one. A method is
+// `(vm, [depth,] self, params…)`, the depth only when the method can fail. This file builds the
+// function and holds the one dispatch over its ops; each family of operations has its own file.
+@ownership(full)
+package scriptlow
+
+import "core:strings"
+import "language:check"
+import "language:index"
+import "language:ir"
+import "language:types"
+
+type Body:
+    ^ir.Fn o         // the script function
+    ir.Fn n          // the one being written
+    u32 fi
+    u32 node
+    u32 vm
+    u32 depth        // ir.NONE when it cannot fail
+    bool visible     // false in the field initialisers, which a trace does not show
+    bool host        // the dispatch from a host verb: it answers a code and is no frame
+    u32 ret          // the lowered type the last `return` read answered
+    bool task        // an `async` function's: what leaves it settles its task
+    u32 pair         // the (answer, code) type a failable scalar function returns
+    ref []u32 map    // old slot to new, or ir.NONE
+    ref []Handler handlers
+    ref []Exit exits     // the jumps that left a guarded block
+    ref []u32 levels     // the new heads of the old ifs, blocks and loops around us
+    ref []u32 walking    // the maps under a walk, innermost last
+    ref []u32 box    // by old slot: the new slot of its cell, or ir.NONE
+    ref []u32 home   // by old slot: the loop whose turns each make a cell
+    ref []Snap snaps // the arguments read early (snapshot.dado)
+    {u32: u32} src   // by lowered operand: the script type it was read as (anys.dado)
+
+    void free(^self):
+        self.n.free()
+        #delete(self.map)
+        #delete(self.handlers)
+        #delete(self.exits)
+        #delete(self.levels)
+        #delete(self.walking)
+        #delete(self.box)
+        #delete(self.home)
+        #delete(self.snaps)
+        #delete(self.src)
+
+// The function written, taken out of `b`.
+ir.Fn take(^Body b):
+    ir.Fn r = b^.n
+    ir.Fn none
+    b^.n = none
+    return r
+
+u32 new_slot(^Body b, u32 ty, u16 flags):
+    return ir.slot(&b^.n, ty, ir.NONE, flags, b^.node)
+
+u32 temp(^Body b, u32 ty):
+    return ir.at(&b^.n, new_slot(b, ty, ir.S_TEMP))
+
+u32 put(^Body b, u8 op, u8 sub, u32 ty, u32 dst, u32 a, u32 bb = ir.NONE, u32 c = ir.NONE):
+    return ir.op(&b^.n, op, sub, ty, b^.node, dst, a, bb, c)
+
+void set(^Body b, u32 dst, u32 src):
+    _ = put(b, ir.O_SET, 0, b^.n.place_ty[dst], dst, src)
+
+u32 int_k(^Lower lw, i64 v):
+    return ir.konst(lw^.w^.k.small(&lw^.w^.t, v))
+
+u32 bool_k(^Lower lw, bool v):
+    return ir.konst(lw^.w^.k.boolean(&lw^.w^.t, v))
+
+// A `[]const char8` constant.
+u32 text_k(^Lower lw, []const char8 s):
+    return ir.konst(lw^.w^.k.text(&lw^.w^.t, s, 4))
+
+u32 cstr_k(^Lower lw, []const char8 s):
+    return ir.konst(lw^.w^.k.make(&lw^.w^.t, types.C_STR, lw^.w^.t.str(s), 1, 0, 0, nil))
+
+// `dst = a sub b` in a new temp.
+u32 bin(^Lower lw, ^Body b, u8 sub, u32 ty, u32 a, u32 c):
+    u32 t = temp(b, ty)
+    _ = put(b, ir.O_BIN, sub, ty, t, a, c)
+    return t
+
+// The name C knows function `i` by: an inner class's `Outer.Inner` has no dot there.
+u32 c_name(^Lower lw, u32 i):
+    []const char8 s = lw^.w^.t.text(lw^.w^.fns[i].name)
+    bool plain = true
+    for c in s:
+        if c == '.' || c == '$': plain = false
+    if plain: return lw^.w^.fns[i].name
+    ref []char8 t = strings.replace(s, ".", "__")
+    // A generic method's instance, `m$job`.
+    for k in 0..<#len(t):
+        if t[k] == '$': t[k] = '_'
+    u32 r = lw^.w^.t.str(index.keep(#format(t[:], "__g")))
+    #delete(t)
+    return r
+
+// The reference to function `i` of the world.
+u32 ref_to(^Lower lw, ^Body b, u32 i, u8 flags):
+    return ir.fn_ref(&b^.n, lw^.w^.fns[i].pkg, c_name(lw, i), flags)
+
+// A call of the runtime's `name`, answering `ty` (void: nothing).
+u32 call(^Lower lw, ^Body b, []const char8 name, u32 ty, []u32 args):
+    u32 i = shim(lw, name)
+    u32 dst = ir.NONE
+    if ty != u32(types.P_VOID): dst = temp(b, ty)
+    _ = put(b, ir.O_CALL, 0, ty, dst, ref_to(lw, b, i, 0))
+    for a in args:
+        ir.arg(&b^.n, a)
+    return dst
+
+// The return type and parameter types of the runtime's `name`.
+u32 shim_ret(^Lower lw, []const char8 name):
+    u32 i = shim(lw, name)
+    return lw^.w^.t.a[lw^.w^.fns[i].ty]
+
+u32 shim_param(^Lower lw, []const char8 name, i64 k):
+    u32 i = shim(lw, name)
+    return lw^.w^.fns[i].slot_ty[k]
+
+u32 open_if(^Body b, u32 cond):
+    return put(b, ir.O_IF, 0, ir.NONE, ir.NONE, cond)
+
+// The one dispatch over the ops of a script function: a family adds its line here.
+void operation(^Lower lw, ^Body b, u32 i):
+    ^ir.Fn f = b^.o
+    u8 op = f^.op[i]
+    if op == ir.O_BREAK || op == ir.O_CONTINUE: jump(lw, b, i)
+    else if op == ir.O_RETURN: return_op(lw, b, i)
+    else if op == ir.O_RETURN_FAIL: raise(lw, b, f^.sub[i], f^.a[i])
+    else if op == ir.O_SET: set_op(lw, b, i)
+    else if op == ir.O_UN: unary_op(lw, b, i)
+    else if op == ir.O_BIN: binary_op(lw, b, i)
+    else if op == ir.O_CONV && f^.sub[i] >= ir.CV_UNION && f^.sub[i] <= ir.CV_MEMBER: union_op(lw, b, i)
+    else if op == ir.O_CONV: convert_op(lw, b, i)
+    else if op == ir.O_QUIT: unreachable_op(lw, b, i)
+    else if op == ir.O_CALL: script_call(lw, b, i)
+    else if op == ir.O_INTRINSIC: intrinsic(lw, b, i)
+    else if op == ir.O_CALL_INDIRECT: call_value(lw, b, i)
+    else if op == ir.O_MAKE: make_record(lw, b, i)
+    else if op == ir.O_SCOPE_END || op == ir.O_MOVE: pass
+    else:
+        []const char8 what = "an operation of this kind"
+        if op == ir.O_CHECK: what = "an index"
+        refuse(lw, b^.fi, b^.node, what)
+
+// The builtins, by number: a family adds its line here and takes its name out of
+// `intrinsic_name`.
+void intrinsic(^Lower lw, ^Body b, u32 i):
+    u8 sub = b^.o^.sub[i]
+    if sub == check.B_PRINT || sub == check.B_PRINTLN: print(lw, b, ir.args(b^.o, i), sub == check.B_PRINTLN)
+    else if sub == check.B_SNEW: new_object(lw, b, i)
+    else if sub == check.B_SLOC && make_location(lw, b, i): pass
+    else if sub == check.B_SERR && make_error(lw, b, i): pass
+    else if sub == check.B_SPROP && property(lw, b, i): pass
+    else if sub == check.B_SASSERT && make_assert(lw, b, i): pass
+    else if sub == check.B_SENUM_OF || sub == check.B_SENUM_INT: dado_enum(lw, b, i, sub == check.B_SENUM_OF)
+    else if sub == check.B_SAWAIT: await_op(lw, b, i)
+    else if sub == check.B_SANY: any_op(lw, b, i)
+    else if sub == check.B_SARRAY: array_literal(lw, b, i)
+    else if sub == check.B_SMAP: map_literal(lw, b, i)
+    else if sub == check.B_SINDEX: index_read(lw, b, i)
+    else if sub == check.B_SSTORE: index_store(lw, b, i)
+    else if sub == check.B_SSLICE: slice_op(lw, b, i)
+    else if sub == check.B_SMETHOD: value_method(lw, b, i)
+    else if sub == check.B_SDADO: dado_call(lw, b, i)
+    else if sub == check.B_SNARROW: narrow(lw, b, i)
+    else if sub >= check.B_MATH && sub < check.B_MATH + 29: math_op(lw, b, i)
+    else if sub == check.B_SPROP && b^.o^.c[i] == 1: method_value(lw, b, i)
+    else: refuse(lw, b^.fi, b^.node, intrinsic_name(sub))
+
+[]const char8 intrinsic_name(u8 sub):
+    if sub == 140 || sub == 141 || sub == 142: return "a signal"
+    if sub == 154: return "a property of an `Error` or a `Location`, or a bound method"
+    if sub == 156: return "`any`"
+    if sub == 157: return "JavaScript"
+    return index.keep(#format("the builtin number ", sub))
+
+void range(^Lower lw, ^Body b, u32 lo, u32 hi):
+    ^ir.Fn f = b^.o
+    u32 i = lo
+    for i < hi:
+        u8 op = f^.op[i]
+        b^.node = f^.node[i]
+        u32 n = ir.span(f, i)
+        snap_before(lw, b, i)
+        if op == ir.O_IF:
+            u32 cond = read(lw, b, f^.a[i])
+            u32 h = open_if(b, cond)
+            b^.levels = #append(b^.levels, h)
+            range(lw, b, i + 1, i + 1 + f^.b[i])
+            ir.otherwise(&b^.n, h)
+            range(lw, b, i + 1 + f^.b[i], i + 1 + n)
+            #truncate(b^.levels, #len(b^.levels) - 1)
+            ir.close(&b^.n, h)
+        else if op == ir.O_LOOP && f^.sub[i] != 0: walk(lw, b, i, i + 1 + n)
+        else if op == ir.O_BLOCK && f^.sub[i] == 1:
+            if !deferred(f, i): make_lambda(lw, b, i)
+        else if op == ir.O_BLOCK && f^.sub[i] == 3: guarded(lw, b, i)
+        else if op == ir.O_BLOCK && f^.sub[i] == 4: n = tried(lw, b, i) - 1
+        else if op == ir.O_BLOCK || op == ir.O_LOOP:
+            u32 h = put(b, op, 0, ir.NONE, ir.NONE, ir.NONE)
+            if op == ir.O_LOOP: turn_cells(lw, b, i)
+            b^.levels = #append(b^.levels, h)
+            range(lw, b, i + 1, i + 1 + n)
+            #truncate(b^.levels, #len(b^.levels) - 1)
+            ir.close(&b^.n, h)
+        else if i + 1 < hi && joins_int(lw, f, i):
+            join_int(lw, b, i)
+            n = 1
+        else:
+            snap_use(b, i, true)
+            operation(lw, b, i)
+            snap_use(b, i, false)
+        i += 1 + n
+
+// Refuses the blocks and walks of another slice by name, before the slots they make are met.
+void constructs(^Lower lw, u32 fi):
+    ^ir.Fn o = &lw^.w^.fns[fi]
+    for i in 0..<ir.count(o):
+        u8 sub = o^.sub[i]
+        if sub == 0: continue
+        if o^.op[i] == ir.O_LOOP && sub > 2: refuse(lw, fi, o^.node[i], "a walk over slots")
+
+// Script function `fi` as a Dado one.
+ir.Fn function(^Lower lw, u32 fi):
+    ^check.World w = lw^.w
+    ^ir.Fn o = &w^.fns[fi]
+    if lw^.fns[fi].lambda: return lambda_function(lw, fi)
+    constructs(lw, fi)
+    Body b
+    b.pair = ir.NONE
+    defer b.free()
+    b.o = o
+    b.fi = fi
+    b.n.pkg = o^.pkg
+    b.n.name = c_name(lw, fi)
+    b.n.file = o^.file
+    b.n.item = o^.item
+    b.n.dialect = ir.D_DADO
+    bool fails = lw^.fns[fi].fails
+    b.task = lw^.fns[fi].task
+    b.visible = lw^.fns[fi].decl != check.NONE
+    b.node = o^.node[0] if ir.count(o) > 0 else 0
+    ref []u32 params
+    for _ in 0..<#len(o^.slot_ty):
+        b.map = #append(b.map, ir.NONE)
+    b.vm = ir.at(&b.n, new_slot(&b, lw^.vmty, ir.S_PARAM))
+    params = #append(params, lw^.vmty)
+    b.depth = ir.NONE
+    if fails:
+        b.depth = ir.at(&b.n, new_slot(&b, u32(types.P_I32), ir.S_PARAM))
+        params = #append(params, u32(types.P_I32))
+    b.map[0] = new_slot(&b, lw^.rty, ir.S_PARAM)
+    params = #append(params, lw^.rty)
+    for s in 1..<i64(o^.params):
+        u32 t = low_ty(lw, o^.slot_ty[s])
+        if t == ir.NONE:
+            refuse(lw, fi, b.node, index.keep(#format("a parameter of type `", check.shown(w, o^.slot_ty[s]), "`")))
+            t = u32(types.P_INT)
+        b.map[s] = new_slot(&b, t, ir.S_PARAM)
+        params = #append(params, t)
+    b.n.params = u32(#len(params))
+    for s in i64(o^.params)..<#len(o^.slot_ty):
+        u32 t = low_ty(lw, o^.slot_ty[s])
+        // An `await` that answers nothing names a slot of no type.
+        if t == u32(types.P_VOID): continue
+        if t == ir.NONE:
+            // A `defer`'s slot holds the cleanup, which is compiled where it runs.
+            if o^.slot_ty[s] != u32(types.P_RAWPTR): refuse(lw, fi, o^.slot_node[s], index.keep(#format("a local of type `", check.shown(w, o^.slot_ty[s]), "`")))
+            continue
+        b.map[s] = new_slot(&b, t, o^.slot_flags[s] & ir.S_TEMP)
+    u32 ret = u32(types.P_VOID)
+    if lw^.fns[fi].decl != check.NONE && !b.task:
+        ret = low_ty(lw, w^.t.a[o^.ty])
+        if ret == ir.NONE:
+            refuse(lw, fi, b.node, index.keep(#format("a method answering `", check.shown(w, w^.t.a[o^.ty]), "`")))
+            ret = u32(types.P_VOID)
+    if b.task: ret = begin_task(lw, &b, w^.t.a[o^.ty])
+    if fails && paired(ret): b.pair = pair_of(lw, ret)
+    b.n.flags = o^.flags | (ir.H_FAILABLE if fails && b.pair == ir.NONE else 0)
+    if b.pair != ir.NONE: b.n.ty = w^.t.func(b.pair, types.F_NONE, params[:])
+    else: b.n.ty = w^.t.func(ret, types.F_PLAIN if fails else types.F_NONE, params[:])
+    #delete(params)
+
+    if b.task: refuse_any_slots(lw, &b)
+    unset_anys(lw, &b)
+
+    // A method on a cycle of calls checks the depth before anything else.
+    if (fails || b.task) && lw^.cycle[fi]:
+        [2]u32 a = [b.vm, b.depth]
+        u32 deep = call(lw, &b, "slow_deep", u32(types.P_BOOL), a[:])
+        u32 h = open_if(&b, deep)
+        u32 code = call(lw, &b, "slow_overflow", u32(types.P_I32), a[:])
+        leave(lw, &b, code)
+        ir.close(&b.n, h)
+    u32 ci = lw^.fns[fi].cls
+    if lw^.fns[fi].decl != check.NONE && w^.classes[ci].init == lw^.fns[fi].decl && ci in w^.simplicit:
+        u32 p = lw^.classes[ci].parent
+        i64 pi = -1
+        if p != check.NONE: pi = init_fn(lw, p)
+        if pi >= 0:
+            ref []Mark marks
+            if lw^.fns[pi].fails: marks = #append(marks, Mark(0, nil_k(lw)))
+            [1]u32 self = [ir.at(&b.n, b.map[0])]
+            _ = call_script(lw, &b, u32(pi), 1, self[:], marks[:])
+            #delete(marks)
+    open_cells(lw, &b, fi, 0, u32(#len(o^.slot_ty)))
+    snapshots(lw, &b, 0, ir.count(o))
+    range(lw, &b, 0, ir.count(o))
+    // A failable function that falls off its end succeeds.
+    if b.task: task_done(lw, &b, ir.NONE)
+    else if fails && ret == u32(types.P_VOID): _ = put(&b, ir.O_RETURN, 0, ret, ir.NONE, ir.NONE)
+    if !refused_any(lw):
+        u32 bad = ir.verify(&b.n)
+        if bad != ir.NONE: refuse(lw, fi, b.node, index.keep(#format("internal: the lowered function does not verify at op ", bad)))
+    return take(&b)
+
+// Leaves the function with `v`, or with nothing, through whatever cleanups are in force.
+void give_back(^Lower lw, ^Body b, u32 v):
+    u32 ty = b^.ret
+    if leaving(lw, b, v, ty): return
+    if b^.task: task_done(lw, b, v)
+    else if b^.pair != ir.NONE: answer_pair(b, v, int_k(lw, 0))
+    else: _ = put(b, ir.O_RETURN, 0, ty, ir.NONE, v)
+
+void return_op(^Lower lw, ^Body b, u32 i):
+    ^ir.Fn f = b^.o
+    u32 v = typed(lw, b, f^.ty_of[i], read(lw, b, f^.a[i]))
+    // What `return` gives is read as the function's own type; a task's body returns nothing.
+    b^.ret = low_ty(lw, f^.ty_of[i])
+    give_back(lw, b, v)
+
+void set_op(^Lower lw, ^Body b, u32 i):
+    ^ir.Fn f = b^.o
+    if f^.dst[i] == ir.NONE: return
+    u32 x = f^.a[i]
+    u32 ty = f^.place_ty[f^.dst[i]]
+    // A container or a record declared without a value is a constant here: one of its own.
+    if ir.is_const(x) && is_record(lw, ty): write(lw, b, f^.dst[i], const_record(lw, b, x & ~ir.OPD_CONST, ty))
+    else if ir.is_const(x) && is_container(lw, f^.ty_of[i]) && operand_ty(lw, f, x) != lw^.w^.sstr: write(lw, b, f^.dst[i], new_empty(lw, b, f^.ty_of[i]))
+    else if ir.is_const(x) && is_enum(lw, ty): write(lw, b, f^.dst[i], enum_const(lw, b, x))
+    else: write(lw, b, f^.dst[i], typed(lw, b, ty, read(lw, b, x)) if is_any(lw, ty) else read(lw, b, x))

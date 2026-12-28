@@ -1,0 +1,535 @@
+// The lower layer of the script runtime: a heap of reference-counted objects addressed by
+// 32-bit offsets, a two-generation cycle collector, closure cells and the task queue. It knows
+// no script language.
+//
+// **The handle.** Every function takes `^Heap` first; the package holds no state. A reference
+// is a `u32` offset from `base` (0 is null), so no native address is ever stored in script
+// memory; a deref is `base + offset`, which C reloads after any store it cannot see through.
+//
+// **`base` never changes while the heap lives.** `create` writes it once and only `destroy`,
+// which ends the heap, clears it. Nothing else writes it or takes its address, and code that
+// keeps it in a register relies on that.
+//
+// **Layout.** An object is `rc: u32`, `gc: u32`, then its payload, 8-byte aligned. `gc` holds
+// colour (bits 0-1), buffered (2), acyclic (3), size class (4-9), birth epoch (10-15) and type
+// (16-31).
+// `retain` and `release` (rc.dado) are the only counting a program writes. **A move is not free:**
+// a program that stores a reference it held into an object, and so drops both the `retain` and
+// the `release`, calls `moved` on it, or a cycle entered only that way is never found. A store
+// into another local or a return needs nothing.
+//
+// Blocks up to 64 KiB come from size-class free lists; larger ones are page spans, coalesced
+// when freed. Small blocks are never given back to the span list.
+//
+// One heap belongs to one thread.
+@ownership(full)
+package heap
+
+import "core:mem"
+
+foreign "string.h":
+    @macro rawptr memcpy(rawptr dst, rawptr src, #c.size_t n)
+    @macro rawptr memmove(rawptr dst, rawptr src, #c.size_t n)
+    @macro rawptr memset(rawptr dst, #c.int byte, #c.size_t n)
+
+// ASan's poisoning where the build has ASan, else nothing; zig ships no sanitizer header.
+private @c_body("""
+    #if defined(__SANITIZE_ADDRESS__)
+    #define DADO_HEAP_ASAN 1
+    #elif defined(__has_feature)
+    #if __has_feature(address_sanitizer)
+    #define DADO_HEAP_ASAN 1
+    #endif
+    #endif
+    #ifdef DADO_HEAP_ASAN
+    void __asan_poison_memory_region(void const volatile *, size_t);
+    void __asan_unpoison_memory_region(void const volatile *, size_t);
+    #define ASAN_POISON_MEMORY_REGION(a, n) __asan_poison_memory_region((a), (n))
+    #define ASAN_UNPOISON_MEMORY_REGION(a, n) __asan_unpoison_memory_region((a), (n))
+    #else
+    #define ASAN_POISON_MEMORY_REGION(a, n) ((void)(a), (void)(n))
+    #define ASAN_UNPOISON_MEMORY_REGION(a, n) ((void)(a), (void)(n))
+    #endif
+    """) i32 g_asan_declared = 0
+
+foreign "stddef.h":
+    @macro void ASAN_POISON_MEMORY_REGION(rawptr at, #c.size_t n)
+    @macro void ASAN_UNPOISON_MEMORY_REGION(rawptr at, #c.size_t n)
+
+// Every block on its own, between poisoned gaps and never reused: the address sanitizer sees
+// each use after free and overrun. `-D heap.SEPARATE=true`.
+@const bool SEPARATE = false
+// Collect at almost every allocation. `-D heap.STRESS=true`.
+@const bool STRESS = false
+
+const i32 MEMORY = 1
+// More object types than a header can name.
+const i32 TYPES = 6
+
+const u32 HEADER = 8
+private const u32 PAGE = 4096
+private const u32 GAP = 16
+const u32 SMALL_MAX = 65536
+private const u32 LARGE = 63
+// What one object costs the collector's budget beyond its bytes.
+private const i64 WEIGHT = TRIGGER_BYTES / TRIGGER
+
+type Head:
+    u32 rc
+    u32 gc
+
+const u32 COLOR = 3
+const u32 BUFFERED = 4
+const u32 CLASS_SHIFT = 4
+const u32 CLASS_MASK = 63
+const u32 EPOCH_SHIFT = 10
+const u32 EPOCH_MASK = 63
+const u32 TYPE_SHIFT = 16
+const u32 TYPE_MAX = 65535
+
+// How a type's references are found.
+const u32 LEAF = 0
+const u32 SLOTS = 1
+const u32 CUSTOM = 2
+
+// A SLOTS offset with this bit is of an 8-byte `any` word, a reference only when tagged as one.
+const u32 ANY_SLOT = 0x80000000
+
+// One object type. A SLOTS type's references are at the `nslots` payload byte offsets from
+// `offsets[first]`. `trace` hands each child to `child`; `dispose` frees the raw blocks the object owns and nothing else. An
+// `acyclic` type holds only references to acyclic types.
+type TypeInfo:
+    u32 kind
+    bool acyclic
+    u32 first
+    u32 nslots
+    void(^Heap, u32) trace
+    void(^Heap, u32) dispose
+    i64 live             // its objects now alive, kept by the heap
+
+type Span: (u32 off, u32 size)
+
+// A growable stack of references in host memory, not counted against the heap's limit.
+type Stack:
+    ref []u32 a
+    i64 n
+
+type Stats:
+    i64 live
+    i64 bytes
+    i64 peak_bytes
+    i64 allocs
+    i64 minors
+    i64 majors
+    i64 cycle_freed
+    i64 total_bytes      // every block ever handed out
+    i64 pause_ns         // in collections, and the longest of them: only with a `clock`
+    i64 longest_ns
+
+type Heap:
+    rawptr base
+    u64 limit
+    u64 top
+    [47]u32 bins
+    ref []Span spans
+    ref []TypeInfo types
+    ref []u32 offsets
+    // The collector. `stamp` is `epoch` where a header keeps it; `budget` is what may still be
+    // allocated before the next collection.
+    u32 epoch
+    u32 stamp
+    i64 budget
+    i64 last_allocs
+    i64 since_major
+    i64 major_next
+    bool collecting
+    bool collector_off
+    Stack roots
+    Stack elders
+    Stack work
+    Stack black
+    Stack visited
+    Stack kept
+    Stack kids
+    Stack dead
+    bool dropping
+    // A verify in progress (verify.dado): a word of flags per 16 bytes of the region, else nil,
+    // and the freed objects it holds back from reuse.
+    rawptr side
+    Stack parked
+    // The task queue: a ring in host memory, and the resume functions by number.
+    ref []u32 queue
+    i64 head
+    i64 queued
+    ref []void(^Heap, u32) resumes
+    // Roots, per-heap words and host scratch for the layer above, which keeps what they
+    // reference counted.
+    [8]u32 user
+    // What was last thrown, the layer above's to fill and count.
+    // Injected allocation failures, for tests: see `inject`.
+    i64 fail_in
+    bool fail_stays
+    u64 held
+    i32 held_kind
+    i32 held_code
+    Stack scratch
+    // A buffer the layer above builds text in, kept so that its pages are touched once.
+    ref []u16 text
+    u64 seed
+    Stats stats
+    // Nanoseconds from a fixed point, for measuring alone: the collector never acts on time.
+    i64() clock
+    // The calls in progress and the sites of the last raise (calls.dado).
+    u32 depth
+    // Nonzero once the host asks the program to stop; compiled loops and calls read it.
+    u32 stop
+    u32 nraised
+    [TRACE]u32 raised
+    [DEPTH_MAX]u32 site
+
+^Head header(^Heap h, u32 o):
+    return ^Head(h^.base + o)
+
+u32 type_of(^Heap h, u32 o):
+    return header(h, o)^.gc >> TYPE_SHIFT
+
+// The payload's address. It is valid until `o` is freed: blocks never move.
+rawptr body(^Heap h, u32 o):
+    return h^.base + o + HEADER
+
+u32 load32(^Heap h, u32 at):
+    return ^u32(h^.base + at)^
+
+void store32(^Heap h, u32 at, u32 v):
+    ^u32(h^.base + at)^ = v
+
+// Makes `h` a heap of at most `limit` bytes (rounded to pages, below 4 GB). The first page is
+// never allocated, so offset 0 names nothing. `destroy` gives everything back.
+!void create(^Heap h, u64 limit):
+    #assert(h^.base == nil, "heap: create on a heap that lives; destroy it first")
+    u64 want = (limit + u64(PAGE) - 1) & ~u64(PAGE - 1)
+    if want < u64(PAGE) * 2 || want > 0xfffff000:
+        fail MEMORY
+    rawptr base = region_new(want)
+    if base == nil:
+        fail MEMORY
+    h^.base = base
+    h^.limit = want
+    h^.top = u64(PAGE)
+    h^.epoch = 1
+    h^.stamp = 1 << EPOCH_SHIFT
+    h^.major_next = MAJOR_FLOOR
+    h^.budget = 0 if STRESS else TRIGGER * WEIGHT
+    // Type 0 is nobody's, so a freed or zeroed header is caught.
+    TypeInfo none
+    h^.types = #append(h^.types, none)
+    try register_own(h)
+
+// Ends the heap, whatever is still in it, and leaves `h` zero.
+void destroy(^Heap h):
+    if h^.base != nil:
+        if SEPARATE:
+            ASAN_UNPOISON_MEMORY_REGION(h^.base, #c.size_t(h^.limit))
+        region_free(h^.base, h^.limit)
+    #delete(h^.spans)
+    #delete(h^.types)
+    #delete(h^.offsets)
+    #delete(h^.queue)
+    #delete(h^.resumes)
+    #delete(h^.roots.a)
+    #delete(h^.elders.a)
+    #delete(h^.work.a)
+    #delete(h^.black.a)
+    #delete(h^.visited.a)
+    #delete(h^.kept.a)
+    #delete(h^.kids.a)
+    #delete(h^.dead.a)
+    #delete(h^.parked.a)
+    if h^.side != nil:
+        region_free(h^.side, h^.limit >> 2)
+    #delete(h^.scratch.a)
+    #delete(h^.text)
+    Heap none
+    h^ = none
+
+// Adds a type and answers its number, 1 up to 65535, in the order of the calls.
+!u32 register(^Heap h, TypeInfo t):
+    u32 id = u32(#len(h^.types))
+    if id > TYPE_MAX:
+        fail TYPES
+    h^.types = #append(h^.types, t)
+    return id
+
+// A type whose references are `u32` words at the payload offsets `at`.
+!u32 register_slots(^Heap h, bool acyclic, []const u32 at):
+    TypeInfo t
+    t.kind = SLOTS
+    t.acyclic = acyclic
+    t.first = u32(#len(h^.offsets))
+    t.nslots = u32(#len(at))
+    for o in at:
+        h^.offsets = #append(h^.offsets, o)
+    try u32 id = register(h, t)
+    return id
+
+// Fails when a host buffer of `bytes` would be larger than the whole heap may be: text built
+// outside the region is held to the same limit.
+!void within(^Heap h, i64 bytes):
+    if u64(bytes) > h^.limit:
+        fail MEMORY
+
+void push(^Stack s, u32 o):
+    if s^.n < #len(s^.a):
+        s^.a[s^.n] = o
+    else:
+        push_new(s, o)
+    s^.n += 1
+
+private @symbol(noinline) void push_new(^Stack s, u32 o):
+    s^.a = #append(s^.a, o)
+
+u32 pop(^Stack s):
+    s^.n -= 1
+    return s^.a[s^.n]
+
+// ── blocks ──────────────────────────────────────────────────────────────
+
+// The size class of a block of `n` bytes, header included, up to SMALL_MAX. A compiler's
+// constant: C folds it.
+u32 class_of(u32 n):
+    if n <= 64:
+        if n <= 16:
+            return 0
+        return ((n + 7) >> 3) - 2
+    u32 k = 31 - u32(#clz(n - 1))
+    return 7 + (k - 6) * 4 + ((n - 1 - (u32(1) << k)) >> (k - 2))
+
+u32 class_size(u32 c):
+    if c < 7:
+        return (c + 2) * 8
+    u32 k = 6 + (c - 7) / 4
+    return (u32(1) << k) + ((c - 7) % 4 + 1) * (u32(1) << (k - 2))
+
+// The bytes a block asked for with `n` really holds.
+u32 good_size(u32 n):
+    if n <= SMALL_MAX:
+        return class_size(class_of(n))
+    return (n + PAGE - 1) & ~(PAGE - 1)
+
+private u32 bump(^Heap h, u32 size):
+    if u64(size) > h^.limit - h^.top:
+        return 0
+    u32 off = u32(h^.top)
+    h^.top += u64(size)
+    if i64(h^.top) - i64(PAGE) > h^.stats.peak_bytes:
+        h^.stats.peak_bytes = i64(h^.top) - i64(PAGE)
+    return off
+
+private u32 take_span(^Heap h, u32 size):
+    for i in 0..<#len(h^.spans):
+        Span s = h^.spans[i]
+        if s.size >= size:
+            if s.size == size:
+                drop_span(h, i)
+            else:
+                h^.spans[i] = (s.off + size, s.size - size)
+            return s.off
+    return bump(h, size)
+
+private void drop_span(^Heap h, i64 i):
+    i64 n = #len(h^.spans)
+    for j in i..<n - 1:
+        h^.spans[j] = h^.spans[j + 1]
+    #truncate(h^.spans, n - 1)
+
+// Spans are kept sorted by offset and merged, and one that ends at `top` lowers it.
+private void give_span(^Heap h, u32 off, u32 size):
+    i64 lo = 0
+    i64 hi = #len(h^.spans)
+    for lo < hi:
+        i64 mid = (lo + hi) / 2
+        if h^.spans[mid].off < off:
+            lo = mid + 1
+        else:
+            hi = mid
+    u32 at = off
+    u32 len = size
+    if lo < #len(h^.spans) && at + len == h^.spans[lo].off:
+        len += h^.spans[lo].size
+        drop_span(h, lo)
+    if lo > 0 && h^.spans[lo - 1].off + h^.spans[lo - 1].size == at:
+        lo -= 1
+        at = h^.spans[lo].off
+        len += h^.spans[lo].size
+        drop_span(h, lo)
+    if u64(at) + u64(len) == h^.top:
+        h^.top = u64(at)
+        return
+    h^.spans = #append(h^.spans, (at, len))
+    for j in 0..<#len(h^.spans) - 1 - lo:
+        i64 k = #len(h^.spans) - 1 - j
+        h^.spans[k] = h^.spans[k - 1]
+    h^.spans[lo] = (at, len)
+
+// A block of `good_size(n)` bytes, or 0 when the limit does not allow it.
+private u32 block(^Heap h, u32 n):
+    u32 size = good_size(n)
+    u32 off = 0
+    if SEPARATE:
+        off = bump(h, size + GAP)
+        if off != 0:
+            ASAN_POISON_MEMORY_REGION(h^.base + off, #c.size_t(GAP))
+            off += GAP
+            ASAN_UNPOISON_MEMORY_REGION(h^.base + off, #c.size_t(size))
+    else if size <= SMALL_MAX:
+        u32 c = class_of(size)
+        off = h^.bins[c]
+        if off != 0:
+            h^.bins[c] = load32(h, off)
+        else:
+            off = bump(h, size)
+    else:
+        off = take_span(h, size)
+    if off != 0:
+        h^.stats.bytes += i64(size)
+        h^.stats.total_bytes += i64(size)
+        h^.budget -= i64(size)
+    return off
+
+private void unblock(^Heap h, u32 off, u32 n):
+    u32 size = good_size(n)
+    h^.stats.bytes -= i64(size)
+    if SEPARATE:
+        ASAN_POISON_MEMORY_REGION(h^.base + off, #c.size_t(size))
+    else if size <= SMALL_MAX:
+        u32 c = class_of(size)
+        store32(h, off, h^.bins[c])
+        h^.bins[c] = off
+    else:
+        give_span(h, off, size)
+
+// Bytes with no header, which the caller frees with the same `n`. Uninitialised. A full heap
+// is collected once before this fails.
+!u32 raw_alloc(^Heap h, u32 n):
+    if h^.fail_in != 0:
+        try injected(h)
+    if n > 0x7fff0000:
+        fail MEMORY
+    u32 off = block(h, n)
+    if off == 0:
+        if !h^.collecting && !h^.dropping:
+            collect(h, true)
+            off = block(h, n)
+        if off == 0:
+            fail MEMORY
+    return off
+
+// For tests: the `k`th allocation from now fails MEMORY, and with `stays` every later one too.
+// 0 turns it off. An `alloc_class` that finds a free block is not counted.
+void inject(^Heap h, i64 k, bool stays):
+    h^.fail_in = k
+    h^.fail_stays = stays
+
+private !void injected(^Heap h):
+    if h^.fail_in > 1:
+        h^.fail_in -= 1
+        return
+    if !h^.fail_stays:
+        h^.fail_in = 0
+    fail MEMORY
+
+void raw_free(^Heap h, u32 off, u32 n):
+    if off != 0:
+        unblock(h, off, n)
+
+// The type and colour bits of a new object of type `t`. A compiler knows both.
+u32 tag_of(^Heap h, u32 t):
+    return tag_for(t, h^.types[t].acyclic)
+
+// The same from what the type was registered with, so that it folds to a constant.
+u32 tag_for(u32 t, bool acyclic):
+    return (t << TYPE_SHIFT) | (GREEN if acyclic else 0)
+
+private void init_object(^Heap h, u32 o, u32 cls, u32 tag, u32 zeroed):
+    ^Head hd = header(h, o)
+    hd^.rc = 1
+    hd^.gc = h^.stamp | tag | (cls << CLASS_SHIFT)
+    _ = memset(h^.base + o + HEADER, 0, #c.size_t(zeroed))
+    h^.stats.live += 1
+    h^.stats.allocs += 1
+    h^.types[tag >> TYPE_SHIFT].live += 1
+
+// The inline path of allocation, for a size class and tag the caller has as constants: pop a
+// free block, else call out. The object is zeroed and holds one reference, the caller's.
+!u32 alloc_class(^Heap h, u32 cls, u32 tag):
+    u32 size = class_size(cls)
+    u32 o = h^.bins[cls]
+    i64 left = h^.budget - i64(size) - WEIGHT
+    if o == 0 || left <= 0:
+        try u32 made = alloc_slow(h, cls, tag)
+        return made
+    h^.budget = left
+    h^.bins[cls] = load32(h, o)
+    h^.stats.bytes += i64(size)
+    h^.stats.total_bytes += i64(size)
+    init_object(h, o, cls, tag, size - HEADER)
+    return o
+
+// This is the collector's safe point: every object must be consistent when it is called.
+private void safe_point(^Heap h):
+    h^.budget -= WEIGHT
+    if h^.budget <= 0:
+        maybe_collect(h)
+
+private @symbol(noinline) !u32 alloc_slow(^Heap h, u32 cls, u32 tag):
+    safe_point(h)
+    u32 size = class_size(cls)
+    try u32 o = raw_alloc(h, size)
+    init_object(h, o, cls, tag, size - HEADER)
+    return o
+
+// An object of type `t` with `payload` bytes of which the first `zeroed` are cleared, holding
+// one reference. A safe point. The caller fills the rest before the next allocation.
+!u32 alloc_partial(^Heap h, u32 t, u32 payload, u32 zeroed):
+    safe_point(h)
+    if payload > 0x7ffe0000:
+        fail MEMORY
+    u32 n = payload + HEADER
+    bool large = n > SMALL_MAX
+    u32 cls = LARGE if large else class_of(n)
+    // A large object keeps its size in the 8 bytes before it.
+    u32 extra = 8 if large else 0
+    try u32 o = raw_alloc(h, n + extra)
+    if large:
+        store32(h, o, good_size(n + extra))
+        o += 8
+    init_object(h, o, cls, tag_of(h, t), zeroed)
+    return o
+
+// An object of type `t` with `payload` zeroed bytes. A safe point.
+!u32 alloc(^Heap h, u32 t, u32 payload):
+    try u32 o = alloc_partial(h, t, payload, payload)
+    return o
+
+// The payload bytes `o` can hold.
+u32 capacity(^Heap h, u32 o):
+    u32 sc = (header(h, o)^.gc >> CLASS_SHIFT) & CLASS_MASK
+    if sc == LARGE:
+        return load32(h, o - 8) - 8 - HEADER
+    return class_size(sc) - HEADER
+
+// Returns the object's own block; its raw blocks are `dispose`'s.
+void free_object(^Heap h, u32 o):
+    if h^.side != nil && held_back(h, o):
+        push(&h^.parked, o)
+        return
+    u32 sc = (header(h, o)^.gc >> CLASS_SHIFT) & CLASS_MASK
+    h^.stats.live -= 1
+    h^.types[header(h, o)^.gc >> TYPE_SHIFT].live -= 1
+    if sc == LARGE:
+        unblock(h, o - 8, load32(h, o - 8))
+    else:
+        unblock(h, o, class_size(sc))
+
+void copy_bytes(^Heap h, u32 to, u32 from, u32 n):
+    _ = memmove(h^.base + to, h^.base + from, #c.size_t(n))

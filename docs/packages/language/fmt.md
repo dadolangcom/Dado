@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11.2 -->
+<!-- dadoc 1.0.0-rc.12 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:fmt
 
@@ -7,7 +7,7 @@ with the trivia beside it.
 
 ## Declarations
 
-199 declarations, 127 public.
+201 declarations, 127 public.
 
 * `void suite_as(^F u, i64 policy, u32 he, u32 b)`
 * `void block(^F u, u32 b)`

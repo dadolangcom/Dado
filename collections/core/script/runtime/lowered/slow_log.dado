@@ -1,0 +1,317 @@
+// The run record: one JSON line when a VM ends, or when the program exits or crashes with one
+// open. Names, places, counts and times only. A log that cannot be written changes nothing.
+@ownership(full)
+package lowered
+
+import "core:fmt"
+import "core:io"
+import "core:os"
+import "core:script/runtime"
+import "core:script/runtime/heap"
+import "core:time"
+
+// The build's log file, "" for none, and the program's name. Set by `dadoc`.
+@const []const char8 SLOW_LOG = ""
+@const []const char8 SLOW_PROGRAM = ""
+// What it was built for, as the record says it.
+@const []const char8 SLOW_OS = ""
+@const []const char8 SLOW_ARCH = ""
+
+private type SlowSigHandler: void(i32)
+
+private foreign hstd "stdio.h":
+    ^io.FILE fopen(cstring path, cstring mode)
+
+private foreign hexit "stdlib.h":
+    i32 atexit(void() f)
+
+// The descriptor of a stream, and a write to it that a signal handler may make.
+when #OS == #WINDOWS:
+    private foreign hfd "stdio.h":
+        i32 _fileno(^io.FILE f)
+
+    private foreign huni "io.h":
+        i32 _write(i32 fd, rawptr from, u32 n)
+
+    private i32 slow_fileno(^io.FILE f):
+        return hfd._fileno(f)
+
+    private void slow_write_fd(i32 fd, rawptr from, i64 n):
+        _ = huni._write(fd, from, u32(n))
+else:
+    private foreign hfd "stdio.h" define "_POSIX_C_SOURCE=200809L":
+        i32 fileno(^io.FILE f)
+
+    private foreign huni "unistd.h" define "_POSIX_C_SOURCE=200809L":
+        i64 write(i32 fd, rawptr from, #c.size_t n)
+
+    private i32 slow_fileno(^io.FILE f):
+        return hfd.fileno(f)
+
+    private void slow_write_fd(i32 fd, rawptr from, i64 n):
+        _ = huni.write(fd, from, #c.size_t(n))
+
+// The signals of C itself, which Windows has too; a bad access on Darwin may be `SIGBUS`.
+private foreign hsig "signal.h":
+    const i32 SIGABRT
+    const i32 SIGSEGV
+    const i32 SIGFPE
+    const i32 SIGILL
+    const SlowSigHandler SIG_DFL
+    SlowSigHandler signal(i32 signum, SlowSigHandler handler)
+    i32 raise(i32 signum)
+
+when #OS == #WINDOWS:
+    private i32 slow_bus():
+        return -1
+else:
+    private foreign hbus "signal.h" define "_POSIX_C_SOURCE=200809L":
+        const i32 SIGBUS
+
+    private i32 slow_bus():
+        return hbus.SIGBUS
+
+// Raises at one place with one code.
+type SlowSeen:
+    i32 code
+    cstring at
+    i64 times
+
+// What one VM counts for its record.
+type SlowCounts:
+    bool on
+    i64 calls        // from the host: constructions and methods
+    i64 born         // unix seconds
+    time.Instant at
+    time.Instant entered
+    i64 weight       // calls the one being timed stands for, 0 for one not timed
+    i64 script_ns    // in scripts, an estimate once calls are sampled
+    i32 deepest      // the deepest recursion
+    i64 uncaught     // failures that reached the host
+    [32]SlowSeen errors
+    i32 nerrors
+    i64 more_errors  // raises at places past the table
+    i32 quit_status  // -1: the VM was not ended by a failure
+    cstring class    // of the host call running, nil between calls
+    cstring method
+    ref [][]const char8 names  // the program's types, from `SLOW_FIRST_CLASS` on: static texts
+    heap.Stats held  // the counts as the VM's end found them
+
+// Every call is timed up to here, one in `SLOW_SAMPLE` after.
+private const i64 SLOW_TIMED = 1024
+private const i64 SLOW_SAMPLE = 64
+
+// The log's descriptor, -1 until a VM opens it; the VMs still open; the handlers replaced.
+private i32 slow_fd = -1
+private time.Instant slow_epoch
+// What reading the clock twice itself takes, taken off each timed call.
+private i64 slow_clock_cost
+private [16]^SlowVm slow_open_vms
+private [32]SlowSigHandler slow_before
+
+void slow_log_open(^SlowVm vm):
+    vm^.log.quit_status = -1
+    if !slow_log_file(): return
+    vm^.log.on = true
+    vm^.log.born = time.unix()
+    vm^.log.at = time.instant()
+    vm^.h.clock = slow_clock
+    for i in 0..<16:
+        if slow_open_vms[i] == nil:
+            slow_open_vms[i] = vm
+            break
+
+private i64 slow_clock():
+    return time.as_nanoseconds(time.between(slow_epoch, time.instant()))
+
+void slow_type_name(^SlowVm vm, []const char8 name):
+    vm^.log.names = #append(vm^.log.names, name)
+
+// Opens the log once: `DADO_SCRIPT_LOG` if set ("off": none), else the build's.
+private bool slow_log_file():
+    if slow_fd >= 0: return true
+    ref []char8 named = nil
+    try named = os.get_env("DADO_SCRIPT_LOG") else:
+        named = #make([]char8, 0)
+        named = #append(named, ..SLOW_LOG)
+    defer #delete(named)
+    if #len(named) == 0 || named[:] == "off": return false
+    named = #append(named, '\0')
+    ^io.FILE f = hstd.fopen(cstring(rawptr(&named[0])), "a")
+    if f == nil: return false
+    slow_fd = slow_fileno(f)
+    slow_epoch = time.instant()
+    slow_clock_cost = 1000000
+    for _ in 0..<64:
+        time.Instant a = time.instant()
+        i64 took = time.as_nanoseconds(time.between(a, time.instant()))
+        if took < slow_clock_cost: slow_clock_cost = took
+    _ = hexit.atexit(slow_log_exit)
+    for n in [hsig.SIGABRT, hsig.SIGSEGV, hsig.SIGFPE, hsig.SIGILL, slow_bus()]:
+        if n >= 0 && n < 32: slow_before[n] = hsig.signal(n, slow_log_crash)
+    return true
+
+// A call from the host begins; `slow_log_left` ends it.
+void slow_log_entered(^SlowVm vm, cstring class, cstring method):
+    vm^.log.class = class
+    vm^.log.method = method
+    vm^.log.calls += 1
+    vm^.log.weight = 0
+    if !vm^.log.on: return
+    if vm^.log.calls <= SLOW_TIMED: vm^.log.weight = 1
+    else if vm^.log.calls % SLOW_SAMPLE == 0: vm^.log.weight = SLOW_SAMPLE
+    if vm^.log.weight != 0: vm^.log.entered = time.instant()
+
+void slow_log_left(^SlowVm vm):
+    vm^.log.method = nil
+    slow_log_timed(vm)
+
+private void slow_log_timed(^SlowVm vm):
+    if vm^.log.weight == 0: return
+    i64 took = time.as_nanoseconds(time.between(vm^.log.entered, time.instant())) - slow_clock_cost
+    if took > 0: vm^.log.script_ns += took * vm^.log.weight
+    vm^.log.weight = 0
+
+// A failure raised, caught or not, in the frame at depth `d`.
+void slow_log_raised(^SlowVm vm, i32 d, i32 code, cstring at, bool raising, cstring here):
+    if !vm^.log.on: return
+    cstring place = at
+    if place == nil && raising: place = here
+    if place == nil && d > 0: place = vm^.site[d - 1]
+    for i in 0..<vm^.log.nerrors:
+        if vm^.log.errors[i].code == code && vm^.log.errors[i].at == place:
+            vm^.log.errors[i].times += 1
+            return
+    if vm^.log.nerrors == 32:
+        vm^.log.more_errors += 1
+        return
+    vm^.log.errors[vm^.log.nerrors] = SlowSeen(code, place, 1)
+    vm^.log.nerrors += 1
+
+// The VM is about to give up what it holds.
+void slow_log_held(^SlowVm vm):
+    vm^.log.held = vm^.h.stats
+
+private void slow_put(^fmt.Cursor c, []const char8 s):
+    _ = fmt.put_string(s, fmt.to_bytes(c))
+
+private void slow_put_quoted(^fmt.Cursor c, []const char8 s):
+    slow_put(c, "\"")
+    for i in 0..<#len(s):
+        if s[i] == '"' || s[i] == '\\': slow_put(c, "\\")
+        slow_put(c, " " if u8(s[i]) < 32 else s[i..<i + 1])
+    slow_put(c, "\"")
+
+private void slow_put_field(^fmt.Cursor c, []const char8 name, i64 v):
+    slow_put(c, ",\"")
+    slow_put(c, name)
+    slow_put(c, "\":")
+    _ = fmt.put_signed(v, fmt.to_bytes(c))
+
+private []const char8 slow_type_said(^SlowVm vm, i64 t):
+    if t == i64(runtime.T_STR): return "string"
+    if t == i64(runtime.T_ARR): return "array"
+    if t == i64(runtime.T_MAP): return "map"
+    if t == i64(runtime.T_ERROR): return "Error"
+    i64 k = t - i64(SLOW_FIRST_CLASS)
+    if k >= 0 && k < #len(vm^.log.names): return vm^.log.names[k]
+    return "Error" if t == i64(vm^.err_type) else "other"
+
+// The objects alive by type, as many as the line has room for. The heap keeps the counts.
+private void slow_put_types(^fmt.Cursor c, ^SlowVm vm, []const char8 field):
+    slow_put(c, ",\"")
+    slow_put(c, field)
+    slow_put(c, "\":[")
+    bool some = false
+    for t in 0..<#len(vm^.h.types):
+        []const char8 sofar = fmt.written(c^)
+        if vm^.h.types[t].live <= 0 || #len(sofar) > 7600: continue
+        if some: slow_put(c, ",")
+        some = true
+        slow_put(c, "{\"class\":")
+        slow_put_quoted(c, slow_type_said(vm, t))
+        slow_put_field(c, "n", vm^.h.types[t].live)
+        slow_put(c, "}")
+    slow_put(c, "]")
+
+// Writes the record of `vm` and forgets it. `left` is what counting lost, or -1 where the VM
+// was not ended. It allocates nothing: the crash handler calls it.
+private void slow_log_write(^SlowVm vm, []const char8 end, i64 status, i64 left, heap.Stats st, bool crashed):
+    if !vm^.log.on: return
+    vm^.log.on = false
+    for i in 0..<16:
+        if slow_open_vms[i] == vm: slow_open_vms[i] = nil
+    // A call still running is part of the time.
+    slow_log_timed(vm)
+    [8192]char8 line
+    fmt.Cursor c = fmt.over(line[0..<8191])
+    slow_put(&c, "{\"v\":1,\"kind\":\"run\",\"program\":")
+    slow_put_quoted(&c, SLOW_PROGRAM)
+    slow_put(&c, ",\"end\":")
+    slow_put_quoted(&c, end)
+    slow_put(&c, ",\"os\":\"")
+    slow_put(&c, SLOW_OS)
+    slow_put(&c, "\",\"arch\":\"")
+    slow_put(&c, SLOW_ARCH)
+    slow_put(&c, "\"")
+    slow_put_field(&c, "status", status)
+    slow_put_field(&c, "time", vm^.log.born)
+    slow_put_field(&c, "ms", time.as_milliseconds(time.between(vm^.log.at, time.instant())))
+    slow_put_field(&c, "script_us", vm^.log.script_ns / 1000)
+    slow_put_field(&c, "calls_in", vm^.log.calls)
+    slow_put_field(&c, "uncaught", vm^.log.uncaught)
+    slow_put_field(&c, "deepest", i64(vm^.log.deepest))
+    slow_put_field(&c, "allocs", st.allocs)
+    slow_put_field(&c, "live", st.live)
+    slow_put_field(&c, "left", left)
+    slow_put_field(&c, "bytes", st.bytes)
+    slow_put_field(&c, "peak_bytes", st.peak_bytes)
+    slow_put_field(&c, "minors", st.minors)
+    slow_put_field(&c, "majors", st.majors)
+    slow_put_field(&c, "cycle_freed", st.cycle_freed)
+    slow_put_field(&c, "total_bytes", st.total_bytes)
+    slow_put_field(&c, "pause_us", st.pause_ns / 1000)
+    slow_put_field(&c, "longest_pause_us", st.longest_ns / 1000)
+    slow_put_field(&c, "more_errors", vm^.log.more_errors)
+    slow_put(&c, ",\"errors\":[")
+    for i in 0..<vm^.log.nerrors:
+        if i > 0: slow_put(&c, ",")
+        slow_put(&c, "{\"at\":")
+        slow_put_quoted(&c, slow_cstr(vm^.log.errors[i].at))
+        slow_put_field(&c, "code", i64(vm^.log.errors[i].code))
+        slow_put_field(&c, "n", vm^.log.errors[i].times)
+        slow_put(&c, "}")
+    slow_put(&c, "]")
+    // After a VM's end what is alive was lost by counting.
+    slow_put_types(&c, vm, "left_by_class" if left >= 0 else "live_by_class")
+    // A crash says which host call was running: call sites are written only as a failure passes.
+    if crashed && vm^.log.method != nil:
+        slow_put(&c, ",\"running\":")
+        slow_put_quoted(&c, slow_cstr(vm^.log.class))
+        slow_put(&c, ",\"method\":")
+        slow_put_quoted(&c, slow_cstr(vm^.log.method))
+    slow_put(&c, "}")
+    []const char8 said = fmt.written(c)
+    i64 n = #len(said)
+    line[n] = '\n'
+    slow_write_fd(slow_fd, rawptr(&line[0]), n + 1)
+
+// After the runtime gave up all it held.
+void slow_log_end(^SlowVm vm):
+    bool quitting = vm^.log.quit_status >= 0
+    slow_log_write(vm, "quit" if quitting else "deleted", i64(vm^.log.quit_status) if quitting else 0, vm^.h.stats.live, vm^.log.held, false)
+
+private void slow_log_exit():
+    for i in 0..<16:
+        ^SlowVm vm = slow_open_vms[i]
+        if vm != nil: slow_log_write(vm, "exit", -1, -1, vm^.h.stats, false)
+
+// Records what was open, then lets the signal go on to whoever had it.
+private void slow_log_crash(i32 signum):
+    for i in 0..<16:
+        ^SlowVm vm = slow_open_vms[i]
+        if vm != nil: slow_log_write(vm, "signal", i64(signum), -1, vm^.h.stats, true)
+    SlowSigHandler before = hsig.SIG_DFL
+    if signum >= 0 && signum < 32: before = slow_before[signum]
+    _ = hsig.signal(signum, before)
+    _ = hsig.raise(signum)

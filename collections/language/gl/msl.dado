@@ -1,0 +1,382 @@
+// Only MSL: padded buffer structs, resources as parameters, operator helpers, entry points.
+package gl
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// Whether a resource's type reaches struct `st`, which then sits in buffer memory.
+private bool in_buffer(^Shader s, u32 ty, u32 st):
+    Shape h = shape(s, ty)
+    if h.kind == K_ARR: return in_buffer(s, h.elem, st)
+    if h.kind != K_STRUCT: return false
+    if h.elem == st: return true
+    for m in members(s, h.elem):
+        if in_buffer(s, m, st): return true
+    return false
+
+private void msl_struct(^Shader s, i64 i, ^ref []char8 o):
+    u32 st = s.structs[i]
+    bool shared = false
+    for r in s.res:
+        if r.kind != RES_TEXTURE && r.kind != RES_SAMPLER && in_buffer(s, r.ty, st): shared = true
+    put(o, keep(#format("struct ", s.struct_names[i], " {\n")))
+    u64 at = 0
+    u32 pads = 0
+    []u32 each1 = members(s, st)
+    for k in 0..<#len(each1):
+        u32 m = members(s, st)[k]
+        Shape h = shape(s, m)
+        []const char8 t = type_name(s, m)
+        if shared:
+            u64 want = up(at, gpu_align(s, m))
+            if want > at:
+                put(o, keep(#format("    char dado_pad", pads, "[", want - at, "];\n")))
+                pads += 1
+            at = want + gpu_size(s, m)
+            // `float3` is 16 bytes in MSL; the shared layout gives a `vec3` 12.
+            if h.kind == K_VEC && h.n == 3: t = keep(#format("packed_", t))
+        put(o, keep(#format("    ", t, " ", member_name(s, st, k), ";\n")))
+    if shared:
+        u64 size = up(at, gpu_align(s, st))
+        if size > at: put(o, keep(#format("    char dado_pad", pads, "[", size - at, "];\n")))
+    put(o, "};\n")
+
+private void msl_head(^Shader s, ^ref []char8 o):
+    put(o, "// Metal Shading Language 2.3 or later (`discard_fragment` demotes there), fast math off.\n#include <metal_stdlib>\nusing namespace metal;\n")
+    for i in 0..<#len(s.structs):
+        msl_struct(s, i, o)
+    u32 h = s.helpers
+    msl_wsums(s, o)
+    if (h & H_SMEAR) != 0: put(o, "static uint dado_smear(uint x) {\n    x |= x >> 1u;\n    x |= x >> 2u;\n    x |= x >> 4u;\n    x |= x >> 8u;\n    x |= x >> 16u;\n    return x;\n}\n")
+    if (h & H_F2I) != 0: put(o, "// Saturating, NaN to 0; told from the bits.\nstatic int dado_f2i(float f) {\n    uint bits = as_type<uint>(f);\n    uint size = bits & 0x7fffffffu;\n    if (size > 0x7f800000u) return 0;\n    if (size >= 0x4f000000u) return bits != size ? (-2147483647 - 1) : 2147483647;\n    return int(f);\n}\n")
+    if (h & H_F2U) != 0: put(o, "static uint dado_f2u(float f) {\n    uint bits = as_type<uint>(f);\n    uint size = bits & 0x7fffffffu;\n    if (size > 0x7f800000u || bits != size) return 0u;\n    if (size >= 0x4f800000u) return 0xffffffffu;\n    return uint(f);\n}\n")
+    if (h & H_SHL) != 0: put(o, "static uint dado_shl(uint v, uint n) {\n    if (n >= 32u) return 0u;\n    return v << (n & 31u);\n}\n")
+    if (h & H_SHL_I) != 0: put(o, "static int dado_shl_i(int v, uint n) {\n    return as_type<int>(dado_shl(as_type<uint>(v), n));\n}\n")
+    if (h & H_SHR) != 0: put(o, "static uint dado_shr(uint v, uint n) {\n    if (n >= 32u) return 0u;\n    return v >> (n & 31u);\n}\n")
+    // A zero divisor never reaches these: the body tests it. MIN / -1 is MIN, and its remainder 0.
+    if (h & H_SDIV) != 0: put(o, "static int dado_sdiv(int a, int b) {\n    if (b == 0 || (b == -1 && a == (-2147483647 - 1))) b = 1;\n    return a / b;\n}\n")
+    if (h & H_SREM) != 0: put(o, "static int dado_srem(int a, int b) {\n    return as_type<int>(as_type<uint>(a) - as_type<uint>(b) * as_type<uint>(dado_sdiv(a, b)));\n}\n")
+    msl_wide(s, o)
+
+private void msl_wsums(^Shader s, ^ref []char8 o):
+    bool subs = (PROFILES[s.profile].has & F_SUBGROUPS) != 0
+    for t in 0..<3:
+        if (s.wsum & (u32(1) << u32(t))) == 0: continue
+        []const char8 ty = msl_wsum_scalar(u32(t))
+        []const char8 nm = wsum_name(u32(t))
+        []const char8 who = "uint dado_sgid, uint dado_nsg" if subs else "uint dado_li"
+        put(o, keep(#format("static ", ty, " dado_wsum_", nm, "(", ty, " x, threadgroup ", ty, "* dado_w, ", who, ") {\n")))
+        // A kernel that sums again must not overwrite a slot another thread has yet to read.
+        if (s.wsum_again & (u32(1) << u32(t))) != 0: put(o, "    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+        if subs:
+            put(o, keep(#format("    ", ty, " s = simd_sum(x);\n    if (simd_is_first()) { dado_w[dado_sgid] = s; }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    ", ty, " r = ", zero_of(t), ";\n    for (uint k = 0u; k < dado_nsg; ++k) { r += dado_w[k]; }\n    return r;\n}\n")))
+        else:
+            put(o, keep(#format("    dado_w[dado_li] = x;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint st = 1u; st < ", s.wsum_size, "u; st <<= 1) {\n        if (dado_li % (2u * st) == 0u && dado_li + st < ", s.wsum_size, "u) { dado_w[dado_li] += dado_w[dado_li + st]; }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    return dado_w[0];\n}\n")))
+
+private []const char8 msl_interp(Io v):
+    if v.location == NONE: return " [[position, invariant]]"
+    return keep(#format(" [[user(loc", v.location, ")", ", flat" if v.flat else "", "]]"))
+
+private void msl_entry(^Shader s, ^Stage st, Entry e, ^ref []char8 o):
+    ref []char8 pre
+    ref []char8 call
+    ref []char8 params
+    i64 np = 0
+    i64 nc = 0
+    u64 u = 0
+    try u = s.uses[e.fn] else: return
+    if e.stage == ST_VERTEX:
+        if #len(st.inputs) > 0:
+            put(o, "struct dado_stage_in {\n")
+            for a in st.inputs:
+                put(o, keep(#format("    ", a.type_, " dado_a", a.location, " [[attribute(", a.location, ")]];\n")))
+            put(o, "};\n")
+            put(&params, "dado_stage_in dado_in [[stage_in]]")
+            np += 1
+        put(o, "struct dado_varyings {\n")
+        for v in st.varyings:
+            put(o, keep(#format("    ", v.type_, " ", v.name, msl_interp(v), ";\n")))
+        put(o, "};\n")
+        u32 k = 0
+        for i in 0..<#len(st.stream_ty):
+            u32 ty = st.stream_ty[i]
+            put(&pre, keep(#format("    ", type_name(s, ty), " dado_s", i, " = {};\n")))
+            ref []Field fs
+            _ = fields(s, ty, &fs)
+            for m in 0..<#len(fs):
+                Io a = st.inputs[k]
+                put(&pre, keep(#format("    dado_s", i, a.at, " = dado_in.dado_a", a.location, ";\n")))
+                k += 1
+            #delete(fs)
+            if nc > 0: put(&call, ", ")
+            put(&call, keep(#format("dado_s", i)))
+            nc += 1
+    else if e.stage == ST_FRAGMENT && s.code[e.fn].params == 1:
+        put(&params, "dado_varyings dado_in [[stage_in]]")
+        np += 1
+        put(&pre, keep(#format("    ", type_name(s, st.varyings_ty), " dado_v = {};\n")))
+        for v in st.varyings:
+            put(&pre, keep(#format("    dado_v", v.at, " = dado_in.", v.name, ";\n")))
+        put(&call, "dado_v")
+        nc += 1
+    for r in 0..<#len(s.res):
+        if (u & (u64(1) << u32(r))) == 0: continue
+        if nc > 0: put(&call, ", ")
+        put(&call, ident(s, s.res[r].name))
+        nc += 1
+        if np > 0: put(&params, ", ")
+        put(&params, keep(#format(resource_param(s, r), " [[", "texture" if s.res[r].kind == RES_TEXTURE else "sampler" if s.res[r].kind == RES_SAMPLER else "buffer", "(", msl_slot(s, r), ")]]")))
+        np += 1
+    if (u & (u64(1) << USE_LENS)) != 0:
+        if nc > 0: put(&call, ", ")
+        put(&call, "dado_len")
+        nc += 1
+        if np > 0: put(&params, ", ")
+        put(&params, "constant uint* dado_len [[buffer(15)]]")
+        np += 1
+    if (u & (u64(1) << USE_FAULT)) != 0:
+        if nc > 0: put(&call, ", ")
+        put(&call, "dado_faults")
+        nc += 1
+        if np > 0: put(&params, ", ")
+        put(&params, keep(#format("device atomic_uint* dado_faults [[buffer(", class_count(s, RES_UNIFORM), ")]]")))
+        np += 1
+    for t in 0..<3:
+        if (u & (u64(1) << (USE_WSUM + u32(t)))) == 0: continue
+        put(&pre, keep(#format("    threadgroup ", msl_wsum_scalar(u32(t)), " dado_w_", wsum_name(u32(t)), "[", wsum_slots(s), "];\n")))
+        if nc > 0: put(&call, ", ")
+        put(&call, keep(#format("dado_w_", wsum_name(u32(t)))))
+        nc += 1
+    for w in 0..<11:
+        if (u & stage_bit(u64(w))) == 0: continue
+        []const char8 nm = stage_param(u8(w))
+        if nc > 0: put(&call, ", ")
+        put(&call, nm)
+        nc += 1
+        if w == 2 && s.code[e.fn].params > 0:
+            put(&pre, keep(#format("    float4 ", nm, " = dado_in.", position_name(st), ";\n")))
+            continue
+        const [11][]const char8 A = ("vertex_id", "instance_id", "position", "thread_position_in_grid", "thread_index_in_threadgroup", "threadgroup_position_in_grid", "thread_position_in_threadgroup", "simdgroup_index_in_threadgroup", "simdgroups_per_threadgroup", "", "front_facing")
+        if np > 0: put(&params, ", ")
+        put(&params, keep(#format(stage_type(s, u8(w)), " ", nm, " [[", A[w], "]]")))
+        np += 1
+    []const char8 body = keep(#format(fn_name(s, e.fn), "(", call[:], ")"))
+    if e.stage == ST_VERTEX:
+        put(o, keep(#format("vertex dado_varyings ", e.name, "(", params[:], ") {\n", pre[:])))
+        put(o, keep(#format("    auto dado_r = ", body, ";\n    dado_varyings dado_o = {};\n")))
+        for v in st.varyings:
+            put(o, keep(#format("    dado_o.", v.name, " = dado_r", v.at, ";\n")))
+        put(o, "    return dado_o;\n}\n")
+    else if e.stage == ST_FRAGMENT:
+        if #len(st.outputs) == 0:
+            put(o, keep(#format("fragment ", type_name(s, st.outputs_ty), " ", e.name, "(", params[:], ") {\n", pre[:], "    return ", body, ";\n}\n")))
+        else:
+            put(o, "struct dado_outputs {\n")
+            for v in st.outputs:
+                if v.location == NONE: put(o, keep(#format("    ", v.type_, " ", v.name, " [[depth(any)]];\n")))
+                else: put(o, keep(#format("    ", v.type_, " ", v.name, " [[color(", v.location, ")]];\n")))
+            put(o, keep(#format("};\nfragment dado_outputs ", e.name, "(", params[:], ") {\n", pre[:], "    auto dado_r = ", body, ";\n    dado_outputs dado_o = {};\n")))
+            for v in st.outputs:
+                put(o, keep(#format("    dado_o.", v.name, " = dado_r", v.at, ";\n")))
+            put(o, "    return dado_o;\n}\n")
+    else:
+        put(o, keep(#format("kernel void ", e.name, "(", params[:], ") {\n", pre[:], "    ", body, ";\n}\n")))
+    #delete(pre)
+    #delete(call)
+    #delete(params)
+
+// 64-bit helpers.
+private void msl_wide(^Shader s, ^ref []char8 o):
+    u32 h = s.wide
+    if (h & W_SEXT) != 0:
+        put(o, "static uint2 dado_sext64(int v) {\n    return uint2(as_type<uint>(v), as_type<uint>(v >> 31u));\n}\n")
+    if (h & W_ADD) != 0:
+        put(o, "static uint2 dado_add64(uint2 a, uint2 b) {\n    uint lo = a.x + b.x;\n    return uint2(lo, a.y + b.y + uint(lo < a.x));\n}\n")
+    if (h & W_SUB) != 0:
+        put(o, "static uint2 dado_sub64(uint2 a, uint2 b) {\n    return uint2(a.x - b.x, a.y - b.y - uint(a.x < b.x));\n}\n")
+    if (h & W_MUL) != 0:
+        put(o, "static uint2 dado_mul64(uint2 a, uint2 b) {\n    uint al = a.x & 0xffffu, ah = a.x >> 16u, bl = b.x & 0xffffu, bh = b.x >> 16u;\n    uint ll = al * bl, lh = al * bh, hl = ah * bl;\n    uint mid = (ll >> 16u) + (lh & 0xffffu) + (hl & 0xffffu);\n    uint hi = ah * bh + (lh >> 16u) + (hl >> 16u) + (mid >> 16u);\n    return uint2(a.x * b.x, hi + a.x * b.y + a.y * b.x);\n}\n")
+    if (h & W_LTU) != 0:
+        put(o, "static bool dado_ltu64(uint2 a, uint2 b) {\n    return a.y < b.y || (a.y == b.y && a.x < b.x);\n}\n")
+    if (h & W_LTS) != 0:
+        put(o, "static bool dado_lts64(uint2 a, uint2 b) {\n    return as_type<int>(a.y) < as_type<int>(b.y) || (a.y == b.y && a.x < b.x);\n}\n")
+    // Quotient in xy, remainder in zw; a zero divisor gives 0 for both.
+    if (h & W_UDIV) != 0:
+        put(o, "static uint4 dado_udivrem64(uint2 n, uint2 d) {\n    uint2 q = uint2(0u), r = uint2(0u);\n    if (d.x == 0u && d.y == 0u) return uint4(0u);\n    for (uint k = 0u; k < 64u; ++k) {\n        uint at = 63u - k;\n        uint top = r.y >> 31u;\n        uint bit = ((at < 32u ? n.x : n.y) >> (at & 31u)) & 1u;\n        r = uint2((r.x << 1u) | bit, (r.y << 1u) | (r.x >> 31u));\n        if (top == 1u || !dado_ltu64(r, d)) {\n            r = dado_sub64(r, d);\n            if (at < 32u) q.x |= 1u << at; else q.y |= 1u << (at - 32u);\n        }\n    }\n    return uint4(q, r);\n}\n")
+    // Toward zero, the remainder taking the dividend's sign; MIN / -1 wraps to MIN.
+    if (h & W_SDIV) != 0:
+        put(o, "static uint4 dado_sdivrem64(uint2 n, uint2 d) {\n    bool nn = (n.y >> 31u) != 0u;\n    bool dn = (d.y >> 31u) != 0u;\n    uint4 v = dado_udivrem64(nn ? dado_sub64(uint2(0u), n) : n, dn ? dado_sub64(uint2(0u), d) : d);\n    uint2 q = v.xy, r = v.zw;\n    if (nn != dn) q = dado_sub64(uint2(0u), q);\n    if (nn) r = dado_sub64(uint2(0u), r);\n    return uint4(q, r);\n}\n")
+    if (h & W_SHL) != 0:
+        put(o, "static uint2 dado_shl64(uint2 a, uint n) {\n    if (n >= 64u) return uint2(0u);\n    if (n == 0u) return a;\n    if (n >= 32u) return uint2(0u, a.x << (n - 32u));\n    return uint2(a.x << n, (a.y << n) | (a.x >> (32u - n)));\n}\n")
+    if (h & W_SHR) != 0:
+        put(o, "static uint2 dado_shr64(uint2 a, uint n) {\n    if (n >= 64u) return uint2(0u);\n    if (n == 0u) return a;\n    if (n >= 32u) return uint2(a.y >> (n - 32u), 0u);\n    return uint2((a.x >> n) | (a.y << (32u - n)), a.y >> n);\n}\n")
+    if (h & W_SAR) != 0:
+        put(o, "static uint2 dado_sar64(uint2 a, uint n) {\n    int hi = as_type<int>(a.y);\n    uint sign = as_type<uint>(hi >> 31u);\n    if (n >= 64u) return uint2(sign);\n    if (n == 0u) return a;\n    if (n >= 32u) return uint2(as_type<uint>(hi >> (n - 32u)), sign);\n    return uint2((a.x >> n) | (a.y << (32u - n)), as_type<uint>(hi >> n));\n}\n")
+
+// --- the target -----------------------------------------------------------------------------
+
+// MSL keeps and adds `int` as `uint`.
+private []const char8 msl_wsum_scalar(u32 t):
+    return "float" if t == 2 else "uint"
+
+private []const char8 msl_scalar(u8 p):
+    return "bool" if p == types.P_BOOL else "int" if p == types.P_I32 else "uint" if p == types.P_U32 else "float"
+
+private []const char8 msl_vector(u8 p, u32 n):
+    return keep(#format(msl_scalar(p), n))
+
+private []const char8 msl_matrix(u32 cols, u32 rows):
+    return keep(#format("float", cols, "x", rows))
+
+private []const char8 msl_float(u32 x):
+    return keep(#format("as_type<float>(0x", hex(x, 8), "u)"))
+
+private []const char8 msl_zero(^Shader s, u32 ty):
+    Shape h = shape(s, ty)
+    if h.kind == K_SCALAR: return "false" if h.prim == types.P_BOOL else "0.0f" if h.prim == types.P_F32 else "0u" if h.prim == types.P_U32 else "0"
+    []const char8 n = type_name(s, ty)
+    if h.kind == K_VEC || h.kind == K_MAT: return keep(#format(n, "(0)"))
+    return keep(#format(n, "{}"))
+
+private []const char8 msl_tuple(^Shader s, u32 ty, []const char8 name, []const char8 items):
+    if shape(s, ty).kind == K_ARR: return keep(#format(name, "{", items, "}"))
+    return call_tuple(s, ty, name, items)
+
+private []const char8 msl_fn_head([]const char8 rt, []const char8 name, []const char8 ps, bool void_):
+    return keep(#format("static ", rt, " ", name, "(", ps, ") {\n"))
+
+private []const char8 msl_local(^Shader s, u32 ty, []const char8 t, []const char8 name, bool wide_):
+    return keep(#format("    ", t, " ", name, " = {};\n"))
+
+// A member of a padded struct may be `packed_float3`, which MSL's built-ins do not take.
+private []const char8 msl_operand(^Body b, []const char8 r, u32 x):
+    if b.f.plo[x] == b.f.phi[x]: return r
+    Shape h = shape(b.s, b.f.place_ty[x])
+    if h.kind != K_VEC || h.n != 3: return r
+    return keep(#format(type_name(b.s, b.f.place_ty[x]), "(", r, ")"))
+
+private []const char8 msl_cast([]const char8 x, u8 from, u8 to):
+    if from == types.P_BOOL || to == types.P_F32: return keep(#format(msl_scalar(to), "(", x, ")"))
+    return keep(#format("as_type<", msl_scalar(to), ">(", x, ")"))
+
+private []const char8 msl_shl([]const char8 x, []const char8 c, u8 p):
+    if p != types.P_I32: return plain_shl(x, c, p)
+    return msl_cast(keep(#format("(", msl_cast(x, p, types.P_U32), " << ", c, ")")), types.P_U32, p)
+
+private []const char8 msl_binary(^Shader s, u8 sub, u8 p, []const char8 x, []const char8 y):
+    // Signed overflow is undefined in MSL: computed unsigned.
+    if p == types.P_I32 && sub <= ir.B_MUL: return keep(#format("as_type<int>(as_type<uint>(", x, ") ", BIN[sub], " as_type<uint>(", y, "))"))
+    // MSL leaves a zero divisor and MIN / -1 undefined.
+    if (sub == ir.B_DIV || sub == ir.B_REM) && p != types.P_F32:
+        if p != types.P_I32: return keep(#format(x, " ", BIN[sub], " max(", y, ", 1u)"))
+        s.helpers |= H_SDIV if sub == ir.B_DIV else H_SDIV | H_SREM
+        return keep(#format("dado_sdiv(" if sub == ir.B_DIV else "dado_srem(", x, ", ", y, ")"))
+    return plain_binary(s, sub, p, x, y)
+
+private []const char8 msl_neg([]const char8 x):
+    return keep(#format("as_type<int>(0u - as_type<uint>(", x, "))"))
+
+private []const char8 msl_popcount(^Body b, []const char8 x, u8 p, u8 to):
+    return cast(b, keep(#format("popcount(", x, ")")), p, to)
+
+private []const char8 msl_length(^Shader s, i64 r):
+    return keep(#format("dado_len[", s.res[r].len_at, "]"))
+
+private []const char8 msl_atomic(^Body b, u8 v, u32 named, u32 ty, []const char8 val):
+    []const char8 at = keep(#format("&", place_text(b, named)))
+    const [8][]const char8 NAMES = ("load", "store", "exchange", "fetch_add", "fetch_sub", "fetch_and", "fetch_or", "fetch_xor")
+    i64 k = 0 if v == check.B_ATOMIC_LOAD else 1 if v == check.B_ATOMIC_STORE else 2 if v == check.B_ATOMIC_EXCHANGE else 3 + i64(v - check.B_ATOMIC_FETCH_ADD)
+    if v == check.B_ATOMIC_LOAD: return keep(#format("atomic_", NAMES[k], "_explicit(", at, ", memory_order_relaxed)"))
+    return keep(#format("atomic_", NAMES[k], "_explicit(", at, ", ", val, ", memory_order_relaxed)"))
+
+private []const char8 msl_wsum(^Shader s, u32 t, []const char8 x, bool subs):
+    []const char8 v = keep(#format("as_type<uint>(", x, ")")) if t == 0 else x
+    []const char8 call = keep(#format("dado_wsum_", wsum_name(t), "(", v, ", dado_w_", wsum_name(t), ", ", "dado_sgid, dado_nsg" if subs else "dado_local_index", ")"))
+    return keep(#format("as_type<int>(", call, ")")) if t == 0 else call
+
+private []const char8 msl_fault(i64 k):
+    return keep(#format("atomic_fetch_add_explicit(&dado_faults[", k, "], 1u, memory_order_relaxed);"))
+
+private []const char8 msl_texture(^Shader s, u8 v, i64 t, i64 m, []const []const char8 x):
+    []const char8 n = ident(s, s.res[t].name)
+    bool layers = texture_kind(s, t) == i64(check.TX_ARRAY)
+    if v == check.B_TEXSIZE:
+        []const char8 two = keep(#format("int(", n, ".get_width(uint(", x[0], "))), int(", n, ".get_height(uint(", x[0], ")))"))
+        if layers: return keep(#format("int3(", two, ", int(", n, ".get_array_size()))"))
+        return keep(#format("int2(", two, ")"))
+    if v == check.B_TEXEL:
+        if layers: return keep(#format(n, ".read(uint2(", x[0], ".xy), uint(", x[0], ".z), uint(", x[1], "))"))
+        return keep(#format(n, ".read(uint2(", x[0], "), uint(", x[1], "))"))
+    []const char8 at = x[0]
+    if layers: at = keep(#format(x[0], ".xy, uint(clamp(floor(", x[0], ".z + 0.5), 0.0, float(", n, ".get_array_size() - 1u)))"))
+    []const char8 head = keep(#format(n, ".sample(", ident(s, s.res[m].name), ", ", at))
+    if v == check.B_SAMPLE_LEVEL: return keep(#format(head, ", level(", x[1], "))"))
+    if v == check.B_SAMPLE_GRAD: return keep(#format(head, ", gradient2d(", x[1], ", ", x[2], "))"))
+    return keep(#format(head, ")"))
+
+// Resources, the length and fault tables and the workgroup arrays reach a function as parameters.
+private void msl_hidden(^Shader s, u64 u, ^ref []char8 o, ^i64 n, bool declare):
+    for r in 0..<#len(s.res):
+        if (u & (u64(1) << u32(r))) == 0: continue
+        if n^ > 0: put(o, ", ")
+        put(o, resource_param(s, r) if declare else ident(s, s.res[r].name))
+        n^ += 1
+    if (u & (u64(1) << USE_LENS)) != 0:
+        if n^ > 0: put(o, ", ")
+        put(o, "constant uint* dado_len" if declare else "dado_len")
+        n^ += 1
+    if (u & (u64(1) << USE_FAULT)) != 0:
+        if n^ > 0: put(o, ", ")
+        put(o, "device atomic_uint* dado_faults" if declare else "dado_faults")
+        n^ += 1
+    for t in 0..<3:
+        if (u & (u64(1) << (USE_WSUM + u32(t)))) == 0: continue
+        if n^ > 0: put(o, ", ")
+        put(o, keep(#format("threadgroup ", msl_wsum_scalar(u32(t)), "* dado_w_", wsum_name(u32(t))) if declare else #format("dado_w_", wsum_name(u32(t)))))
+        n^ += 1
+
+private void msl_limits(^Shader s, u32 file):
+    if s.w.faults && class_count(s, RES_UNIFORM) > 14: refuse(s, file, NONE, "MSL index collision: no buffer index is left for the fault counters")
+    if class_count(s, RES_UNIFORM) > 15: refuse(s, file, NONE, "MSL index collision: resources reach buffer(15), where the lengths go")
+
+private void msl_module(^Shader s, ^Stage st):
+    ref []char8 code = function_text(s)
+    ref []char8 ents
+    for e in s.entries:
+        msl_entry(s, st, e, &ents)
+    ref []char8 o
+    put(&o, "// Generated by dadoc from a .dadogl file.\n")
+    msl_head(s, &o)
+    joined(s, o, code, ents)
+
+Target msl_target():
+    Target t = c_family()
+    t.discard_line = "discard_fragment();"
+    t.reflect_head = "  \"language_version\": 23,\n  \"fast_math\": false,\n"
+    t.scalar = msl_scalar
+    t.vector = msl_vector
+    t.matrix = msl_matrix
+    t.array = angle_array
+    t.float_bits = msl_float
+    t.zero = msl_zero
+    t.tuple = msl_tuple
+    t.head = msl_fn_head
+    t.local = msl_local
+    t.hidden_params = msl_hidden
+    t.operand = msl_operand
+    t.cast = msl_cast
+    t.shl = msl_shl
+    t.binary = msl_binary
+    t.neg_int = msl_neg
+    t.popcount = msl_popcount
+    t.length = msl_length
+    t.atomic = msl_atomic
+    t.wsum = msl_wsum
+    t.fault = msl_fault
+    t.texture = msl_texture
+    t.ddx = "dfdx"
+    t.ddy = "dfdy"
+    t.limits = msl_limits
+    t.module = msl_module
+    return t

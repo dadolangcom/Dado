@@ -1,0 +1,449 @@
+// Maps in insertion order, keyed by strings, integers or `any` values: entries in one raw block in the order
+// they came. Past SCAN entries an open-addressed index over them keeps each key's hash beside
+// its place, so a probe reads a key only on a hash match; a smaller map is searched by the
+// entries' own hashes. Removal shifts the index back, so it holds no tombstones; a dead entry
+// stays until the block is next rebuilt with no walk in progress.
+@ownership(full)
+package runtime
+
+import "core:script/runtime/heap"
+
+const u32 KEY_STR = 0
+const u32 KEY_INT = 1
+// SameValueZero, as a JavaScript `Map`: strings by their units, other references by identity,
+// NaN finds NaN, and -0.0 is kept as 0.0.
+const u32 KEY_ANY = 2
+
+const u32 VAL_ANY = 0
+const u32 VAL_WORD = 1
+const u32 VAL_REF = 2
+
+private type Map:
+    u32 used
+    u32 live
+    u32 cap
+    u32 entries
+    u32 mask
+    u32 index
+    u32 walks
+    u32 keys
+    u32 vals
+    u32 spare
+    // What a program calls its type, by number, once an `any` holds it, else 0.
+    u32 spelt
+
+private type Entry:
+    u64 key
+    u64 val
+    u32 hash
+    u32 spare
+
+private type Slot:
+    u32 hash
+    u32 at
+
+private const u32 ENTRY = 24
+private const i64 MAP_MAX = 0x01000000
+// The most entries a map holds without an index.
+private const i64 SCAN = 8
+
+private ^Map map_at(^heap.Heap h, u32 m):
+    return ^Map(heap.body(h, m))
+
+private ^Entry entry_at(^heap.Heap h, ^Map p, i64 i):
+    return ^Entry(h^.base + p^.entries + u32(i) * ENTRY)
+
+private ^Slot slot_at(^heap.Heap h, ^Map p, u32 i):
+    return ^Slot(h^.base + p^.index + i * 8)
+
+private void trace_map(^heap.Heap h, u32 m):
+    ^Map p = map_at(h, m)
+    for i in 0..<i64(p^.used):
+        ^Entry e = entry_at(h, p, i)
+        if e^.hash == 0:
+            continue
+        if p^.keys == KEY_STR || (p^.keys == KEY_ANY && any_is_ref(e^.key)):
+            heap.child(h, u32(e^.key))
+        if p^.vals == VAL_REF:
+            heap.child(h, u32(e^.val))
+        else if p^.vals == VAL_ANY && any_is_ref(e^.val):
+            heap.child(h, u32(e^.val))
+
+private void dispose_map(^heap.Heap h, u32 m):
+    ^Map p = map_at(h, m)
+    if p^.cap != 0:
+        heap.raw_free(h, p^.entries, p^.cap * ENTRY)
+    if p^.mask != 0:
+        heap.raw_free(h, p^.index, (p^.mask + 1) * 8)
+
+private void hold(^heap.Heap h, ^Map p, u64 v):
+    if p^.vals == VAL_REF:
+        heap.retain(h, u32(v))
+    else if p^.vals == VAL_ANY:
+        any_retain(h, v)
+
+private void drop_val(^heap.Heap h, ^Map p, u64 v):
+    if p^.vals == VAL_REF:
+        heap.release(h, u32(v))
+    else if p^.vals == VAL_ANY:
+        any_release(h, v)
+
+// An empty map, which takes no block until its first entry.
+!u32 map_new(^heap.Heap h, u32 keys, u32 vals):
+    try u32 m = heap.alloc(h, T_MAP, u32(#size(Map)))
+    ^Map p = map_at(h, m)
+    p^.keys = keys
+    p^.vals = vals
+    return m
+
+// Room for `n` entries at once, for a map whose size is known.
+!void map_reserve(^heap.Heap h, u32 m, i64 n):
+    ^Map p = map_at(h, m)
+    if n > i64(p^.cap):
+        try rebuild(h, m, n)
+
+u32 map_spelt(^heap.Heap h, u32 m):
+    return map_at(h, m)^.spelt
+
+void map_spell(^heap.Heap h, u32 m, u32 k):
+    map_at(h, m)^.spelt = k
+
+i64 map_size(^heap.Heap h, u32 m):
+    return i64(map_at(h, m)^.live)
+
+private u32 int_hash(^heap.Heap h, u64 k):
+    u32 r = u32(mix(k ~ h^.seed, 0x9e3779b97f4a7c15))
+    return r if r != 0 else 1
+
+// ── lookup ──────────────────────────────────────────────────────────────
+
+private bool is_str(^heap.Heap h, ^Entry e, u32 k):
+    u32 other = u32(e^.key)
+    return other == k || str_eq(h, other, k)
+
+// The entry of the string key `k`, or -1.
+private @symbol(noinline) i64 seek_str(^heap.Heap h, ^Map p, u32 k, u32 hash):
+    if p^.mask == 0:
+        for i in 0..<i64(p^.used):
+            ^Entry e = entry_at(h, p, i)
+            if e^.hash == hash && is_str(h, e, k):
+                return i
+        return -1
+    u32 i = hash & p^.mask
+    for true:
+        ^Slot s = slot_at(h, p, i)
+        if s^.at == 0:
+            return -1
+        if s^.hash == hash && is_str(h, entry_at(h, p, i64(s^.at - 1)), k):
+            return i64(s^.at - 1)
+        i = (i + 1) & p^.mask
+    return -1
+
+private @symbol(noinline) i64 seek_int(^heap.Heap h, ^Map p, u64 k, u32 hash):
+    if p^.mask == 0:
+        for i in 0..<i64(p^.used):
+            ^Entry e = entry_at(h, p, i)
+            if e^.hash == hash && e^.key == k:
+                return i
+        return -1
+    u32 i = hash & p^.mask
+    for true:
+        ^Slot s = slot_at(h, p, i)
+        if s^.at == 0:
+            return -1
+        if s^.hash == hash && entry_at(h, p, i64(s^.at - 1))^.key == k:
+            return i64(s^.at - 1)
+        i = (i + 1) & p^.mask
+    return -1
+
+// The entry of a key, or -1. An entry's number holds until the map is next added to.
+// The inline path: an indexed map whose first slot holds this very string.
+i64 map_find_str(^heap.Heap h, u32 m, u32 k):
+    ^Map p = map_at(h, m)
+    u32 hash = str_hash(h, k)
+    if p^.mask != 0:
+        ^Slot s = slot_at(h, p, hash & p^.mask)
+        if s^.hash == hash && u32(entry_at(h, p, i64(s^.at - 1))^.key) == k:
+            return i64(s^.at - 1)
+    return seek_str(h, p, k, hash)
+
+// The inline path: an indexed map whose first slot holds the key.
+i64 map_find_int(^heap.Heap h, u32 m, i64 k):
+    ^Map p = map_at(h, m)
+    u32 hash = int_hash(h, u64(k))
+    if p^.mask != 0:
+        ^Slot s = slot_at(h, p, hash & p^.mask)
+        if s^.hash == hash && entry_at(h, p, i64(s^.at - 1))^.key == u64(k):
+            return i64(s^.at - 1)
+    return seek_int(h, p, u64(k), hash)
+
+private u64 key_word(u64 k):
+    return 0 if k == 0x8000000000000000 else k
+
+private bool is_text(^heap.Heap h, u64 v):
+    return any_is_ref(v) && heap.type_of(h, u32(v)) == T_STR
+
+private u32 any_hash(^heap.Heap h, u64 k):
+    return str_hash(h, u32(k)) if is_text(h, k) else int_hash(h, k)
+
+private bool same_key(^heap.Heap h, u64 a, u64 b):
+    return a == b || (is_text(h, a) && is_text(h, b) && str_eq(h, u32(a), u32(b)))
+
+private i64 seek_any(^heap.Heap h, ^Map p, u64 k, u32 hash):
+    if p^.mask == 0:
+        for i in 0..<i64(p^.used):
+            ^Entry e = entry_at(h, p, i)
+            if e^.hash == hash && same_key(h, e^.key, k):
+                return i
+        return -1
+    u32 i = hash & p^.mask
+    for true:
+        ^Slot s = slot_at(h, p, i)
+        if s^.at == 0:
+            return -1
+        if s^.hash == hash && same_key(h, entry_at(h, p, i64(s^.at - 1))^.key, k):
+            return i64(s^.at - 1)
+        i = (i + 1) & p^.mask
+    return -1
+
+// The entry of an `any` key, or -1.
+i64 map_find_any(^heap.Heap h, u32 m, u64 k):
+    u64 key = key_word(k)
+    return seek_any(h, map_at(h, m), key, any_hash(h, key))
+
+// The value of entry `e`, borrowed.
+u64 map_value(^heap.Heap h, u32 m, i64 e):
+    return entry_at(h, map_at(h, m), e)^.val
+
+// The key of entry `e`: a borrowed string, or an integer.
+u64 map_key(^heap.Heap h, u32 m, i64 e):
+    return entry_at(h, map_at(h, m), e)^.key
+
+// Stores `v`, borrowed, in entry `e`.
+void map_put_at(^heap.Heap h, u32 m, i64 e, u64 v):
+    ^Map p = map_at(h, m)
+    ^Entry at = entry_at(h, p, e)
+    u64 had = at^.val
+    hold(h, p, v)
+    at^.val = v
+    drop_val(h, p, had)
+
+// ── growth ──────────────────────────────────────────────────────────────
+
+private void link(^heap.Heap h, ^Map p, u32 hash, i64 e):
+    u32 i = hash & p^.mask
+    for slot_at(h, p, i)^.at != 0:
+        i = (i + 1) & p^.mask
+    ^Slot s = slot_at(h, p, i)
+    s^.hash = hash
+    s^.at = u32(e + 1)
+
+// Room for one more entry: the live ones move to a block that is at least half free, or
+// stay where they are while a walk holds a place among them.
+private !void rebuild(^heap.Heap h, u32 m, i64 room):
+    ^Map p = map_at(h, m)
+    i64 cap = i64(p^.cap)
+    bool keep = p^.walks != 0
+    i64 count = i64(p^.used) if keep else i64(p^.live)
+    i64 want = 4
+    // Twice the live entries when growing by one, and at least what was asked.
+    for want < room || (room == 0 && want < count * 2):
+        want *= 2
+    if want > MAP_MAX:
+        fail RANGE
+    u32 entries = p^.entries
+    u32 index = p^.index
+    bool indexed = want > SCAN
+    if want != cap:
+        try entries = heap.raw_alloc(h, u32(want) * ENTRY)
+        index = 0
+        if indexed:
+            try index = heap.raw_alloc(h, u32(want) * 16) else code:
+                heap.raw_free(h, entries, u32(want) * ENTRY)
+                fail code
+    i64 n = 0
+    for i in 0..<i64(p^.used):
+        ^Entry e = entry_at(h, p, i)
+        if e^.hash == 0 && !keep:
+            continue
+        if entries != p^.entries || n != i:
+            heap.copy_bytes(h, entries + u32(n) * ENTRY, p^.entries + u32(i) * ENTRY, ENTRY)
+        n += 1
+    if want != cap && cap != 0:
+        heap.raw_free(h, p^.entries, u32(cap) * ENTRY)
+        if p^.mask != 0:
+            heap.raw_free(h, p^.index, u32(cap) * 16)
+    p^.entries = entries
+    p^.index = index
+    p^.cap = u32(want)
+    p^.mask = u32(want) * 2 - 1 if indexed else 0
+    p^.used = u32(n)
+    if !indexed:
+        return
+    for i in 0..<u32(want) * 2:
+        ^Slot s = slot_at(h, p, i)
+        s^.hash = 0
+        s^.at = 0
+    for i in 0..<n:
+        u32 hash = entry_at(h, p, i)^.hash
+        if hash != 0:
+            link(h, p, hash, i)
+
+private !void add(^heap.Heap h, u32 m, u64 key, u32 hash, u64 v):
+    ^Map p = map_at(h, m)
+    if p^.used == p^.cap:
+        try rebuild(h, m, 0)
+    i64 e = i64(p^.used)
+    if p^.keys == KEY_STR:
+        heap.retain(h, u32(key))
+    else if p^.keys == KEY_ANY:
+        any_retain(h, key)
+    hold(h, p, v)
+    ^Entry at = entry_at(h, p, e)
+    at^.key = key
+    at^.val = v
+    at^.hash = hash
+    p^.used += 1
+    p^.live += 1
+    if p^.mask != 0:
+        link(h, p, hash, e)
+
+// `m[k] = v`, both borrowed.
+!void map_set_str(^heap.Heap h, u32 m, u32 k, u64 v):
+    u32 hash = str_hash(h, k)
+    i64 e = seek_str(h, map_at(h, m), k, hash)
+    if e >= 0:
+        map_put_at(h, m, e, v)
+        return
+    try add(h, m, u64(k), hash, v)
+
+!void map_set_int(^heap.Heap h, u32 m, i64 k, u64 v):
+    u32 hash = int_hash(h, u64(k))
+    i64 e = seek_int(h, map_at(h, m), u64(k), hash)
+    if e >= 0:
+        map_put_at(h, m, e, v)
+        return
+    try add(h, m, u64(k), hash, v)
+
+!void map_set_any(^heap.Heap h, u32 m, u64 k, u64 v):
+    u64 key = key_word(k)
+    u32 hash = any_hash(h, key)
+    i64 e = seek_any(h, map_at(h, m), key, hash)
+    if e >= 0:
+        map_put_at(h, m, e, v)
+        return
+    try add(h, m, key, hash, v)
+
+// The JSON parser's: takes over the key's count and the value's, for a map with room reserved.
+// What is moved into a container just made closes no cycle, so nothing is listed.
+private void map_adopt(^heap.Heap h, u32 m, u32 k, u64 v):
+    u32 hash = str_hash(h, k)
+    ^Map p = map_at(h, m)
+    i64 e = seek_str(h, p, k, hash)
+    if e >= 0:
+        ^Entry had = entry_at(h, p, e)
+        u64 old = had^.val
+        had^.val = v
+        heap.release(h, k)
+        any_release(h, old)
+        return
+    e = i64(p^.used)
+    ^Entry at = entry_at(h, p, e)
+    at^.key = u64(k)
+    at^.val = v
+    at^.hash = hash
+    p^.used += 1
+    p^.live += 1
+    if p^.mask != 0:
+        link(h, p, hash, e)
+
+// ── removal ─────────────────────────────────────────────────────────────
+
+// Empties index slot `i`, moving back each later one of the run that may move.
+private void unlink_slot(^heap.Heap h, ^Map p, u32 i):
+    u32 hole = i
+    u32 j = i
+    for true:
+        j = (j + 1) & p^.mask
+        ^Slot s = slot_at(h, p, j)
+        if s^.at == 0:
+            break
+        u32 home = s^.hash & p^.mask
+        if ((j - home) & p^.mask) >= ((j - hole) & p^.mask):
+            ^Slot to = slot_at(h, p, hole)
+            to^.hash = s^.hash
+            to^.at = s^.at
+            hole = j
+    ^Slot last = slot_at(h, p, hole)
+    last^.hash = 0
+    last^.at = 0
+
+private void remove(^heap.Heap h, ^Map p, i64 n):
+    ^Entry e = entry_at(h, p, n)
+    if p^.mask != 0:
+        u32 i = e^.hash & p^.mask
+        for slot_at(h, p, i)^.at != u32(n + 1):
+            i = (i + 1) & p^.mask
+        unlink_slot(h, p, i)
+    u64 key = e^.key
+    u64 val = e^.val
+    e^.hash = 0
+    e^.key = 0
+    e^.val = 0
+    p^.live -= 1
+    if p^.keys == KEY_STR:
+        heap.release(h, u32(key))
+    else if p^.keys == KEY_ANY:
+        any_release(h, key)
+    drop_val(h, p, val)
+
+// `m.delete(k)`: whether there was such an entry.
+bool map_delete_str(^heap.Heap h, u32 m, u32 k):
+    ^Map p = map_at(h, m)
+    i64 e = seek_str(h, p, k, str_hash(h, k))
+    if e < 0:
+        return false
+    remove(h, p, e)
+    return true
+
+bool map_delete_int(^heap.Heap h, u32 m, i64 k):
+    ^Map p = map_at(h, m)
+    i64 e = seek_int(h, p, u64(k), int_hash(h, u64(k)))
+    if e < 0:
+        return false
+    remove(h, p, e)
+    return true
+
+bool map_delete_any(^heap.Heap h, u32 m, u64 k):
+    ^Map p = map_at(h, m)
+    i64 e = map_find_any(h, m, k)
+    if e < 0:
+        return false
+    remove(h, p, e)
+    return true
+
+// `m.clear()`. A walk in progress goes on to what is added afterwards.
+void map_clear(^heap.Heap h, u32 m):
+    ^Map p = map_at(h, m)
+    for i in 0..<i64(p^.used):
+        if entry_at(h, p, i)^.hash != 0:
+            remove(h, p, i)
+    if p^.walks == 0:
+        p^.used = 0
+
+// ── walking ─────────────────────────────────────────────────────────────
+
+// A walk is bracketed by these two, so entries keep their numbers while it runs.
+void map_walk_begin(^heap.Heap h, u32 m):
+    map_at(h, m)^.walks += 1
+
+void map_walk_end(^heap.Heap h, u32 m):
+    map_at(h, m)^.walks -= 1
+
+// The next live entry at or after `from`, or -1. Entries added during a walk are reached.
+i64 map_next(^heap.Heap h, u32 m, i64 from):
+    ^Map p = map_at(h, m)
+    for i in from..<i64(p^.used):
+        if entry_at(h, p, i)^.hash != 0:
+            return i
+    return -1

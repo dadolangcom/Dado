@@ -40,6 +40,22 @@
 //@     i64 v = small[0]              // WRN0803: the call took it back
 //@ ```
 //@
+//@ **A block returned out of its own frame is mostly not followed.** It is
+//@ warned of when a named local is returned while a pending `defer` destroys
+//@ its arena, or closes its scratch frame and the mint says `using
+//@ runtime.temp()`. It is not when the mint is written in the `return` itself,
+//@ when the local was minted on the ambient of `using runtime.enter_temp():`,
+//@ or when the frame is closed by a statement before the `return`:
+//@
+//@ ```
+//@ ref []char8 shout([]const char8 up):
+//@     using runtime.enter_temp():
+//@         defer runtime.close_temp()
+//@         return #format(up, "!")   // not warned of, and the caller reads memory that is gone
+//@ ```
+//@
+//@ Say `using #return` on such a result, and make it before the frame opens.
+//@
 //@ What is not followed is said out loud. A handle whose allocator the
 //@ compiler cannot name — `#default` or `#return` a caller chose, a parameter,
 //@ a package variable, `core:app`'s own frames — is not checked, and neither is
@@ -52,4 +68,6 @@
 //@ opened or closed on only some paths are not followed either, and neither is
 //@ a run handed by value and answered back: `small = build(small)`, for a
 //@ `ref []i64 build(ref []i64 out)` that grows its parameter inside a frame it rolls
-//@ back, is not warned of.
+//@ back, is not warned of. Nor is a whole handle handed by value to a call
+//@ after its frame ended, or a block whose allocator is `#make`'s last argument
+//@ rather than `using`.

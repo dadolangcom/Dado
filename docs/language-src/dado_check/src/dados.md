@@ -42,6 +42,14 @@
 //@ array, `[2]float`, is Dado's too: a value, with Dado's operators slot by
 //@ slot (see *Fixed arrays*).
 //@
+//@ Dado's compiler math functions are a script's bare names, `sin(x)` and `min(a, b)`, until a declaration of the same name shadows one. A script's math
+//@ is JavaScript's, whether or not its arguments are constants: `min(0.0, -0.0)` is `-0.0` and
+//@ `max(-0.0, 0.0)` is `0.0` in either order, a NaN argument makes `min` and `max` answer NaN,
+//@ `pow(1.0, x)` of a NaN and `pow(±1.0, ±inf)` are NaN, `round` takes a half away from zero,
+//@ and `fma(a, b, c)` is `a * b + c`, rounded twice. `sin`, `pow`, `exp`, `log` and the others
+//@ JavaScript leaves to its engine are computed by that engine as the program runs, so their
+//@ last bits may differ between engines.
+//@
 //@ What DadoScript will have and the checker does not check yet is refused
 //@ `ERR0001`, naming it. A script may import a Dado package, and calls its
 //@ functions and reads its constants as a Dado file does (see *A script

@@ -1,0 +1,639 @@
+// Async: a function with awaits becomes a ramp, a resume function and a drop function.
+@ownership(full)
+package scriptir
+
+import "language:check"
+import "language:index"
+import "language:ir"
+import "language:types"
+import "core:strings"
+
+private []const char8 callee_name(^check.World w, ^ir.Fn f, u32 r):
+    u32 i = callee(w, f, r)
+    return "" if i == ir.NONE else source_name(w, i)
+
+// Whether the call is of compiled DadoScript's marker `name`, and not of a method of that name.
+private bool marker(^check.World w, ^ir.Fn f, u32 r, []const char8 name):
+    u32 i = callee(w, f, r)
+    return i != ir.NONE && source_name(w, i) == name && w^.decls[w^.jobs[i].decl].kind != check.K_METHOD
+
+bool is_await(^check.World w, ^ir.Fn f, u32 r):
+    []const char8 n = callee_name(w, f, r)
+    // `slow_await` is compiled DadoScript's: a suspension and nothing else.
+    return strings.starts_with(n, "rt_await") || strings.starts_with(n, "rt_try_await") || marker(w, f, r, "slow_await")
+
+// Whether `f` awaits, or answers a promise it makes.
+bool is_async(^check.World w, ^ir.Fn f, u32 counted):
+    bool promise = w^.t.a[f^.ty] == counted
+    for i in 0..<ir.count(f):
+        if f^.op[i] != ir.O_CALL: continue
+        if is_await(w, f, f^.a[i]) || marker(w, f, f^.a[i], "slow_async"): return true
+        []const char8 n = callee_name(w, f, f^.a[i])
+        if promise && (n == "rt_ret" || n == "rt_reject" || n == "rt_ret_obj"): return true
+    return false
+
+// What ends a state, or runs inside it.
+const u8 I_COPY = 0
+const u8 I_JUMP = 1
+const u8 I_BRANCH = 2
+const u8 I_AWAIT = 3
+const u8 I_TAKE = 4
+
+type Item:
+    u8 kind
+    u32 block
+    u32 op
+    u32 to
+    u32 other
+    u32 scope
+
+// Where `break` and `continue` go from inside a body that was cut into states.
+type Scope:
+    u32 parent
+    u32 brk
+    u32 cnt
+
+type Asy:
+    ^check.World w
+    // The counted function, its ops in `o`; `g` is the function being written.
+    ^ir.Fn f
+    ^ir.Fn g
+    Code o
+    u32 counted
+    ref []Item items
+    ref []Scope scopes
+    u32 blocks
+    u32 cur
+    // Liveness, `blocks` rows of `nslots`.
+    ref []bool live_in
+    // Each old slot's field in the frame, or NONE, and its slot in `g` when it stays a local.
+    ref []u32 field
+    ref []u32 local
+    u32 frame_ty
+    u32 raw
+    u32 frame
+    u32 resume_const
+    u32 drop_const
+    // Compiled DadoScript: resume is `(vm, frame)`, the frame a counted object of the VM's heap.
+    bool hosted
+    u32 suspend      // and the function that parks its task
+    []const char8 refused
+
+    void free(^self):
+        self.o.free()
+        #delete(self.items)
+        #delete(self.scopes)
+        #delete(self.live_in)
+        #delete(self.field)
+        #delete(self.local)
+
+private u32 block(^Asy x):
+    x^.blocks += 1
+    return x^.blocks - 1
+
+private void item(^Asy x, u8 kind, u32 op, u32 to, u32 other, u32 scope):
+    x^.items = #append(x^.items, Item(kind, x^.cur, op, to, other, scope))
+
+private u32 inside(^Asy x, u32 parent, u32 brk, u32 cnt):
+    x^.scopes = #append(x^.scopes, Scope(parent, brk, cnt))
+    return u32(#len(x^.scopes) - 1)
+
+private u32 target(^Asy x, u32 scope, u32 depth, bool brk):
+    u32 s = scope
+    for _ in 0..<depth:
+        s = x^.scopes[s].parent
+    return x^.scopes[s].brk if brk else x^.scopes[s].cnt
+
+private bool is_await_op(^Asy x, u32 i):
+    return x^.o.op[i] == ir.O_CALL && is_await(x^.w, x^.f, x^.o.a[i])
+
+private bool suspends(^Asy x, u32 i):
+    for k in i..<i + 1 + span(&x^.o, i):
+        if is_await_op(x, k): return true
+    return false
+
+private void build(^Asy x, u32 lo, u32 hi, u32 scope):
+    u32 i = lo
+    for i < hi:
+        u8 op = x^.o.op[i]
+        u32 end = i + 1 + span(&x^.o, i)
+        if !suspends(x, i):
+            if op == ir.O_BREAK || op == ir.O_CONTINUE: item(x, I_JUMP, i, target(x, scope, x^.o.a[i], op == ir.O_BREAK), 0, scope)
+            else: item(x, I_COPY, i, 0, 0, scope)
+        else if op == ir.O_IF:
+            u32 yes = block(x)
+            u32 no = block(x)
+            u32 after = block(x)
+            item(x, I_BRANCH, i, yes, no, scope)
+            u32 s = inside(x, scope, after, after)
+            x^.cur = yes
+            build(x, i + 1, i + 1 + x^.o.b[i], s)
+            item(x, I_JUMP, i, after, 0, s)
+            x^.cur = no
+            build(x, i + 1 + x^.o.b[i], end, s)
+            item(x, I_JUMP, i, after, 0, s)
+            x^.cur = after
+        else if op == ir.O_LOOP || op == ir.O_BLOCK:
+            if x^.o.sub[i] != 0 || x^.o.b[i] != ir.NONE: x^.refused = "an await inside a walk or a script `defer`"
+            u32 after = block(x)
+            u32 start = block(x) if op == ir.O_LOOP else after
+            u32 s = inside(x, scope, after, start)
+            if op == ir.O_LOOP:
+                item(x, I_JUMP, i, start, 0, scope)
+                x^.cur = start
+            build(x, i + 1, end, s)
+            item(x, I_JUMP, i, start, 0, s)
+            x^.cur = after
+        else:
+            u32 resume = block(x)
+            item(x, I_AWAIT, i, resume, 0, scope)
+            x^.cur = resume
+            if !x^.hosted: item(x, I_TAKE, i, 0, 0, scope)
+        i = end
+
+// Liveness over the states: a slot live where one begins must be in the frame.
+private void use_place(^Asy x, u32 p, []bool live):
+    if p == ir.NONE || ir.is_const(p): return
+    ^ir.Fn f = x^.f
+    for k in f^.plo[p]..<f^.phi[p]:
+        if f^.step[k] == ir.ST_INDEX: use_place(x, f^.step_val[k], live)
+    if (f^.root[p] & ir.ROOT_GLOBAL) == 0: live[f^.root[p]] = true
+
+private u32 def_slot(^Asy x, u32 p):
+    return x^.f^.root[p] if whole(x^.f, p) else ir.NONE
+
+// Op `i` backwards: what it writes whole dies (when `kills`), what it reads lives.
+private void step_back(^Asy x, u32 i, []bool live, bool kills):
+    u8 op = x^.o.op[i]
+    if op == ir.O_SCOPE_END: return
+    u32 d = x^.o.dst[i]
+    u32 out = x^.o.c[i] if is_call(op) else ir.NONE
+    // A failable call may write nothing, so its answer does not die there.
+    bool maybe = is_call(op) && out != ir.NONE
+    if kills && !is_head(op):
+        if !maybe && d != ir.NONE && def_slot(x, d) != ir.NONE: live[def_slot(x, d)] = false
+        if out != ir.NONE && def_slot(x, out) != ir.NONE: live[def_slot(x, out)] = false
+    if d != ir.NONE && op != ir.O_LOOP && (!kills || maybe || def_slot(x, d) == ir.NONE): use_place(x, d, live)
+    [3]u32 abc = [x^.o.a[i], x^.o.b[i], x^.o.c[i]]
+    for k in 0..<3:
+        if ir.field_kind(op, k) == 'p' && !(k == 2 && is_call(op)): use_place(x, abc[k], live)
+    for p in operands(&x^.o, i):
+        use_place(x, p, live)
+
+private void join(^Asy x, u32 b, []bool live):
+    i64 n = #len(x^.field)
+    for s in 0..<n:
+        if x^.live_in[i64(b) * n + s]: live[s] = true
+
+private bool terminates(^Asy x, ^const Item it):
+    if it^.kind == I_JUMP || it^.kind == I_BRANCH || it^.kind == I_AWAIT: return true
+    return it^.kind == I_COPY && (x^.o.op[it^.op] == ir.O_RETURN || x^.o.op[it^.op] == ir.O_RETURN_FAIL)
+
+// The items state `b` runs, up to the one that leaves it.
+private void state_items(^Asy x, u32 b, ^ref []u32 out):
+    for i in 0..<#len(x^.items):
+        if x^.items[i].block != b: continue
+        out^ = #append(out^, u32(i))
+        if terminates(x, &x^.items[i]): return
+
+// The jumps out of a copied subtree at `i`, joined into `live`.
+private void escapes(^Asy x, u32 i, u32 end, u32 depth, u32 scope, []bool live):
+    u32 k = i
+    for k < end:
+        u8 op = x^.o.op[k]
+        if (op == ir.O_BREAK || op == ir.O_CONTINUE) && x^.o.a[k] >= depth: join(x, target(x, scope, x^.o.a[k] - depth, op == ir.O_BREAK), live)
+        if op == ir.O_IF:
+            escapes(x, k + 1, k + 1 + x^.o.b[k], depth + 1, scope, live)
+            escapes(x, k + 1 + x^.o.b[k], k + 1 + span(&x^.o, k), depth + 1, scope, live)
+        else if is_head(op): escapes(x, k + 1, k + 1 + span(&x^.o, k), depth + 1, scope, live)
+        k += 1 + span(&x^.o, k)
+
+private void liveness(^Asy x):
+    i64 n = #len(x^.field)
+    for _ in 0..<i64(x^.blocks) * n:
+        x^.live_in = #append(x^.live_in, false)
+    ref []bool live = #make([]bool, n)
+    defer #delete(live)
+    ref []u32 its
+    defer #delete(its)
+    bool changed = true
+    for changed:
+        changed = false
+        u32 b = x^.blocks
+        for b > 0:
+            b -= 1
+            for s in 0..<n:
+                live[s] = false
+            #truncate(its, 0)
+            state_items(x, b, &its)
+            i64 k = #len(its)
+            for k > 0:
+                k -= 1
+                Item it = x^.items[its[k]]
+                if it.kind == I_JUMP: join(x, it.to, live[:])
+                else if it.kind == I_BRANCH:
+                    join(x, it.to, live[:])
+                    join(x, it.other, live[:])
+                    use_place(x, x^.o.a[it.op], live[:])
+                else if it.kind == I_AWAIT:
+                    join(x, it.to, live[:])
+                    for p in operands(&x^.o, it.op):
+                        use_place(x, p, live[:])
+                else if it.kind == I_TAKE: step_back(x, it.op, live[:], true)
+                else:
+                    u32 end = it.op + 1 + span(&x^.o, it.op)
+                    if is_head(x^.o.op[it.op]):
+                        escapes(x, it.op, end, 0, it.scope, live[:])
+                        u32 j = end
+                        for j > it.op:
+                            j -= 1
+                            step_back(x, j, live[:], false)
+                    else: step_back(x, it.op, live[:], true)
+            for s in 0..<n:
+                if live[s] && !x^.live_in[i64(b) * n + s]:
+                    x^.live_in[i64(b) * n + s] = true
+                    changed = true
+
+// The type one step of `st` from `ty` reaches.
+private u32 stepped(^Asy x, u32 ty, u8 st, u32 val):
+    u32 r = x^.w^.t.resolve(ty)
+    if st == ir.ST_FIELD: return x^.w^.t.slots(r)[val]
+    if st == ir.ST_DEREF: return x^.w^.t.a[r]
+    u8 g = x^.w^.t.tag[r]
+    if g == types.T_TUPLE: return x^.w^.t.slots(r)[0]
+    return x^.w^.t.a[r]
+
+private u32 field_place(^Asy x, u32 k, u32 ty):
+    u32 deref = ir.step(x^.g, ir.at(x^.g, x^.frame), ir.ST_DEREF, 0, x^.frame_ty)
+    return ir.step(x^.g, deref, ir.ST_FIELD, k, ty)
+
+// Old place `p` as a place of `g`.
+private u32 moved(^Asy x, u32 p):
+    if p == ir.NONE || ir.is_const(p): return p
+    ^ir.Fn f = x^.f
+    u32 root = f^.root[p]
+    u32 q
+    u32 ty
+    if (root & ir.ROOT_GLOBAL) != 0:
+        q = ir.at(x^.g, root)
+        ty = f^.glob_ty[root & ~ir.ROOT_GLOBAL]
+    else:
+        ty = f^.slot_ty[root]
+        q = field_place(x, x^.field[root], ty) if x^.field[root] != ir.NONE else ir.at(x^.g, x^.local[root])
+    for k in f^.plo[p]..<f^.phi[p]:
+        u8 st = f^.step[k]
+        u32 val = f^.step_val[k]
+        ty = f^.place_ty[p] if k + 1 == f^.phi[p] else stepped(x, ty, st, val)
+        if st == ir.ST_INDEX: val = moved(x, val)
+        q = ir.step(x^.g, q, st, val, ty)
+    return q
+
+private u32 new_slot(^ir.Fn g, u32 ty, u16 flags):
+    return ir.slot(g, ty, ir.NONE, flags, 0)
+
+private void call_rt(^Asy x, []const char8 name, u32 dst, u32 ty, []u32 args):
+    u32 i = find_fn(x^.w, name)
+    if i == ir.NONE:
+        x^.refused = "a runtime function is missing"
+        return
+    u32 r = call_ref(x^.w, x^.g, i)
+    _ = ir.op(x^.g, ir.O_CALL, 0, ty, 0, dst, r)
+    for a in args:
+        ir.arg(x^.g, a)
+
+private void call1(^Asy x, []const char8 name, u32 a):
+    [1]u32 one = [a]
+    call_rt(x, name, ir.NONE, u32(types.P_VOID), one[:])
+
+private void go(^Asy x, u32 state, u32 depth):
+    _ = ir.op(x^.g, ir.O_SET, 0, u32(types.P_I32), 0, field_place(x, 0, u32(types.P_I32)), int_const(x^.w, i64(state)))
+    _ = ir.op(x^.g, ir.O_CONTINUE, 0, ir.NONE, 0, ir.NONE, depth)
+
+private void ret_void(^Asy x):
+    _ = ir.op(x^.g, ir.O_RETURN, 0, ir.NONE, 0, ir.NONE, ir.NONE)
+
+// The task is over: its promise takes the answer, and the frame goes.
+private void finish(^Asy x, u32 i):
+    u32 v = moved(x, x^.o.a[i])
+    u32 p = field_place(x, 1, x^.counted)
+    [2]u32 both = [p, v]
+    call_rt(x, "rt_complete", ir.NONE, u32(types.P_VOID), both[:])
+    call1(x, "rt_release", v)
+    call1(x, "rt_release", p)
+    call1(x, "rt_free", ir.at(x^.g, x^.raw))
+    ret_void(x)
+
+// Old op `j` in `g`; `name` replaces its callee.
+private u32 translate(^Asy x, u32 j, []const char8 name = ""):
+    ^ir.Fn f = x^.f
+    u8 op = x^.o.op[j]
+    [3]u32 abc = [x^.o.a[j], x^.o.b[j], x^.o.c[j]]
+    for k in 0..<3:
+        if ir.field_kind(op, k) == 'p': abc[k] = moved(x, abc[k])
+    if op == ir.O_IF:
+        abc[1] = ir.NONE
+        abc[2] = ir.NONE
+    if op == ir.O_CALL:
+        u32 r = abc[0]
+        u32 pkg = f^.ref_pkg[r]
+        u32 nm = f^.ref_name[r]
+        u8 flags = f^.ref_flags[r]
+        if #len(name) > 0:
+            u32 to = find_fn(x^.w, name)
+            if to == ir.NONE: x^.refused = "a runtime function is missing"
+            else:
+                pkg = x^.w^.fns[to].pkg
+                nm = x^.w^.fns[to].name
+        abc[0] = ir.fn_ref(x^.g, pkg, nm, flags)
+    u32 dst = x^.o.dst[j] if op == ir.O_LOOP else moved(x, x^.o.dst[j])
+    ref []u32 args
+    defer #delete(args)
+    for p in operands(&x^.o, j):
+        args = #append(args, moved(x, p))
+    u32 h = ir.op(x^.g, op, x^.o.sub[j], x^.o.ty_of[j], x^.o.node[j], dst, abc[0], abc[1], abc[2])
+    x^.g^.facts[h] = x^.o.facts[j]
+    for k in 0..<#len(args):
+        ir.arg(x^.g, args[k], x^.o.pass[x^.o.alo[j] + u32(k)])
+    return h
+
+// A subtree with no await, `depth` bodies of its own around op `j`, `above` added by the state.
+private void copy(^Asy x, u32 lo, u32 hi, u32 depth, u32 scope, u32 above):
+    u32 j = lo
+    for j < hi:
+        u8 op = x^.o.op[j]
+        u32 end = j + 1 + span(&x^.o, j)
+        if (op == ir.O_BREAK || op == ir.O_CONTINUE) && x^.o.a[j] >= depth: go(x, target(x, scope, x^.o.a[j] - depth, op == ir.O_BREAK), depth + above)
+        else if op == ir.O_RETURN && x^.hosted: ret_void(x)
+        else if op == ir.O_RETURN: finish(x, j)
+        else if op == ir.O_RETURN_FAIL: x^.refused = "a failure leaving an async function"
+        else if op == ir.O_IF:
+            u32 h = translate(x, j)
+            copy(x, j + 1, j + 1 + x^.o.b[j], depth + 1, scope, above)
+            ir.otherwise(x^.g, h)
+            copy(x, j + 1 + x^.o.b[j], end, depth + 1, scope, above)
+            ir.close(x^.g, h)
+        else if is_head(op):
+            u32 h = translate(x, j)
+            copy(x, j + 1, end, depth + 1, scope, above)
+            ir.close(x^.g, h)
+        else if op != ir.O_SCOPE_END: _ = translate(x, j)
+        j = end
+
+private []const char8 take_name([]const char8 n):
+    if n == "rt_await": return "rt_take"
+    if n == "rt_try_await": return "rt_try_take"
+    if n == "rt_await_obj": return "rt_take_obj"
+    if n == "rt_try_await_obj": return "rt_try_take_obj"
+    return ""
+
+// State `b`'s ops, inside its `if` (one body) inside the dispatch loop.
+private void state(^Asy x, u32 b):
+    ref []u32 its
+    defer #delete(its)
+    state_items(x, b, &its)
+    for k in its:
+        Item it = x^.items[k]
+        if it.kind == I_JUMP: go(x, it.to, 1)
+        else if it.kind == I_BRANCH:
+            u32 h = ir.op(x^.g, ir.O_IF, 0, ir.NONE, 0, ir.NONE, moved(x, x^.o.a[it.op]))
+            go(x, it.to, 2)
+            ir.otherwise(x^.g, h)
+            go(x, it.other, 2)
+            ir.close(x^.g, h)
+        else if it.kind == I_AWAIT:
+            // Compiled DadoScript's marker is `(vm, task)`.
+            u32 on = moved(x, operands(&x^.o, it.op)[1 if x^.hosted else 0])
+            _ = ir.op(x^.g, ir.O_SET, 0, u32(types.P_I32), 0, field_place(x, 0, u32(types.P_I32)), int_const(x^.w, i64(it.to)))
+            if x^.hosted:
+                [2]u32 args = [ir.at(x^.g, x^.local[0]), on]
+                u32 r = call_ref(x^.w, x^.g, x^.suspend)
+                _ = ir.op(x^.g, ir.O_CALL, 0, u32(types.P_VOID), 0, ir.NONE, r)
+                ir.arg(x^.g, args[0])
+                ir.arg(x^.g, args[1])
+            else:
+                [4]u32 args = [on, x^.resume_const, x^.drop_const, ir.at(x^.g, x^.raw)]
+                call_rt(x, "rt_suspend", ir.NONE, u32(types.P_VOID), args[:])
+            ret_void(x)
+        else if it.kind == I_TAKE:
+            []const char8 name = take_name(callee_name(x^.w, x^.f, x^.o.a[it.op]))
+            if #len(name) == 0: x^.refused = "an await marker with no take function"
+            else: _ = translate(x, it.op, name)
+        else: copy(x, it.op, it.op + 1 + span(&x^.o, it.op), 0, it.scope, 1)
+
+private void convert(^Asy x, u32 to, u8 sub, u32 ty, u32 from):
+    _ = ir.op(x^.g, ir.O_CONV, sub, ty, 0, to, from)
+
+private ir.Fn like(^ir.Fn f, u32 name, u32 ty):
+    ir.Fn g
+    g.pkg = f^.pkg
+    g.name = name
+    g.file = f^.file
+    g.item = f^.item
+    g.dialect = f^.dialect
+    g.ty = ty
+    return g
+
+// `g`'s first slots: the raw frame it is handed, and the frame typed.
+private void header(^Asy x, u32 ptr):
+    x^.raw = new_slot(x^.g, u32(types.P_RAWPTR), ir.S_PARAM)
+    x^.g^.params = 1
+    x^.frame = new_slot(x^.g, ptr, ir.S_TEMP)
+    convert(x, ir.at(x^.g, x^.frame), ir.CV_FROM_RAWPTR, ptr, ir.at(x^.g, x^.raw))
+
+private u32 fn_const(^check.World w, []const char8 name):
+    return ir.konst(w^.k.fn_ref(&w^.t, "", name, false))
+
+// A new function of `w`, empty, on `like_fi`'s job.
+private void add(^check.World w, u32 like_fi, u32 name, u32 ty):
+    check.Job j = w^.jobs[like_fi]
+    j.decl = check.NONE
+    w^.jobs = #append(w^.jobs, j)
+    ^ir.Fn f = &w^.fns[like_fi]
+    ir.Fn g = like(f, name, ty)
+    w^.fns = #append(w^.fns, g)
+    for #len(w^.live) < #len(w^.fns):
+        w^.live = #append(w^.live, true)
+
+// The loop of `r` that runs the frame's state, one `if` a state.
+private void dispatch(^Asy x, ^ir.Fn r):
+    ^check.World w = x^.w
+    u32 st = new_slot(r, u32(types.P_I32), ir.S_TEMP)
+    u32 is = new_slot(r, u32(types.P_BOOL), ir.S_TEMP)
+    u32 loop = ir.op(r, ir.O_LOOP, 0, ir.NONE, 0, ir.NONE, ir.NONE)
+    _ = ir.op(r, ir.O_SET, 0, u32(types.P_I32), 0, ir.at(r, st), field_place(x, 0, u32(types.P_I32)))
+    for b in 0..<x^.blocks:
+        _ = ir.op(r, ir.O_BIN, ir.B_EQ, u32(types.P_BOOL), 0, ir.at(r, is), ir.at(r, st), int_const(w, i64(b)))
+        u32 h = ir.op(r, ir.O_IF, 0, ir.NONE, 0, ir.NONE, ir.at(r, is))
+        state(x, b)
+        ir.close(r, h)
+    ir.close(r, loop)
+
+// Splits function `fi`, already counted, `owned` its slots that hold a reference.
+[]const char8 split(^check.World w, u32 fi, u32 counted, []u32 owned, ^Stats stats):
+    Asy x
+    defer x.free()
+    x.w = w
+    x.counted = counted
+    []const char8 base = w^.t.text(w^.fns[fi].name)
+    []const char8 resume_name = index.keep(#format(base, "__resume"))
+    []const char8 drop_name = index.keep(#format(base, "__drop"))
+    [1]u32 raw_param = [u32(types.P_RAWPTR)]
+    u32 proc = w^.t.func(u32(types.P_VOID), types.F_NONE, raw_param[:])
+    u32 rname = w^.t.str(resume_name)
+    u32 ri = u32(#len(w^.fns))
+    add(w, fi, rname, proc)
+    add(w, fi, w^.t.str(drop_name), proc)
+    x.f = &w^.fns[fi]
+    x.o = take(x.f)
+    u32 nslots = u32(#len(x.f^.slot_ty))
+    for _ in 0..<nslots:
+        x.field = #append(x.field, ir.NONE)
+        x.local = #append(x.local, ir.NONE)
+    x.cur = block(&x)
+    u32 root = inside(&x, 0, 0, 0)
+    build(&x, 0, u32(#len(x.o.op)), root)
+    liveness(&x)
+    // The frame: state, promise, params, and whatever is live as a state begins.
+    ref []bool keep = #make([]bool, i64(nslots))
+    defer #delete(keep)
+    for s in 0..<nslots:
+        keep[s] = s < x.f^.params || (x.f^.slot_flags[s] & ir.S_ADDR_TAKEN) != 0
+    for it in x.items:
+        if it.kind != I_AWAIT: continue
+        for s in 0..<nslots:
+            if x.live_in[i64(it.to) * i64(nslots) + i64(s)]: keep[s] = true
+    ref []u32 fields
+    defer #delete(fields)
+    fields = #append(fields, u32(types.P_I32))
+    fields = #append(fields, counted)
+    for s in 0..<nslots:
+        if !keep[s]: continue
+        x.field[s] = u32(#len(fields))
+        fields = #append(fields, x.f^.slot_ty[s])
+    x.frame_ty = w^.t.tuple(fields[:])
+    u32 ptr = w^.t.ptr_of(x.frame_ty)
+    x.resume_const = fn_const(w, resume_name)
+    x.drop_const = fn_const(w, drop_name)
+
+    ^ir.Fn r = &w^.fns[ri]
+    x.g = r
+    header(&x, ptr)
+    r^.glob_pkg = #append(r^.glob_pkg, ..x.f^.glob_pkg)
+    r^.glob_name = #append(r^.glob_name, ..x.f^.glob_name)
+    r^.glob_ty = #append(r^.glob_ty, ..x.f^.glob_ty)
+    for s in 0..<nslots:
+        if x.field[s] == ir.NONE: x.local[s] = new_slot(r, x.f^.slot_ty[s], ir.S_TEMP)
+    dispatch(&x, r)
+    u32 bad_resume = ir.verify(r)
+
+    ^ir.Fn d = &w^.fns[ri + 1]
+    x.g = d
+    header(&x, ptr)
+    ref []u32 ls
+    for s in owned:
+        if x.field[s] == ir.NONE: continue
+        u32 p = field_place(&x, x.field[s], x.f^.slot_ty[s])
+        leaves(w, d, Kinds(counted, ir.NONE), p, x.f^.slot_ty[s], &ls)
+    for p in ls:
+        call1(&x, "rt_release", p)
+    #delete(ls)
+    call1(&x, "rt_release", field_place(&x, 1, counted))
+    call1(&x, "rt_free", ir.at(d, x.raw))
+    u32 bad_drop = ir.verify(d)
+
+    // The ramp, in the function's own place: make the frame, run to the first await.
+    x.g = x.f
+    ^ir.Fn f = x.f
+    u32 params = f^.params
+    u32 made = new_slot(f, w^.t.ref_of(x.frame_ty), ir.S_TEMP)
+    u32 frame = new_slot(f, ptr, ir.S_TEMP)
+    u32 raw = new_slot(f, u32(types.P_RAWPTR), ir.S_TEMP)
+    u32 answer = new_slot(f, counted, ir.S_TEMP)
+    x.frame = frame
+    [1]u32 heap = [int_const(w, 2)]
+    _ = ir.op(f, ir.O_INTRINSIC, check.B_AL_NEW, w^.t.ref_of(x.frame_ty), 0, ir.at(f, made), ir.NONE)
+    ir.arg(f, heap[0])
+    convert(&x, ir.at(f, frame), ir.CV_LEND, ptr, ir.at(f, made))
+    convert(&x, ir.at(f, raw), ir.CV_TO_RAWPTR, u32(types.P_RAWPTR), ir.at(f, frame))
+    call_rt(&x, "rt_promise", field_place(&x, 1, counted), counted, heap[0..<0])
+    for s in 0..<params:
+        _ = ir.op(f, ir.O_SET, 0, f^.slot_ty[s], 0, field_place(&x, x.field[s], f^.slot_ty[s]), ir.at(f, s))
+    _ = ir.op(f, ir.O_SET, 0, counted, 0, ir.at(f, answer), field_place(&x, 1, counted))
+    call1(&x, "rt_retain", ir.at(f, answer))
+    u32 go_ref = ir.fn_ref(f, f^.pkg, rname, 0)
+    _ = ir.op(f, ir.O_CALL, 0, u32(types.P_VOID), 0, ir.NONE, go_ref)
+    ir.arg(f, ir.at(f, raw))
+    _ = ir.op(f, ir.O_RETURN, 0, counted, 0, ir.NONE, ir.at(f, answer))
+    u32 bad_ramp = ir.verify(f)
+
+    if (f^.flags & ir.H_FAILABLE) != 0: x.refused = "an async function that is itself failable"
+    if bad_resume != ir.NONE || bad_drop != ir.NONE || bad_ramp != ir.NONE: x.refused = "the split IR does not verify"
+    stats^.ops_after += i64(ir.count(r) + ir.count(d) + ir.count(f))
+    return x.refused
+
+// Splits compiled DadoScript's function `fi`, already counted, into `ri`: `(vm, frame)`, which
+// runs from the frame's state to the next `slow_await`. `body_of` answers where the frame's
+// bytes are, `suspend` parks the running task. The frame's fields are answered in `fields`, the first its state, and the field of
+// each parameter past the VM, or NONE, in `at`. The caller writes the function that makes the
+// frame. `owned` are the slots the counting pass releases, and `held` answers their fields: any
+// other field may keep a reference it gave away, so it is none of the frame's.
+[]const char8 split_hosted(^check.World w, u32 fi, u32 ri, u32 counted, u32 body_of, u32 suspend, []const u32 owned, ^ref []u32 held, ^ref []u32 fields, ^ref []u32 at, ^Stats stats):
+    Asy x
+    defer x.free()
+    x.w = w
+    x.counted = counted
+    x.hosted = true
+    x.suspend = suspend
+    x.f = &w^.fns[fi]
+    x.o = take(x.f)
+    u32 nslots = u32(#len(x.f^.slot_ty))
+    for _ in 0..<nslots:
+        x.field = #append(x.field, ir.NONE)
+        x.local = #append(x.local, ir.NONE)
+    x.cur = block(&x)
+    u32 root = inside(&x, 0, 0, 0)
+    build(&x, 0, u32(#len(x.o.op)), root)
+    liveness(&x)
+    // Live where a state begins, the first among them: the parameters it reads.
+    ref []bool keep = #make([]bool, i64(nslots))
+    defer #delete(keep)
+    for s in 1..<nslots:
+        keep[s] = (x.f^.slot_flags[s] & ir.S_ADDR_TAKEN) != 0 || x.live_in[i64(s)]
+    for it in x.items:
+        if it.kind != I_AWAIT: continue
+        for s in 1..<nslots:
+            if x.live_in[i64(it.to) * i64(nslots) + i64(s)]: keep[s] = true
+    fields^ = #append(fields^, u32(types.P_I32))
+    for s in 0..<nslots:
+        if keep[s]:
+            x.field[s] = u32(#len(fields^))
+            fields^ = #append(fields^, x.f^.slot_ty[s])
+        if s < x.f^.params: at^ = #append(at^, x.field[s])
+    for s in owned:
+        if x.field[s] != ir.NONE: held^ = #append(held^, x.field[s])
+    x.frame_ty = w^.t.tuple(fields^[:])
+    u32 ptr = w^.t.ptr_of(x.frame_ty)
+
+    ^ir.Fn r = &w^.fns[ri]
+    x.g = r
+    u32 vm = new_slot(r, x.f^.slot_ty[0], ir.S_PARAM)
+    u32 frame = new_slot(r, counted, ir.S_PARAM)
+    r^.params = 2
+    x.frame = new_slot(r, ptr, ir.S_TEMP)
+    u32 raw = new_slot(r, u32(types.P_RAWPTR), ir.S_TEMP)
+    x.local[0] = vm
+    [2]u32 of = [ir.at(r, vm), ir.at(r, frame)]
+    u32 ref_ = call_ref(w, r, body_of)
+    _ = ir.op(r, ir.O_CALL, 0, u32(types.P_RAWPTR), 0, ir.at(r, raw), ref_)
+    ir.arg(r, of[0])
+    ir.arg(r, of[1])
+    convert(&x, ir.at(r, x.frame), ir.CV_FROM_RAWPTR, ptr, ir.at(r, raw))
+    r^.glob_pkg = #append(r^.glob_pkg, ..x.f^.glob_pkg)
+    r^.glob_name = #append(r^.glob_name, ..x.f^.glob_name)
+    r^.glob_ty = #append(r^.glob_ty, ..x.f^.glob_ty)
+    for s in 1..<nslots:
+        if x.field[s] == ir.NONE: x.local[s] = new_slot(r, x.f^.slot_ty[s], ir.S_TEMP)
+    dispatch(&x, r)
+    if ir.verify(r) != ir.NONE: x.refused = "the split IR does not verify"
+    stats^.ops_after += i64(ir.count(r))
+    return x.refused

@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.8 -->
-<!-- commit f4253b706f10 (dirty) -->
+<!-- dadoc 1.0.0-rc.12 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:math
 
 core:math — the scalar mathematics a program reaches for: roots and powers,
@@ -51,16 +51,16 @@ place, most of them correctly rounded in practice). The Dado ones in
 the musl and msun originals they transliterate are, and the tests hold
 them to that against the hosted C library. The exact functions are exact.
 
-**No `f32` variants.** Every function takes and answers `f64`. An `f32`
-widens to `f64` exactly, and narrowing the answer back rounds once; for
-`root` that double rounding is still correctly rounded (53 bits is more
-than twice 24 plus two), and for the rest it adds at most half a unit of
-the `f32`. A second set of names would double the surface for no answer a
-caller cannot already get with `f32(math.sine(f64(x)))`. Nor are there
-generic front doors: a `where T is float` door would refuse an `i32`
-argument that widens to `f64` today. The generic
-functions at the bottom (`min`, `max`, `clamp`, `power`, `sign`, `lerp`,
-`smoothstep`) do take `f32`, since they need nothing from a library.
+**The `f32` forms.** Every `<math.h>` restatement takes and answers `f64`.
+The angle, power and logarithm functions also have an `_f32` form, which is
+exactly `f32(math.sine(f64(x)))`: the `f64` function, rounded once more. A
+shader has no `f64`, and there these forms are the device's own `f32`
+functions, accurate to the device's bound and not to the CPU's last bit.
+They have names of their own because there is no overloading and a
+`where T is float` door would refuse an `i32` argument that widens to
+`f64` today. The generic functions at the bottom (`min`, `max`, `clamp`,
+`power`, `sign`, `lerp`, `smoothstep`, `step`, `fract`, `mod`) do take
+`f32`, since they need nothing from a library.
 
 **Linking.** `<math.h>` needs `-lm` on Linux and the BSDs and accepts it on
 macOS and on Windows (MinGW's `libm` is an empty archive there, the
@@ -107,7 +107,7 @@ them. **Failure:** none. A domain error answers a NaN (`root(-1.0)`,
 
 ## Declarations
 
-248 declarations, 59 public.
+269 declarations, 78 public.
 
 * `f64 abs(f64 x)` — `|x|`: `x` with its sign bit cleared, so `abs(-0.0)` is `0.0` and a…
 * `f64 with_sign_of(f64 x, f64 sign)` — `x` with the sign of `sign`: its magnitude, negated when `sign`'s sign bit…
@@ -159,6 +159,22 @@ them. **Failure:** none. A domain error answers a NaN (`root(-1.0)`,
 * `f64 hyperbolic_sine(f64 x)` — The hyperbolic sine. C's `sinh`.
 * `f64 hyperbolic_cosine(f64 x)` — The hyperbolic cosine. C's `cosh`.
 * `f64 hyperbolic_tangent(f64 x)` — The hyperbolic tangent, in [-1, 1]. C's `tanh`.
+* `f32 radians_f32(f32 degrees)` — `radians` in `f32`: one `f32` multiply, the same in a shader.
+* `f32 degrees_f32(f32 radians)` — `degrees` in `f32`: one `f32` multiply, the same in a shader.
+* `f32 root_f32(f32 x)` — `root` of an `f32`, correctly rounded, in a shader too as far as its `sqrt` is.
+* `f32 abs_f32(f32 x)` — `abs` of an `f32`: the sign bit cleared, the same in a shader.
+* `f32 sine_f32(f32 x)` — `sine` of an `f32`.
+* `f32 cosine_f32(f32 x)` — `cosine` of an `f32`.
+* `f32 tangent_f32(f32 x)` — `tangent` of an `f32`.
+* `f32 arcsine_f32(f32 x)` — `arcsine` of an `f32`. A shader's answer outside [-1, 1] is not defined.
+* `f32 arccosine_f32(f32 x)` — `arccosine` of an `f32`. A shader's answer outside [-1, 1] is not defined.
+* `f32 arctangent_f32(f32 x)` — `arctangent` of an `f32`.
+* `f32 angle_f32(f32 y, f32 x)` — `angle` of two `f32`s; `angle_f32(0.0, 0.0)` is 0 in a shader too.
+* `f32 raised_f32(f32 base, f32 exponent)` — `raised` in `f32`, with `pow`'s special cases, in a shader too.
+* `f32 e_to_f32(f32 x)` — `e_to` of an `f32`.
+* `f32 two_to_f32(f32 x)` — `two_to` of an `f32`.
+* `f32 ln_f32(f32 x)` — `ln` of an `f32`. A shader's answer at or below 0 is not defined.
+* `f32 log_2_f32(f32 x)` — `log_2` of an `f32`. A shader's answer at or below 0 is not defined.
 * `$T min(T a, T b) where T is scalar` — The smaller of `a` and `b`; `a` on a tie.
 * `$T max(T a, T b) where T is scalar` — The larger of `a` and `b`; `a` on a tie.
 * `$T clamp(T x, T low, T high) where T is scalar` — `x` held to [`low`, `high`].
@@ -166,5 +182,8 @@ them. **Failure:** none. A domain error answers a NaN (`root(-1.0)`,
 * `$B power(B base, $P exponent) where B is float && P is int` — `base` raised to a whole-number power, by squaring.
 * `$T lerp(T a, T b, T t) where T is float` — The point `t` of the way from `a` to `b`: `a` at 0, `b` at 1, and beyond…
 * `$T smoothstep(T edge0, T edge1, T x) where T is float` — 0 at or below `edge0`, 1 at or above `edge1`, and the cubic 3u^2 - 2u^3…
+* `$T step(T edge, T x) where T is float` — 0 below `edge`, 1 at or above it. GLSL's `step`; a NaN `x` answers 1.
+* `$T fract(T x) where T is float` — `x` less the whole number at or below it: GLSL's `fract`, never negative.
+* `$T mod(T x, T y) where T is float` — The remainder that takes `y`'s sign, `x - y * floor(x / y)`: GLSL's `mod`.
 * `$T gcd(T a, T b) where T is int` — The greatest common divisor of `a` and `b`, never negative:
 * `$T lcm(T a, T b) where T is int` — The least common multiple of `a` and `b`, never negative: `lcm(4, 6)` is…

@@ -1,0 +1,255 @@
+// The window. `--window` starts the viewer (one C program over sokol, built once), which draws the
+// compiler's GLSL with the GPU; it asks `--serve` of this tool for everything else, so a shape, a
+// camera or a uniform is chosen by the same code as for a still.
+//
+// A request is a line: `frame TIME YAW PITCH MOUSE_X MOUSE_Y WIDTH HEIGHT RELOAD`. The answer is
+// `OK N` and N bytes of records as in a job file, or `ERR` with the compiler's message already on
+// stderr, and the viewer keeps what it had.
+package main
+
+import "./softgpu"
+import "core:fmt"
+import "core:io"
+import "core:json"
+import "core:mem/arena"
+import "core:os"
+import "core:strings"
+
+const u32 V_VERTEX = 20        // GLSL text
+const u32 V_FRAGMENT = 21      // GLSL text
+const u32 V_STREAM = 22        // index = slot: `step stride` then `location scalar n offset name` lines
+const u32 V_UNIFORM = 23       // index = resource: `name type count offset` lines
+const u32 V_TEXTURE = 24       // index = unit: `texture sampler name`
+const u32 V_ANIMATED = 25      // present when the picture changes with time
+const u32 V_FIELDS = 26        // the uniforms, a line each (fields.dado)
+const u32 V_NOTE = 27          // a line for the panel
+const u32 V_CLIP = 28          // text for the clipboard
+const u32 V_TABLE = 30         // index = resource: `unit name stride` of a buffer read as a texture
+const u32 V_OUTPUTS = 29       // `writes_depth 0|1`, then `name type n` for each colour output
+
+int window(^Options o, [][]const char8 args):
+    Tools t
+    if !find_tools(&t): return 1
+    try []const char8 me = os.executable_path() else: return 1
+    []const char8 source = ""
+    if !read_text(o.file, &source):
+        fmt.eprintln("dado shader: cannot read ", o.file)
+        return 1
+    if strings.contains(source, "@compute"):
+        fmt.eprintln("dado shader: a kernel has no picture, so it has no window; run it without --window")
+        return 1
+    ref [][]const char8 argv
+    argv = #append(argv, env("DADO_SHADER_VIEWER", keep(#format(directory(me), "/dado-shader-view"))))
+    const [3][]const char8 NAMES = ("--time", "--yaw", "--pitch")
+    [3]f64 values = [o.time, o.yaw, o.pitch]
+    for k in 0..<3:
+        argv = #append(argv, NAMES[k])
+        argv = #append(argv, keep(#format(values[k])))
+    argv = #append(argv, "--size")
+    argv = #append(argv, keep(#format(o.width, "x", o.height)))
+    bool sized = false
+    for a in args:
+        if a == "--size": sized = true
+    if sized: argv = #append(argv, "--sized")
+    if o.no_top: argv = #append(argv, "--no-top")
+    if o.paused: argv = #append(argv, "--paused")
+    if o.accessory: argv = #append(argv, "--accessory")
+    if #len(o.capture) > 0:
+        argv = #append(argv, "--capture")
+        argv = #append(argv, o.capture)
+    argv = #append(argv, "--watch")
+    argv = #append(argv, o.file)
+    argv = #append(argv, "--cache")
+    argv = #append(argv, t.cache)
+    argv = #append(argv, "--")
+    argv = #append(argv, keep(me))
+    argv = #append(argv, "--serve")
+    for i in 1..<#len(args):
+        if args[i] != "--window": argv = #append(argv, args[i])
+    return status_of(argv[:])
+
+// The compiler for the window's profile, with whatever it says kept off the answers' stream.
+private bool glsl(^Tools t, ^Options o, []const char8 stem):
+    ref [][]const char8 sh
+    const [4][]const char8 HEAD = ("sh", "-c", "exec \"$@\" 1>&2", "sh")
+    for a in HEAD:
+        sh = #append(sh, a)
+    sh = #append(sh, t.dadoc)
+    for a in target_flags():
+        sh = #append(sh, a)
+    sh = #append(sh, keep(#format("--collections=", t.collections)))
+    sh = #append(sh, "--experimental-shader=glsl410")
+    sh = #append(sh, "-o")
+    sh = #append(sh, stem)
+    sh = #append(sh, o.file)
+    return status_of(sh[:]) == 0
+
+void add_text(^ref []u8 out, u32 tag, i64 index, []const char8 text):
+    record_text(out, tag, index, text)
+
+// What the viewer builds its program from.
+private bool describe(^json.Value root, ^Shader s, []const char8 stem, ^ref []u8 out):
+    if #len(s.kernels) > 0:
+        fmt.eprintln("dado shader: a kernel has no picture, so it has no window; run it without --window")
+        return false
+    []const char8 vs = ""
+    []const char8 fs_ = ""
+    if !read_text(keep(#format(stem, ".vert")), &vs) || !read_text(keep(#format(stem, ".frag")), &fs_): return false
+    add_text(out, V_VERTEX, 0, vs)
+    add_text(out, V_FRAGMENT, 0, fs_)
+    i64 location = 0
+    for slot in 0..<#len(s.streams):
+        Stream sm = s.streams[slot]
+        []const char8 d = keep(#format("instance " if sm.instance else "vertex ", sm.stride, "\n"))
+        for a in sm.attributes:
+            []const char8 name = a.name
+            try json.Value names = root.get("gl_attributes") else: return false
+            try json.Value n = names.at(location) else: return false
+            try []const char8 text = n.text() else: return false
+            name = text
+            d = keep(#format(d, location, " ", a.scalar, " ", a.n, " ", a.offset, " ", name, "\n"))
+            location += 1
+        add_text(out, V_STREAM, slot, d)
+    []const char8 outs = keep(#format("writes_depth ", 1 if #len(s.depth_output) > 0 else 0, "\n"))
+    for v in s.outputs:
+        outs = keep(#format(outs, v.name, " ", v.scalar, " ", v.n, "\n"))
+    if #len(s.outputs) == 0: outs = keep(#format(outs, "colour f32 4\n"))
+    add_text(out, V_OUTPUTS, 0, outs)
+    bool animated = false
+    try json.Value rs = root.get("resources") else: return false
+    for i in 0..<rs.len():
+        try json.Value r = rs.at(i) else: continue
+        try json.Value us = r.get("gl_uniforms") else: continue
+        []const char8 d = ""
+        for k in 0..<us.len():
+            try json.Value u = us.at(k) else: continue
+            d = keep(#format(d, text_of(u, "name"), " ", text_of(u, "type"), " ", int_of(u, "count"), " ", int_of(u, "offset"), "\n"))
+        add_text(out, V_UNIFORM, i, d)
+    for i in 0..<#len(s.resources):
+        Res r = s.resources[i]
+        if #len(r.table) > 0: add_text(out, V_TABLE, i, keep(#format(r.unit, " ", r.table, " ", r.stride)))
+    for r in s.resources:
+        if r.kind != "uniform": continue
+        for l in r.leaves:
+            []const char8 full = keep(#format(r.name, l.path))
+            if is_time(full, l.n): animated = true
+    for i in 0..<count_of(root^, "combined"):
+        try json.Value all = root.get("combined") else: break
+        try json.Value c = all.at(i) else: continue
+        []const char8 texture_ = text_of(c, "texture")
+        []const char8 sampler_ = text_of(c, "sampler")
+        i64 ti = -1
+        i64 si = -1
+        for k in 0..<#len(s.resources):
+            if s.resources[k].name == texture_: ti = k
+            if s.resources[k].name == sampler_: si = k
+        // A texture read by address alone has no sampler.
+        if ti < 0 || si < 0 && #len(sampler_) > 0: continue
+        add_text(out, V_TEXTURE, int_of(c, "unit"), keep(#format(ti, " ", si, " ", text_of(c, "name"))))
+    if animated: add_text(out, V_ANIMATED, 0, "1")
+    return true
+
+private bool say(^ref []u8 out):
+    ref []char8 text = text_of_bytes(out^[:])
+    fmt.println("OK ", #len(out^))
+    _ = io.write_bytes(io.stdout(), text[:])
+    _ = io.flush(io.stdout())
+    return true
+
+private ref []char8 text_of_bytes([]const u8 b):
+    ref []char8 t = #make([]char8, #len(b))
+    for i in 0..<#len(b):
+        t[i] = char8(b[i])
+    return t
+
+private bool load([]const char8 facts, []const char8 stem, ^Shader s, ^ref []u8 out):
+    try json.Document doc = json.parse_text(facts) else: return false
+    json.Value root = doc.root()
+    return reflect(&root, s) && describe(&root, s, stem, out)
+
+bool serve(^Options o):
+    Server v
+    if !find_tools(&v.tools): return false
+    o.quiet = true
+    v.stem = keep(#format(v.tools.work, "/shader"))
+    // What a picture that is only asked for again takes is given back after it: the window asks
+    // sixty times a second, for hours.
+    arena.Arena scratch = arena.over(#heap)
+    for:
+        try ref []char8 request = io.read_line(io.stdin()) else: break
+        bool going = true
+        []const char8 line = strings.trim(request[:])
+        if strings.starts_with(line, "frame ") && strings.ends_with(line, " 1"): going = asked_for(o, &v, line)
+        else:
+            using arena.allocator(&scratch):
+                going = asked_for(o, &v, line)
+            arena.reset(&scratch)
+        #delete(request)
+        if !going: break
+    return true
+
+private type Server:
+    Tools tools
+    []const char8 stem
+    Shader s
+    []const char8 source
+    bool loaded
+    Asked asked
+
+// One line from the window; false ends the conversation.
+private bool asked_for(^Options o, ^Server sv, []const char8 request):
+    ref [][]const char8 w = strings.split(request, " ")
+    if #len(w) > 0 && w[0] != "frame":
+        if sv^.loaded: heard(o, &sv^.s, w, &sv^.asked)
+        return true
+    if #len(w) != 9: return false
+    [7]f64 v
+    bool ok = true
+    for k in 0..<7:
+        ok = number(w[k + 1], &v[k]) && ok
+    if !ok: return false
+    o.time = v[0]
+    o.yaw = v[1]
+    o.pitch = v[2]
+    o.mouse_x = v[3]
+    o.mouse_y = v[4]
+    o.width = i64(v[5])
+    o.height = i64(v[6])
+    bool reload = w[8] == "1"
+    ref []u8 out
+    // A new program is taken only whole: what was loaded stays until every step has worked.
+    Shader next
+    []const char8 next_source = sv^.source
+    bool fine = true
+    if reload:
+        fine = read_text(o.file, &next_source) && glsl(&sv^.tools, o, sv^.stem)
+        []const char8 facts = ""
+        fine = fine && read_text(keep(#format(sv^.stem, ".json")), &facts)
+        fine = fine && load(facts, sv^.stem, &next, &out)
+    else: fine = sv^.loaded
+    ref []Printed printed
+    // What is held for the new program: the first time what the command line and the saved file
+    // say, later what was held and still has the same name and type.
+    ref []Given before = o.held
+    if fine && reload:
+        if sv^.loaded: still_held(o, &next)
+        else: fine = first_held(o, &next)
+    if fine:
+        o.no_textures = !reload
+        if reload: fine = scene(o, &next, next_source, sv^.tools.work, &out, &printed)
+        else: fine = scene(o, &sv^.s, sv^.source, sv^.tools.work, &out, &printed)
+    if !fine && reload: o.held = before
+    if fine:
+        if reload:
+            sv^.s = next
+            sv^.source = next_source
+            sv^.loaded = true
+        if reload || sv^.asked.fields || o.width != sv^.asked.width || o.height != sv^.asked.height: add_text(&out, V_FIELDS, 0, fields(o, &sv^.s))
+        answer(&sv^.asked, &out)
+        sv^.asked.width = o.width
+        sv^.asked.height = o.height
+        _ = say(&out)
+    else:
+        fmt.println("ERR")
+        _ = io.flush(io.stdout())
+    return true

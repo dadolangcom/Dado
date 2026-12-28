@@ -1,0 +1,251 @@
+// The tiny heap of the counting and async experiment; `rt_` functions are never instrumented.
+@ownership(full)
+package main
+
+import "core:fmt"
+
+// A counted reference: 1 + an index into the cells, 0 is nil. `distinct`: a one-slot record
+// is the same type as its slot, which would make every `u32` counted.
+distinct type Rc: u32
+
+type Cell:
+    i32 count
+    i32 cls
+    rawptr p
+
+type Promise:
+    i32 state
+    i64 value
+    Rc obj
+    ref []Waiter waiters
+
+type Waiter:
+    void(rawptr) resume
+    void(rawptr) drop
+    rawptr frame
+
+// A stand-in for a counted string: immutable to the program, rewritten in place when unshared.
+type Text:
+    i64 value
+
+const i32 PROMISE = 0
+const i32 TEXT = -1
+
+// A handle is never reused, so a stale one traps here; each object is its own allocation.
+ref []Cell rt_cells
+ref []Waiter rt_queue
+i64 rt_head
+i64 rt_live_count
+i64 rt_retains
+i64 rt_releases
+i64 rt_in_place
+i64 rt_copied
+
+Rc rt_new(i32 cls, rawptr p):
+    rt_cells = #append(rt_cells, Cell(1, cls, p))
+    rt_live_count += 1
+    return Rc(u32(#len(rt_cells)))
+
+i64 rt_index(Rc r):
+    i64 i = i64(u32(r)) - 1
+    if i < 0 || i >= #len(rt_cells): #panic("nil or wild reference")
+    if rt_cells[i].count <= 0: #panic("use after free of object ", u32(r))
+    return i
+
+rawptr rt_ptr(Rc r):
+    return rt_cells[rt_index(r)].p
+
+void rt_retain(Rc r):
+    if u32(r) == 0: return
+    rt_retains += 1
+    rt_cells[rt_index(r)].count += 1
+
+void rt_release(Rc r):
+    if u32(r) == 0: return
+    rt_releases += 1
+    i64 i = rt_index(r)
+    rt_cells[i].count -= 1
+    if rt_cells[i].count > 0: return
+    rt_live_count -= 1
+    i32 cls = rt_cells[i].cls
+    rawptr p = rt_cells[i].p
+    rt_cells[i].p = nil
+    if cls == PROMISE:
+        ^Promise q = ^Promise(p)
+        if #len(q^.waiters) != 0: #panic("a promise died with waiters")
+        rt_release(q^.obj)
+        #delete(q^.waiters)
+        rt_free(p)
+        return
+    if cls != TEXT: rt_dispose(cls, p)
+    rt_free(p)
+
+// Raw memory: under ownership full a `ref T` cannot be handed to a type-erased table (LNT0831).
+foreign "stdlib.h":
+    rawptr calloc(u64 n, u64 size)
+    void free(rawptr p)
+
+rawptr rt_alloc(i64 n):
+    rawptr p = calloc(1, u64(n))
+    if p == nil: #panic("out of memory")
+    return p
+
+void rt_free(rawptr p):
+    free(p)
+
+Rc rt_text(i64 v):
+    ^Text t = ^Text(rt_alloc(i64(#size(Text))))
+    t^.value = v
+    return rt_new(TEXT, rawptr(t))
+
+i64 rt_value(Rc s):
+    ^Text t = ^Text(rt_ptr(s))
+    return t^.value
+
+// `s += x`: takes over the caller's reference to `s` and answers one.
+Rc rt_append(Rc s, i64 x):
+    i64 i = rt_index(s)
+    i64 v = (rt_value(s) * 31 + x) % 1000003
+    if rt_cells[i].count == 1:
+        rt_in_place += 1
+        ^Text t = ^Text(rt_cells[i].p)
+        t^.value = v
+        return s
+    rt_copied += 1
+    Rc r = rt_text(v)
+    rt_release(s)
+    return r
+
+Rc rt_promise():
+    ^Promise q = ^Promise(rt_alloc(i64(#size(Promise))))
+    return rt_new(PROMISE, rawptr(q))
+
+private ^Promise rt_of(Rc r):
+    return ^Promise(rt_ptr(r))
+
+// As `rt_append`, and it can fail: then it took nothing over.
+!Rc rt_append_or(Rc s, i64 x):
+    if x < 0: fail 1
+    return rt_append(s, x)
+
+Rc rt_ret(i64 v):
+    Rc r = rt_promise()
+    ^Promise q = rt_of(r)
+    q^.state = 1
+    q^.value = v
+    return r
+
+Rc rt_reject(i32 code):
+    Rc r = rt_promise()
+    ^Promise q = rt_of(r)
+    q^.state = 2
+    q^.value = i64(code)
+    return r
+
+Rc rt_ret_obj(Rc v):
+    Rc r = rt_ret(0)
+    rt_retain(v)
+    ^Promise q = rt_of(r)
+    q^.obj = v
+    return r
+
+private void rt_settle(Rc to, i32 state, i64 value):
+    ^Promise q = rt_of(to)
+    if q^.state != 0: return
+    q^.state = state
+    q^.value = value
+    for w in q^.waiters:
+        rt_queue = #append(rt_queue, w)
+    #delete(q^.waiters)
+    q^.waiters = nil
+
+void rt_resolve(Rc to, i64 value):
+    rt_settle(to, 1, value)
+
+// An async function's `return`: its own promise takes what `from` holds.
+void rt_complete(Rc to, Rc from):
+    ^Promise f = rt_of(from)
+    ^Promise q = rt_of(to)
+    rt_retain(f^.obj)
+    rt_release(q^.obj)
+    q^.obj = f^.obj
+    rt_settle(to, f^.state, f^.value)
+
+// One turn: a settled promise queues the frame now, a pending one when it settles.
+void rt_suspend(Rc on, void(rawptr) resume, void(rawptr) drop, rawptr frame):
+    ^Promise q = rt_of(on)
+    if q^.state == 0: q^.waiters = #append(q^.waiters, Waiter(resume, drop, frame))
+    else: rt_queue = #append(rt_queue, Waiter(resume, drop, frame))
+
+i64 rt_take(Rc p):
+    ^Promise q = rt_of(p)
+    if q^.state != 1: #panic("await of a rejected promise with no try")
+    return q^.value
+
+!i64 rt_try_take(Rc p):
+    ^Promise q = rt_of(p)
+    if q^.state == 2: fail i32(q^.value)
+    return q^.value
+
+Rc rt_take_obj(Rc p):
+    ^Promise q = rt_of(p)
+    rt_retain(q^.obj)
+    return q^.obj
+
+!Rc rt_try_take_obj(Rc p):
+    ^Promise q = rt_of(p)
+    if q^.state == 2: fail i32(q^.value)
+    rt_retain(q^.obj)
+    return q^.obj
+
+// The await markers: the pass replaces every call of one, so these never run.
+i64 rt_await(Rc p):
+    #panic("rt_await was not lowered")
+
+!i64 rt_try_await(Rc p):
+    #panic("rt_try_await was not lowered")
+
+Rc rt_await_obj(Rc p):
+    #panic("rt_await_obj was not lowered")
+
+!Rc rt_try_await_obj(Rc p):
+    #panic("rt_try_await_obj was not lowered")
+
+// Runs up to `n` queued continuations (all of them when `n` is negative).
+void rt_drain(i64 n = -1):
+    i64 done = 0
+    for rt_head < #len(rt_queue) && done != n:
+        Waiter w = rt_queue[rt_head]
+        rt_head += 1
+        done += 1
+        w.resume(w.frame)
+
+// Drops every suspended task half way, queued or waiting.
+void rt_abandon():
+    ref []Waiter all
+    for i in rt_head..<#len(rt_queue):
+        all = #append(all, rt_queue[i])
+    rt_head = #len(rt_queue)
+    for c in rt_cells:
+        if c.count <= 0 || c.cls != PROMISE: continue
+        ^Promise q = ^Promise(c.p)
+        for w in q^.waiters:
+            all = #append(all, w)
+        #delete(q^.waiters)
+        q^.waiters = nil
+    for w in all:
+        w.drop(w.frame)
+    #delete(all)
+
+i64 rt_live():
+    return rt_live_count
+
+void rt_done():
+    fmt.println("live=", rt_live_count)
+    if rt_in_place + rt_copied > 0: fmt.eprintln("appends: ", rt_in_place, " in place, ", rt_copied, " copied")
+    #delete(rt_cells)
+    #delete(rt_queue)
+
+i32 rt_counts():
+    fmt.eprintln("retains=", rt_retains, " releases=", rt_releases)
+    return 0

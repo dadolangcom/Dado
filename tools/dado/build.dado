@@ -454,6 +454,9 @@ i32 package_command(^Options o):
         try os.set_env("DADO_TARGET", "wasm32-unknown-web") else:
             die("cannot set DADO_TARGET for --target=web")
     g_html_flag = web_flags(o)
+    if o.leaks:
+        []const char8 why = leaks_refusal(o.release && !o.debug, o.sanitize, o.sanitize_kind, targets_web() || o.target == "js", o.cc)
+        if #len(why) > 0: die(why)
     []const char8 cwd = working_dir()
     if cmd == "test" && #len(o.manifest) > 0:
         die(txt(#format("--manifest= writes files beside a build, which `dado test` does not make. Try: dado build ", o.pkg, " --manifest=", o.manifest)))
@@ -507,7 +510,11 @@ private i32 check(^Plan p, ^Options o):
         if !check_once(c, g_check_test_file, p.pkg_abs, o): return 1
         say_green("ok", txt(#format(" ", p.name)))
         return 0
-    if !check_once(c, "", p.pkg_abs, o): return 1
+    if !check_once(c, "", p.pkg_abs, o):
+        // Said, so the findings shown are never read as the test files' too.
+        if o.check_tests && holds_tests(p.pkg_abs):
+            note_err("@test files not checked: the package has findings above. Fix them and run again")
+        return 1
     bool passed = true
     ref [][]const char8 tests = test_files_of(p, o)
     defer #delete(tests)
@@ -593,6 +600,16 @@ private ref [][]const char8 test_files_of(^Plan p, ^Options o):
     for t in tests:
         out = #append(out, t.path)
     return out
+
+// Whether the directory `pkg` holds an `@test` file of its own.
+private bool holds_tests([]const char8 pkg):
+    if !is_dir(pkg): return false
+    []const char8 dir = clean_path(pkg)
+    fs.Listing l = fs.walk(dir)
+    defer l.destroy()
+    for e in l.entries:
+        if !e.is_dir && strings.ends_with(e.path, ".dado") && clean_path(dir_of(e.path)) == dir && is_test_file(e.path): return true
+    return false
 
 // Whether the file at `file` is an `@test` file: `@test` opens it, after
 // any comments.
@@ -792,23 +809,106 @@ private []const char8 brew_prefix():
     g_brew = first_line(c, true)
     return g_brew
 
+// Why `--leaks` cannot work with these switches, or "" when the compiler is left to ask.
+[]const char8 leaks_refusal(bool release, bool sanitize, []const char8 kind, bool web, []const char8 cc):
+    if release: return "`--leaks` needs a sanitized dev build, and `--release` is not one: drop one of the two"
+    if web: return "`--leaks` cannot work on the web: there is no LeakSanitizer runtime there. Run it natively"
+    if !sanitize: return "`--leaks` needs C's AddressSanitizer: drop --no-c-sanitize, --no-sanitize or --sanitize=dado"
+    if kind == "thread": return "`--leaks` cannot work with the thread sanitizer: a program takes one of the two, so run them apart"
+    []const char8 name = path.base(cc)
+    if strings.starts_with(name, "tcc"): return "`--leaks` cannot work with --cc tcc, which has no sanitizers: --cc gcc or clang, or drop --cc"
+    if strings.starts_with(name, "zig"): return "`--leaks` cannot work with --cc zig, which has no LeakSanitizer: --cc gcc or clang, or drop --cc"
+    return ""
+
+private bool g_leaks
+
+// Whether this `--leaks` run's standard error `said` holds LeakSanitizer's report.
+bool leaked([]const char8 said):
+    return g_leaks && strings.contains(said, "LeakSanitizer: detected memory leaks")
+
+// Builds `program` with `cc` and these flags and runs it after `before`'s words: whether it
+// built, how the run ended, and what the run (or the failed build) printed.
+(bool built, i32 status, []const char8 said) probe_says(const Compiler cc, [][]const char8 cflags, [][]const char8 ldflags, []const char8 program, []const []const char8 before):
+    ref []char8 tmp = os.temp_dir()
+    []const char8 tmp_dir = txt(tmp)
+    []const char8 probe_c = txt(#format(tmp_dir, "/dado-say-probe-", os.pid(), ".c"))
+    []const char8 probe_bin = txt(#format(tmp_dir, "/dado-say-probe-", os.pid()))
+    try fs.write_file(probe_c, program) else:
+        return (false, 0, "cannot write the probe program")
+    defer remove_quietly(probe_c)
+    Command c = command_of(cc.words[:])
+    defer c.destroy()
+    add_all(&c, cflags)
+    add(&c, probe_c)
+    add(&c, "-o")
+    add(&c, probe_bin)
+    add_all(&c, ldflags)
+    Captured made = capture_merged(c)
+    defer made.destroy()
+    if !made.started || made.status != 0: return (false, made.status, made.kept())
+    defer remove_quietly(probe_bin)
+    Command ran = command_of(before) if #len(before) > 0 else command(probe_bin)
+    defer ran.destroy()
+    if #len(before) > 0: add(&ran, probe_bin)
+    Captured r = capture_merged(ran)
+    defer r.destroy()
+    return (true, r.status, r.kept())
+
+// A program that loses its blocks, run with leaks asked for: what it printed when none was seen.
+(bool caught, []const char8 said) leak_probe(const Compiler cc, [][]const char8 cflags, [][]const char8 ldflags):
+    []const char8 program = "#include <stdlib.h>\nvoid *volatile kept;\nint main(void) { for (int i = 0; i < 16; i++) kept = malloc(64); kept = 0; return 0; }\n"
+    // Through `env`, so the user's ASAN_OPTIONS does not answer for the compiler.
+    [2][]const char8 asked = ["env", "ASAN_OPTIONS=detect_leaks=1"]
+    (bool built, i32 _, []const char8 said) = probe_says(cc, cflags, ldflags, program, asked[:])
+    return (built && strings.contains(said, "LeakSanitizer: detected memory leaks"), said)
+
+// Why `--sanitize=thread` cannot run here: no runtime to build with, or the program's own error.
+[]const char8 thread_refusal([]const char8 cc, bool built, i32 status, []const char8 said):
+    if !built:
+        return txt(#format(cc, " cannot build and run a -fsanitize=thread program here.\n  install its runtime (Ubuntu: libtsan2 for gcc, libclang-rt-dev for clang), or --cc the other."))
+    if status == 0:
+        return txt(#format(cc, " built a -fsanitize=thread program that failed when first run and ran the second time: run the command again."))
+    []const char8 own = strings.trim(said)
+    if #len(own) == 0: own = txt(#format("nothing, and exited ", status))
+    return txt(#format(cc, " builds a -fsanitize=thread program here, and it fails when run, saying:\n", indented(own), "  The runtime is there: what stops it is in those lines."))
+
+// `--leaks` stops the run by name where `cc` cannot report a leak.
+private void require_leaks(const Compiler cc, [][]const char8 cflags, [][]const char8 ldflags, i32 probe):
+    if cc.zig: die("`--leaks`: the pinned zig has no AddressSanitizer or LeakSanitizer runtime, and no gcc or clang here has one.\n  Install one's (Ubuntu: libasan8 for gcc, libclang-rt-dev for clang), or name one with --cc.")
+    if probe != PROBE_RAN: die(txt(#format("`--leaks`: ", cc.name, " cannot build and run an AddressSanitizer program here: --cc another compiler")))
+    (bool caught, []const char8 said) = leak_probe(cc, cflags, ldflags)
+    if !caught:
+        []const char8 shown_said = strings.trim(said)
+        if #len(shown_said) == 0: shown_said = "nothing: it exited without a word about the blocks it lost"
+        die(txt(#format("`--leaks`: ", cc.name, " has no working LeakSanitizer here; a probe program that leaks said:\n", indented(shown_said), "  Run it on Linux, or --cc a compiler whose AddressSanitizer reports leaks.")))
+    g_leaks = true
+    ([]const char8 own, bool set) = env("ASAN_OPTIONS")
+    if set && strings.contains(own, "detect_leaks=0"):
+        warn("`--leaks`: your ASAN_OPTIONS says detect_leaks=0, which wins: no leak will be reported")
+
 // The compile and link flags a sanitized build takes with compiler `cc`, or
 // none: `on` false, or this compiler cannot build and run a sanitized
 // program here. `kind` is `address` or `thread`. A missing runtime is a
 // warning and an unsanitized build for `address`, and an error for `thread`,
 // which somebody asked for by name. Each runtime's options are defaulted in
 // the environment, never forced.
-(ref [][]const char8 cflags, ref [][]const char8 ldflags, bool on) configure_sanitizers(const Compiler cc, bool on, []const char8 kind):
+(ref [][]const char8 cflags, ref [][]const char8 ldflags, bool on) configure_sanitizers(const Compiler cc, bool on, []const char8 kind, bool leaks = false):
     if !on: return (#make([][]const char8, 0), #make([][]const char8, 0), false)
     if kind == "thread":
         (ref [][]const char8 tc, ref [][]const char8 tl) = sanitizer_words(setting("CFLAGS_SANITIZE_THREAD"), setting("LDFLAGS_SANITIZE_THREAD"), cc.zig)
-        if cached_probe(cc, tc[:], tl[:]) != PROBE_RAN:
-            die(txt(#format(cc.name, " cannot build and run a -fsanitize=thread program here.\n  install its runtime (Ubuntu: libtsan2 for gcc, libclang-rt-dev for clang), or --cc the other.")))
+        i32 thread_probe = cached_probe(cc, tc[:], tl[:])
+        if thread_probe == PROBE_HUNG:
+            die(txt(#format(cc.name, " builds a -fsanitize=thread program here, and it did not exit in ", PROBE_LIMIT_MS / 1000, " s: --cc another compiler")))
+        if thread_probe != PROBE_RAN:
+            []const []const char8 as_is
+            (bool built, i32 status, []const char8 said) = probe_says(cc, tc[:], tl[:], "int main(void) { return 0; }\n", as_is)
+            die(thread_refusal(cc.name, built, status, said))
         default_env("TSAN_OPTIONS", setting("TSAN_OPTIONS_DEFAULT"))
         default_env("UBSAN_OPTIONS", setting("UBSAN_OPTIONS_DEFAULT"))
         return (tc, tl, true)
     (ref [][]const char8 ac, ref [][]const char8 al) = sanitizer_words(setting("CFLAGS_SANITIZE"), setting("LDFLAGS_SANITIZE"), cc.zig)
     i32 probe = cached_probe(cc, ac[:], al[:])
+    if leaks: require_leaks(cc, ac[:], al[:], probe)
     if probe == PROBE_HUNG && !cc.zig:
         // AddressSanitizer that links but never lets `main` start. Seen with
         // Apple clang 17 on macOS 26, where an empty program hangs at start-up
@@ -836,7 +936,7 @@ private []const char8 brew_prefix():
     else if cc.zig:
         warn("the pinned zig has no AddressSanitizer runtime: sanitizing with UBSan alone.\n  Pass --cc clang or --cc gcc for out-of-bounds checks.")
     else:
-        default_env("ASAN_OPTIONS", setting("ASAN_OPTIONS_DEFAULT"))
+        default_env("ASAN_OPTIONS", "detect_leaks=1" if leaks else setting("ASAN_OPTIONS_DEFAULT"))
     default_env("UBSAN_OPTIONS", setting("UBSAN_OPTIONS_DEFAULT"))
     return (ac, al, true)
 
@@ -1360,7 +1460,7 @@ private i32 build(^Plan p, ^Options o):
     if cc.tcc && (o.release || o.sanitize):
         die("tcc compiles dev builds only: --release and C's sanitizers want gcc, clang or the pinned zig (--cc)")
     if !web && m.os != "#NONE":
-        (ref [][]const char8 sc, ref [][]const char8 sl, bool son) = configure_sanitizers(cc, o.sanitize, o.sanitize_kind)
+        (ref [][]const char8 sc, ref [][]const char8 sl, bool son) = configure_sanitizers(cc, o.sanitize, o.sanitize_kind, o.leaks)
         #delete(san_c)
         #delete(san_l)
         san_c = sc

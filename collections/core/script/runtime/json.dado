@@ -1,0 +1,545 @@
+// `JSON.parse` and `JSON.stringify`. An object parses to a string-keyed map of `any` and an
+// array to an array of `any`; both are built at their final size. Writing puts a map's array
+// index keys first in number order, as a JavaScript object does.
+@ownership(full)
+package runtime
+
+import "core:script/runtime/heap"
+
+// Deeper nesting than this fails RANGE, which also ends the walk of a value on a cycle.
+private const i64 DEEP = 3000
+private const i64 KEYS = 256
+// The largest writing buffer kept between calls, in units.
+private const i64 KEPT = 1 << 20
+
+private type Reader:
+    rawptr text
+    i64 n
+    i64 at
+    // Members read and not yet in their container, each holding its count.
+    ref []u64 stack
+    i64 top
+    ref []u16 buf
+    // Recently made keys, so an array of records shares its key strings.
+    [256]u32 keys
+
+private u64 QUOTES = 0x0022002200220022
+private u64 SLASHES = 0x005c005c005c005c
+private u64 HIGH = 0xffe0ffe0ffe0ffe0
+
+// The first of `"`, `\` or a control unit in `[i, n)`, or `n`.
+private i64 plain_end(rawptr p, i64 i, i64 n):
+    i64 k = i
+    for k + 4 <= n:
+        u64 w = word(p, k)
+        u64 hit = zeros(w ~ QUOTES) | zeros(w ~ SLASHES) | zeros(w & HIGH)
+        if hit != 0:
+            return k + i64(#ctz(hit) >> 4)
+        k += 4
+    for k < n:
+        u16 c = unit_at(p, k)
+        if c == 34 || c == 92 || c < 32:
+            return k
+        k += 1
+    return n
+
+private void blanks(^Reader r):
+    if r^.at < r^.n && unit_at(r^.text, r^.at) <= 32:
+        skip_blanks(r)
+
+private @symbol(noinline) void skip_blanks(^Reader r):
+    for r^.at < r^.n:
+        u16 c = unit_at(r^.text, r^.at)
+        if c != 32 && c != 10 && c != 13 && c != 9:
+            return
+        r^.at += 1
+
+private i32 peek(^Reader r):
+    return i32(unit_at(r^.text, r^.at)) if r^.at < r^.n else -1
+
+private !void expect(^Reader r, i32 c):
+    if peek(r) != c:
+        fail SYNTAX
+    r^.at += 1
+
+private !u32 hex4(^Reader r):
+    u32 v = 0
+    for i in 0..<4:
+        i32 c = peek(r)
+        if c < 0:
+            fail SYNTAX
+        i32 d = digit_value(u16(c))
+        if d >= 16:
+            fail SYNTAX
+        v = v * 16 + u32(d)
+        r^.at += 1
+    return v
+
+// Reads a string from after its quote. Without an escape, answers its span in the text;
+// with one, the units are in `buf` and `lo` is -1.
+private !(i64 lo, i64 hi) span(^Reader r):
+    i64 lo = r^.at
+    i64 end = plain_end(r^.text, lo, r^.n)
+    if end >= r^.n:
+        fail SYNTAX
+    if unit_at(r^.text, end) == 34:
+        r^.at = end + 1
+        return (lo, end)
+    #truncate(r^.buf, 0)
+    rawptr p = r^.text
+    for true:
+        end = plain_end(p, r^.at, r^.n)
+        if end >= r^.n:
+            fail SYNTAX
+        ^u16 run = ^u16(p + r^.at * 2)
+        r^.buf = #append(r^.buf, ..run[0..<end - r^.at])
+        u16 c = unit_at(p, end)
+        r^.at = end + 1
+        if c == 34:
+            break
+        if c != 92:
+            fail SYNTAX
+        i32 e = peek(r)
+        r^.at += 1
+        u16 out = 0
+        if e == 34 || e == 92 || e == 47:
+            out = u16(e)
+        else if e == 110:
+            out = 10
+        else if e == 116:
+            out = 9
+        else if e == 114:
+            out = 13
+        else if e == 98:
+            out = 8
+        else if e == 102:
+            out = 12
+        else if e == 117:
+            try u32 v = hex4(r)
+            out = u16(v)
+        else:
+            fail SYNTAX
+        r^.buf = #append(r^.buf, out)
+    return (-1, #len(r^.buf))
+
+private !u32 text_value(^heap.Heap h, ^Reader r):
+    try (i64 lo, i64 hi) = span(r)
+    if lo < 0:
+        try u32 made = str_from_units(h, r^.buf[:])
+        return made
+    ^u16 p = ^u16(r^.text + lo * 2)
+    try u32 s = str_from_units(h, p[0..<hi - lo])
+    return s
+
+// An object's key, one string for the same short text read lately.
+private !u32 key_value(^heap.Heap h, ^Reader r):
+    try (i64 lo, i64 hi) = span(r)
+    if lo < 0 || hi - lo > 32 || hi == lo:
+        if lo < 0:
+            try u32 made = str_from_units(h, r^.buf[:])
+            return made
+        ^u16 p = ^u16(r^.text + lo * 2)
+        try u32 s = str_from_units(h, p[0..<hi - lo])
+        return s
+    i64 n = hi - lo
+    rawptr p = r^.text + lo * 2
+    i64 i = i64((u32(unit_at(p, 0)) * 31 + u32(unit_at(p, n - 1)) * 7 + u32(n)) & u32(KEYS - 1))
+    u32 had = r^.keys[i]
+    if had != 0 && str_len(h, had) == n && same(str_units(h, had), p, n):
+        heap.retain(h, had)
+        return had
+    ^u16 q = ^u16(p)
+    try u32 s = str_from_units(h, q[0..<n])
+    heap.retain(h, s)
+    r^.keys[i] = s
+    heap.release(h, had)
+    return s
+
+private !u64 number_value(^Reader r):
+    i64 lo = r^.at
+    if peek(r) == 45:
+        r^.at += 1
+    i32 c = peek(r)
+    if c < 48 || c > 57:
+        fail SYNTAX
+    r^.at += 1
+    if c != 48:
+        for peek(r) >= 48 && peek(r) <= 57:
+            r^.at += 1
+    if peek(r) == 46:
+        r^.at += 1
+        if peek(r) < 48 || peek(r) > 57:
+            fail SYNTAX
+        for peek(r) >= 48 && peek(r) <= 57:
+            r^.at += 1
+    if peek(r) == 101 || peek(r) == 69:
+        r^.at += 1
+        if peek(r) == 43 || peek(r) == 45:
+            r^.at += 1
+        if peek(r) < 48 || peek(r) > 57:
+            fail SYNTAX
+        for peek(r) >= 48 && peek(r) <= 57:
+            r^.at += 1
+    ^u16 p = ^u16(r^.text + lo * 2)
+    return any_number(decimal_value(p[0..<r^.at - lo]))
+
+private !void word_value(^Reader r, []const char8 name):
+    for c in name:
+        try expect(r, i32(c))
+
+private @symbol(noinline) void widen(^Reader r, u64 v):
+    r^.stack = #append(r^.stack, v)
+
+private void keep(^Reader r, u64 v):
+    if r^.top < #len(r^.stack):
+        r^.stack[r^.top] = v
+    else:
+        widen(r, v)
+    r^.top += 1
+
+private void unwind(^heap.Heap h, ^Reader r, i64 mark):
+    for i in mark..<r^.top:
+        any_release(h, r^.stack[i])
+    r^.top = mark
+
+private !u64 list(^heap.Heap h, ^Reader r, i64 depth):
+    i64 mark = r^.top
+    r^.at += 1
+    blanks(r)
+    if peek(r) != 93:
+        for true:
+            try u64 v = value(h, r, depth)
+            keep(r, v)
+            blanks(r)
+            if peek(r) != 44:
+                break
+            r^.at += 1
+            blanks(r)
+    try expect(r, 93)
+    i64 count = r^.top - mark
+    try u32 a = arr_new(h, ELEM_ANY, count)
+    // Room is reserved, so this cannot fail; and a new array closes no cycle.
+    for i in mark..<mark + count:
+        try push_word(h, a, r^.stack[i])
+    r^.top = mark
+    return any_ref(a)
+
+// A map of the keys and values from `mark` up, which it takes over.
+private !u32 fill(^heap.Heap h, ^Reader r, i64 mark):
+    i64 count = (r^.top - mark) / 2
+    try u32 m = map_new(h, KEY_STR, VAL_ANY)
+    try map_reserve(h, m, count) else code:
+        heap.release(h, m)
+        fail code
+    for i in 0..<count:
+        map_adopt(h, m, u32(r^.stack[mark + i * 2]), r^.stack[mark + i * 2 + 1])
+    r^.top = mark
+    return m
+
+private !u64 record(^heap.Heap h, ^Reader r, i64 depth):
+    i64 mark = r^.top
+    r^.at += 1
+    blanks(r)
+    if peek(r) != 125:
+        for true:
+            try expect(r, 34)
+            try u32 k = key_value(h, r)
+            keep(r, any_ref(k))
+            blanks(r)
+            try expect(r, 58)
+            blanks(r)
+            try u64 v = value(h, r, depth)
+            keep(r, v)
+            blanks(r)
+            if peek(r) != 44:
+                break
+            r^.at += 1
+            blanks(r)
+    try expect(r, 125)
+    try u32 m = fill(h, r, mark)
+    return any_ref(m)
+
+// One value from a non-blank unit, the caller's to release.
+private !u64 value(^heap.Heap h, ^Reader r, i64 depth):
+    if depth > DEEP:
+        fail RANGE
+    i32 c = peek(r)
+    if c == 123:
+        try u64 o = record(h, r, depth + 1)
+        return o
+    if c == 91:
+        try u64 a = list(h, r, depth + 1)
+        return a
+    if c == 34:
+        r^.at += 1
+        try u32 s = text_value(h, r)
+        return any_ref(s)
+    if c == 116:
+        try word_value(r, "true")
+        return ANY_TRUE
+    if c == 102:
+        try word_value(r, "false")
+        return ANY_FALSE
+    if c == 110:
+        try word_value(r, "null")
+        return ANY_NULL
+    try u64 n = number_value(r)
+    return n
+
+private !u64 whole(^heap.Heap h, ^Reader r):
+    blanks(r)
+    try u64 v = value(h, r, 0)
+    blanks(r)
+    if r^.at != r^.n:
+        any_release(h, v)
+        fail SYNTAX
+    return v
+
+private void close_reader(^heap.Heap h, ^Reader r):
+    unwind(h, r, 0)
+    #delete(r^.stack)
+    #delete(r^.buf)
+    for i in 0..<KEYS:
+        heap.release(h, r^.keys[i])
+
+// `JSON.parse(s)`, the caller's to release. Fails SYNTAX on anything JSON does not allow.
+!u64 json_parse(^heap.Heap h, u32 s):
+    Reader r
+    r.text = str_units(h, s)
+    r.n = str_len(h, s)
+    try u64 v = whole(h, &r) else code:
+        close_reader(h, &r)
+        fail code
+    close_reader(h, &r)
+    return v
+
+// ── writing ─────────────────────────────────────────────────────────────
+
+private u64 TOPS = 0xf800f800f800f800
+private u64 SURROGATES = 0xd800d800d800d800
+private const [16]char8 HEX = "0123456789abcdef"
+
+// The text being written. One past `most` units is over the VM's limit: what was written is
+// dropped, and `write` fails at its next value.
+private type Out:
+    ref []u16 a
+    i64 n
+    i64 most
+    bool over
+
+private @symbol(noinline) void grow(^Out o, i64 more):
+    if o^.n + more > o^.most:
+        o^.over = true
+        o^.n = 0
+    i64 want = (o^.n + more) * 2 + 64
+    if want > #len(o^.a):
+        o^.a = #resize(o^.a, want)
+
+private void unit(^Out o, u16 c):
+    if o^.n >= #len(o^.a):
+        grow(o, 1)
+    o^.a[#no_bounds o^.n] = c
+    o^.n += 1
+
+private void run(^Out o, []const u16 units):
+    i64 k = #len(units)
+    if o^.n + k > #len(o^.a):
+        grow(o, k)
+    if k <= 16:
+        for i in 0..<k:
+            o^.a[#no_bounds o^.n + i] = units[#no_bounds i]
+    else:
+        _ = #copy_into(o^.a[o^.n..<o^.n + k], units)
+    o^.n += k
+
+private void put(^Out o, []const char8 text):
+    for c in text:
+        unit(o, u16(c))
+
+private void put_escape(^Out out, u16 c):
+    unit(out, 92)
+    if c == 34 || c == 92:
+        unit(out, c)
+    else if c == 10:
+        unit(out, 110)
+    else if c == 9:
+        unit(out, 116)
+    else if c == 13:
+        unit(out, 114)
+    else if c == 8:
+        unit(out, 98)
+    else if c == 12:
+        unit(out, 102)
+    else:
+        unit(out, 117)
+        for shift in [12, 8, 4, 0]:
+            unit(out, u16(HEX[i64((c >> shift) & 15)]))
+
+// A quoted string. A surrogate with no partner is written as its escape.
+private void quote(^heap.Heap h, ^Out out, u32 s):
+    []u16 u = str_view(h, s)
+    rawptr p = str_units(h, s)
+    i64 n = #len(u)
+    unit(out, 34)
+    // Found once to need no escape, as most keys are: copied without being read through again.
+    if str_at(h, s)^.spare == PLAIN:
+        run(out, u)
+        unit(out, 34)
+        return
+    i64 from = 0
+    i64 i = 0
+    for i < n:
+        if i + 4 <= n:
+            u64 w = word(p, i)
+            u64 hit = zeros(w ~ QUOTES) | zeros(w ~ SLASHES) | zeros(w & HIGH) | zeros((w & TOPS) ~ SURROGATES)
+            if hit == 0:
+                i += 4
+                continue
+            i += i64(#ctz(hit) >> 4)
+        u16 c = u[i]
+        if c == 34 || c == 92 || c < 32 || (c >= 0xd800 && c < 0xe000):
+            if c >= 0xd800 && c < 0xdc00 && i + 1 < n && u[i + 1] >= 0xdc00 && u[i + 1] < 0xe000:
+                i += 2
+                continue
+            run(out, u[from..<i])
+            put_escape(out, c)
+            from = i + 1
+        i += 1
+    if from == 0:
+        str_at(h, s)^.spare = PLAIN
+    run(out, u[from..<n])
+    unit(out, 34)
+
+// The array index a key names (canonical, below 2^32 - 1), or -1.
+private i64 index_key(^heap.Heap h, u32 k):
+    []u16 u = str_view(h, k)
+    i64 n = #len(u)
+    if n == 0 || n > 10 || !digit(u[0]) || (n > 1 && u[0] == 48):
+        return -1
+    i64 v = 0
+    for c in u:
+        if !digit(c):
+            return -1
+        v = v * 10 + i64(c - 48)
+    return v if v < 0xffffffff else -1
+
+private !void member(^heap.Heap h, ^Out out, u32 m, i64 e, ^bool first, i64 depth):
+    u64 v = map_value(h, m, e)
+    if v == ANY_UNDEFINED:
+        return
+    if !first^:
+        unit(out, 44)
+    first^ = false
+    quote(h, out, u32(map_key(h, m, e)))
+    unit(out, 58)
+    try write(h, out, v, depth)
+
+// The entries whose keys are array indices, in number order.
+private !void indices(^heap.Heap h, ^Out out, u32 m, ^bool first, i64 depth):
+    ref []i64 at = #make([]i64, 0)
+    defer #delete(at)
+    ref []i64 num = #make([]i64, 0)
+    defer #delete(num)
+    i64 e = map_next(h, m, 0)
+    for e >= 0:
+        i64 k = index_key(h, u32(map_key(h, m, e)))
+        if k >= 0:
+            at = #append(at, e)
+            num = #append(num, k)
+            i64 j = #len(num) - 1
+            for j > 0 && num[j - 1] > k:
+                num[j] = num[j - 1]
+                at[j] = at[j - 1]
+                j -= 1
+            num[j] = k
+            at[j] = e
+        e = map_next(h, m, e + 1)
+    for n in at:
+        try member(h, out, m, n, first, depth)
+
+private !void members(^heap.Heap h, ^Out out, u32 m, i64 depth):
+    bool numbered = false
+    i64 e = map_next(h, m, 0)
+    for e >= 0:
+        u32 k = u32(map_key(h, m, e))
+        if str_len(h, k) > 0 && digit(str_view(h, k)[0]):
+            if index_key(h, k) >= 0:
+                numbered = true
+                break
+        e = map_next(h, m, e + 1)
+    bool first = true
+    if numbered:
+        try indices(h, out, m, &first, depth)
+    e = map_next(h, m, 0)
+    for e >= 0:
+        if !numbered || index_key(h, u32(map_key(h, m, e))) < 0:
+            try member(h, out, m, e, &first, depth)
+        e = map_next(h, m, e + 1)
+
+private !void write(^heap.Heap h, ^Out out, u64 v, i64 depth):
+    if depth > DEEP:
+        fail RANGE
+    if out^.over:
+        fail heap.MEMORY
+    u32 kind = any_kind(h, v)
+    if kind == K_NUMBER:
+        f64 f = f64_of_bits(v)
+        if f - f != 0.0:
+            put(out, "null")
+            return
+        [32]u16 b
+        i64 n = float_text(&b, f)
+        run(out, b[0..<n])
+    else if kind == K_STRING:
+        quote(h, out, u32(v))
+    else if kind == K_ARRAY:
+        u32 a = u32(v)
+        unit(out, 91)
+        for i in 0..<arr_len(h, a):
+            if i > 0:
+                unit(out, 44)
+            try u64 item = arr_boxed(h, a, i)
+            if item == ANY_UNDEFINED:
+                put(out, "null")
+            else:
+                try write(h, out, item, depth + 1)
+        unit(out, 93)
+    else if kind == K_MAP:
+        unit(out, 123)
+        // Only a string-keyed map stands for an object: any other writes as a `Map` does.
+        if map_at(h, u32(v))^.keys == KEY_STR:
+            try members(h, out, u32(v), depth + 1)
+        unit(out, 125)
+    else if kind == K_BOOL:
+        put(out, "true" if v == ANY_TRUE else "false")
+    else if kind == K_ERROR:
+        put(out, "{}")
+    else if kind == K_NULL || kind == K_UNDEFINED:
+        put(out, "null")
+    else:
+        // A compiled class's instance: its fields are the compiler's to write.
+        fail UNSUPPORTED
+
+// `JSON.stringify(v)` without a replacer or indent. `undefined` answers 0, no string.
+!u32 json_stringify(^heap.Heap h, u64 v):
+    if v == ANY_UNDEFINED:
+        return 0
+    Out out
+    out.most = i64(h^.limit >> 1)
+    out.a = h^.text
+    h^.text = nil
+    defer keep_buffer(h, &out)
+    try write(h, &out, v, 0)
+    if out.over:
+        fail heap.MEMORY
+    try u32 s = str_from_units(h, out.a[0..<out.n])
+    return s
+
+// Hands the buffer back to the heap, unless one value made it large.
+private void keep_buffer(^heap.Heap h, ^Out out):
+    if #len(out^.a) > KEPT:
+        #delete(out^.a)
+    else:
+        #delete(h^.text)
+        h^.text = out^.a
+        out^.a = nil

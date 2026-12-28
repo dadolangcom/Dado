@@ -1,0 +1,276 @@
+// What the check pass reads of an op: which slots it may follow, what writes memory, a
+// scalar's type, and dropping the ops that go.
+@ownership(full)
+package opt
+
+import "language:ir"
+import "language:types"
+
+// The `language:check` intrinsic number of a length.
+const u8 B_LEN = 4
+
+private const u32 NONE = ir.NONE
+
+private const u64 ONES = 0xFFFFFFFFFFFFFFFF
+
+// One function being looked at. Arrays by slot and by op.
+type Work:
+    ref []bool off,      // the slot's address may be taken: nothing is known of it
+    bool       own_only, // `find_off`: a path through a pointer leaves its root followed
+    ref []bool keep,     // by op: what `compact` leaves
+
+    void free(^self):
+        #delete(self.off)
+        #delete(self.keep)
+
+    // Empty, keeping the room it has.
+    void reset(^self):
+        #truncate(self.off, 0)
+        #truncate(self.keep, 0)
+        self.own_only = false
+
+// What one run keeps from one function to the next.
+type Scratch:
+    ref []u8 prim,  // by type: `scalar` of it plus one, or 0 for not asked yet
+    Work     work,  // one user at a time: the proof's followed slots, then the removal
+    Proof    proof,
+
+    void free(^self):
+        #delete(self.prim)
+        self.work.free()
+        self.proof.free()
+
+// `scalar`, asked once a type; `s` may be nil.
+u8 scalar_of(^types.Types t, ^Scratch s, u32 ty):
+    if s == nil || ty == types.NONE: return scalar(t, ty)
+    for _ in #len(s.prim)..<i64(ty) + 1:
+        s.prim = #append(s.prim, u8(0))
+
+    if s.prim[ty] == 0: s.prim[ty] = scalar(t, ty) + 1
+    return s.prim[ty] - 1
+
+// `ty` through names, qualifiers and `distinct`, or NONE.
+u32 shape_of(^types.Types t, u32 ty):
+    u32 r = t.resolve(ty)
+    for _ in 0..<16:
+        if r == types.NONE || t.tag[r] != types.T_DISTINCT: return r
+        r = t.resolve(t.b[r])
+
+    return types.NONE
+
+// Whether a value of `ty` holds a pointer to what it indexes, so a view of it is not of the slot.
+private bool points(^types.Types t, u32 ty):
+    u32 r = shape_of(t, ty)
+    if r == types.NONE: return false
+    u8 g = t.tag[r]
+    return g == types.T_SLICE || g == types.T_REF || g == types.T_PTR
+
+bool same_type(^types.Types t, u32 a, u32 b):
+    if a == b: return true
+    u32 r = t.resolve(a)
+    return r != types.NONE && r == t.resolve(b) && t.quals(a) == t.quals(b)
+
+// The slot operand `x` is, whole and local, or NONE.
+u32 slot_of(^ir.Fn f, u32 x):
+    if x == NONE || ir.is_const(x) || f.plo[x] != f.phi[x] || (f.root[x] & ir.ROOT_GLOBAL) != 0: return NONE
+    return f.root[x]
+
+// The intrinsics whose C reads every argument by value; any other may take an address.
+bool by_value(u8 s):
+    if s == 4 || s == 7 || s == 8 || s == 10 || s == 11 || s == 16 || s == 17: return true // len, size, align, make, resize, append, reserve
+    if s >= 19 && s <= 30: return true // cap, bit, wide and overflow verbs
+    if s >= 31 && s <= 40: return true // atomics
+    return s >= 100 && s <= 130 // math, copy_into
+
+// The intrinsics that only compute their answer.
+bool only_computes(u8 s):
+    if s == 4 || s == 7 || s == 8: return true
+    if s >= 19 && s <= 30: return true
+    return s >= 100 && s < 130
+
+// Whether `x` lies in memory a pointer reaches, so its address is not its root slot's.
+private bool elsewhere(^ir.Fn f, ^types.Types t, u32 x):
+    for j in f.plo[x]..<f.phi[x]:
+        if f.step[j] == ir.ST_DEREF: return true
+
+    return through_pointer(f, t, x)
+
+// Whether a path from `p`'s root goes through a pointer, so the root slot itself is not written.
+bool through_pointer(^ir.Fn f, ^types.Types t, u32 p):
+    if f.plo[p] == f.phi[p]: return false
+    u8 st = f.step[f.plo[p]]
+    if st == ir.ST_DEREF: return true
+    u32 r = f.root[p]
+    u32 ty = f.glob_ty[r & ~ir.ROOT_GLOBAL] if (r & ir.ROOT_GLOBAL) != 0 else f.slot_ty[r]
+    return st == ir.ST_INDEX && points(t, ty)
+
+private void off_root(^ir.Fn f, ^types.Types t, ^Work w, u32 x):
+    if x == NONE || ir.is_const(x) || (f.root[x] & ir.ROOT_GLOBAL) != 0: return
+    if w.own_only && elsewhere(f, t, x): return
+    w.off[f.root[x]] = true
+
+void find_off(^ir.Fn f, ^types.Types t, ^Work w):
+    // The front end's flag covers `&p^.x` too; `own_only` goes by the ops alone, which follow it.
+    u16 held = ir.S_WATCH if w.own_only else ir.S_ADDR_TAKEN | ir.S_WATCH
+    for s in 0..<#len(f.slot_ty):
+        u32 r = shape_of(t, f.slot_ty[s])
+        bool array = r == types.NONE || t.tag[r] == types.T_OPAQUE
+        // What `unwrapped` refuses changes unwritten: a `volatile` or `_Atomic` slot.
+        w.off = #append(w.off, array || unwrapped(t, f.slot_ty[s]) == types.NONE || (f.slot_flags[s] & held) != 0)
+
+    for i in 0..<ir.count(f):
+        u8 o = f.op[i]
+        u8 s = f.sub[i]
+        u32 a = f.a[i]
+        if o == ir.O_ADDR: off_root(f, t, w, a)
+        else if o == ir.O_VIEW:
+            if a != NONE && !ir.is_const(a) && (f.ahi[i] > f.alo[i] || !points(t, f.place_ty[a])): off_root(f, t, w, a)
+            for x in ir.args(f, i):
+                off_root(f, t, w, x)
+        else if o == ir.O_CONV && (s == ir.CV_LEND || s == ir.CV_RETAG || s == ir.CV_CSTRING):
+            if a != NONE && !ir.is_const(a) && !points(t, f.place_ty[a]): off_root(f, t, w, a)
+        else if o == ir.O_CONV && s == ir.CV_CROSS: off_root(f, t, w, a)
+        else if o == ir.O_INTRINSIC && !by_value(s):
+            for x in ir.args(f, i):
+                off_root(f, t, w, x)
+
+// `ty` without its wrappers, or NONE where a qualifier lets it change unwritten.
+u32 unwrapped(^types.Types t, u32 ty):
+    u32 x = ty
+    for _ in 0..<64:
+        if x == NONE: return NONE
+        u8 g = t.tag[x]
+        if g == types.T_NAMED: x = t.body[x]
+        else if g == types.T_DISTINCT: x = t.b[x]
+        else if g == types.T_QUAL:
+            // Only `const` and `restrict` pass: not `volatile`, not `_Atomic`.
+            if (t.a[x] & ~5) != 0: return NONE
+            x = t.b[x]
+        else: return x
+
+    return NONE
+
+// Whether a conversion only computes its answer.
+bool pure_conv(u8 s):
+    return s != ir.CV_CSTRING && s != ir.CV_CROSS && s <= ir.CV_TAIL
+
+// Whether op `i` may write memory a pointer reaches; what is not listed here does.
+bool writes_memory(^ir.Fn f, []const bool off, u32 i):
+    u8 o = f.op[i]
+    if o == ir.O_INTRINSIC:
+        if !only_computes(f.sub[i]): return true
+    else if o == ir.O_CONV:
+        if !pure_conv(f.sub[i]): return true
+    else if o != ir.O_SET && o != ir.O_UN && o != ir.O_BIN && o != ir.O_MAKE && o != ir.O_ADDR && o != ir.O_VIEW && o != ir.O_CHECK:
+        if o == ir.O_IF || o == ir.O_LOOP || o == ir.O_BLOCK: return false
+        return o != ir.O_BREAK && o != ir.O_CONTINUE && o != ir.O_RETURN && o != ir.O_RETURN_FAIL && o != ir.O_QUIT
+
+    u32 d = f.dst[i]
+    if d == NONE: return false
+    if ir.is_const(d) || (f.root[d] & ir.ROOT_GLOBAL) != 0 || off[f.root[d]]: return true
+    for j in f.plo[d]..<f.phi[d]:
+        if f.step[j] != ir.ST_FIELD: return true
+
+    return false
+
+// The prim of a bool, integer, character or float type, or `types.PRIMS`.
+u8 scalar(^types.Types t, u32 ty):
+    u32 r = shape_of(t, ty)
+    if r == types.NONE || t.tag[r] != types.T_PRIM: return types.PRIMS
+    u8 p = types.PRIM[t.a[r]].canon
+    u8 kind = types.PRIM[p].kind
+    if kind == types.K_VOID || kind == types.K_PTR: return types.PRIMS
+    return p
+
+// The low bits of `v` as a value of prim `p`, extended to 64 by its sign.
+u64 cut(u64 v, u8 p):
+    types.PrimRow row = types.PRIM[p]
+    if row.kind == types.K_BOOL: return v & 1
+    if row.bits == 64: return v
+    u64 low = (u64(1) << u64(row.bits)) - 1
+    u64 x = v & low
+    if row.kind == types.K_SINT && (x >> u64(row.bits - 1)) != 0: x = x | ~low
+    return x
+
+// Whether `x` is a constant of prim `p`, its bits in `v`.
+bool const_of(^types.Consts k, u32 x, u8 p, ^u64 v):
+    if x == NONE || !ir.is_const(x) || p == types.PRIMS: return false
+    u32 c = x & ~ir.OPD_CONST
+    u8 kind = types.PRIM[p].kind
+    if kind == types.K_BOOL:
+        if k.kind[c] != types.C_BOOL: return false
+        v^ = 1 if k.a[c] != 0 else 0
+        return true
+
+    if kind == types.K_FLOAT:
+        if k.kind[c] != types.C_FLOAT || k.a[c] != u32(types.PRIM[p].bits): return false
+        v^ = k.w0[c]
+        return true
+
+    if k.kind[c] != types.C_INT: return false
+    u64 lo = k.w0[c]
+    u64 hi = k.w1[c]
+    if cut(lo, p) != lo: return false
+    bool negative = kind == types.K_SINT && (lo >> 63) != 0
+    if hi != (ONES if negative else 0): return false
+    v^ = lo
+    return true
+
+// Drops the ops not kept, and gives every head its new length.
+void compact(^ir.Fn f, ^Work w):
+    u32 n = ir.count(f)
+    ref []u32 before
+    u32 m = 0
+    for i in 0..<n:
+        before = #append(before, m)
+        if w.keep[i]: m += 1
+
+    before = #append(before, m)
+    ref []u32 args
+    ref []u8 pass
+    for i in 0..<n:
+        if !w.keep[i]: continue
+        u8 o = f.op[i]
+        u32 a = f.a[i]
+        u32 b = f.b[i]
+        u32 c = f.c[i]
+        if o == ir.O_BLOCK || o == ir.O_LOOP: a = before[i + 1 + a] - before[i + 1]
+        if o == ir.O_IF:
+            u32 els = i + 1 + b
+            c = before[els + c] - before[els]
+            b = before[els] - before[i + 1]
+
+        u32 at = before[i]
+        u32 lo = u32(#len(args))
+        for j in f.alo[i]..<f.ahi[i]:
+            args = #append(args, f.args[j])
+            pass = #append(pass, f.pass[j])
+
+        f.op[at] = o
+        f.sub[at] = f.sub[i]
+        f.facts[at] = f.facts[i]
+        f.ty_of[at] = f.ty_of[i]
+        f.node[at] = f.node[i]
+        f.dst[at] = f.dst[i]
+        f.a[at] = a
+        f.b[at] = b
+        f.c[at] = c
+        f.alo[at] = lo
+        f.ahi[at] = u32(#len(args))
+
+    #truncate(f.op, i64(m))
+    #truncate(f.sub, i64(m))
+    #truncate(f.facts, i64(m))
+    #truncate(f.ty_of, i64(m))
+    #truncate(f.node, i64(m))
+    #truncate(f.dst, i64(m))
+    #truncate(f.a, i64(m))
+    #truncate(f.b, i64(m))
+    #truncate(f.c, i64(m))
+    #truncate(f.alo, i64(m))
+    #truncate(f.ahi, i64(m))
+    #delete(f.args)
+    #delete(f.pass)
+    f.args = args
+    f.pass = pass
+    #delete(before)

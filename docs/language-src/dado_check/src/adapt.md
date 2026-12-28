@@ -89,6 +89,17 @@
 //@ `f32`, each slot narrowing as a scalar would. A window or a reference
 //@ never does: `[]int` is `[]i64`, and a `[]i32` is other storage.
 //@
+//@ **A number literal beside `++` takes the slot type of the other side**,
+//@ as it does beside `+`. `a ++ b` is the slots of `a` then those of `b`,
+//@ in one tuple, so over a `[3]f32 n` both `n ++ 1.0` and `0 ++ n` are
+//@ `[4]f32`, and `uv ++ 0 ++ 1` over a `[2]f32 uv` is one too. A literal
+//@ that does not fit the slots is linted as beside `+`, and a fraction
+//@ beside integers is `ERR0504`. Only a literal adapts, with or without a
+//@ leading minus: a named constant or an expression keeps its own type, as
+//@ do literals beside a side whose slots differ in type and literals on
+//@ both sides (`[1, 2, 3] ++ 4`). Write the type to join a slot of another
+//@ one: `n ++ f64(1.0)`. DadoScript has no `++`.
+//@
 //@ A generic binding binds the data: `$T` bound from an `int` argument is
 //@ `i64`. After `is` and in a `where`, `int` and `float` still name their
 //@ families, so `where T is int` holds for every integer width and

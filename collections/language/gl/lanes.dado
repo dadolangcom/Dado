@@ -1,0 +1,174 @@
+// Several lanes of one buffer element read behind one check become one load of the element.
+package gl
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// A guarded read as `check.guard_fn` writes it: `t = 0; if ok { t = q }`, one lane of a vector.
+private type Read:
+    u32 t
+    u32 ok       // the check's slot
+    u32 q        // the lane's place
+    u32 ty       // the vector's type
+    u32 lane
+    u32 end      // past the whole of it
+
+private type Loaded:
+    u32 ok
+    u32 q
+    u32 slot     // holds the element
+
+private type Lanes:
+    ^Shader s
+    ^ir.Fn f
+    ir.Fn out             // ops only: slots and places are made in `f`
+    ref []Loaded live_
+
+// The vector that `q` is one lane of, inside an element of a plain buffer; NONE otherwise.
+private u32 vector_of(^Shader s, ^ir.Fn f, u32 q, ^u32 lane):
+    if q == NONE || ir.is_const(q) || (f.root[q] & ir.ROOT_GLOBAL) == 0: return NONE
+    u32 lo = f.plo[q]
+    u32 n = f.phi[q] - lo
+    if n < 2 || f.step[lo] != ir.ST_INDEX: return NONE
+    i64 r = res_of(s, f, f.root[q] & ~ir.ROOT_GLOBAL)
+    if r < 0 || s.res[r].kind == RES_UNIFORM || s.res[r].atomic: return NONE
+    u32 cur = s.res[r].ty
+    for j in lo + 1..<lo + n - 1:
+        Shape h = shape(s, cur)
+        if f.step[j] == ir.ST_FIELD && h.kind == K_STRUCT: cur = members(s, h.elem)[f.step_val[j]]
+        else if (f.step[j] == ir.ST_FIELD || f.step[j] == ir.ST_INDEX) && (h.kind == K_ARR || h.kind == K_MAT): cur = h.elem
+        else: return NONE
+    if shape(s, cur).kind != K_VEC: return NONE
+    u32 last = lo + n - 1
+    if f.step[last] == ir.ST_FIELD: lane^ = f.step_val[last]
+    else if f.step[last] == ir.ST_INDEX && ir.is_const(f.step_val[last]):
+        u32 k = f.step_val[last] & ~ir.OPD_CONST
+        if s.w.k.kind[k] != types.C_INT || s.w.k.w0[k] > 3: return NONE
+        lane^ = u32(s.w.k.w0[k])
+    else: return NONE
+    return cur
+
+// The same element: every step but the last.
+private bool siblings(^ir.Fn f, u32 p, u32 q):
+    u32 n = f.phi[p] - f.plo[p]
+    if f.root[p] != f.root[q] || f.phi[q] - f.plo[q] != n: return false
+    for i in 0..<n - 1:
+        if f.step[f.plo[p] + i] != f.step[f.plo[q] + i] || f.step_val[f.plo[p] + i] != f.step_val[f.plo[q] + i]: return false
+    return true
+
+private bool local(^ir.Fn f, u32 q):
+    return whole(f, q) && (f.root[q] & ir.ROOT_GLOBAL) == 0
+
+private bool guarded_read(^Lanes m, u32 i, u32 hi, ^Read r):
+    ^ir.Fn f = m.f
+    if i + 2 >= hi || f.op[i] != ir.O_SET || !local(f, f.dst[i]) || f.a[i] == NONE || !ir.is_const(f.a[i]): return false
+    if f.op[i + 1] != ir.O_IF || f.b[i + 1] != 1 || !local(f, f.a[i + 1]): return false
+    u32 load_ = i + 2
+    if f.op[load_] != ir.O_SET || f.dst[load_] != f.dst[i]: return false
+    r.q = f.a[load_]
+    r.ty = vector_of(m.s, f, r.q, &r.lane)
+    r.t = f.dst[i]
+    r.ok = f.a[i + 1]
+    r.end = i + 2 + ir.span(f, i + 1)
+    return r.ty != NONE
+
+// Whether op `i` leaves every buffer and `ok` as they are.
+private bool quiet(^ir.Fn f, u32 i, u32 ok):
+    u8 o = f.op[i]
+    if o == ir.O_CHECK: return f.dst[i] != ok
+    if o == ir.O_SCOPE_END: return true
+    if o != ir.O_SET && o != ir.O_BIN && o != ir.O_UN && o != ir.O_CONV && o != ir.O_MAKE: return false
+    u32 d = f.dst[i]
+    return d != NONE && !ir.is_const(d) && (f.root[d] & ir.ROOT_GLOBAL) == 0 && d != ok
+
+// Whether another lane of `r` is read before anything that may change it.
+private bool again(^Lanes m, Read r, u32 hi):
+    u32 i = r.end
+    for i < hi:
+        Read n
+        if guarded_read(m, i, hi, &n):
+            if n.ok == r.ok && siblings(m.f, r.q, n.q): return true
+            i = n.end
+        else if quiet(m.f, i, r.ok): i += 1
+        else: return false
+    return false
+
+private void copy_op(^Lanes m, u32 i):
+    ^ir.Fn f = m.f
+    _ = ir.op(&m.out, f.op[i], f.sub[i], f.ty_of[i], f.node[i], f.dst[i], f.a[i], f.b[i], f.c[i])
+    []u32 xs = ir.args(f, i)
+    for k in 0..<#len(xs):
+        ir.arg(&m.out, xs[k], f.pass[i64(f.alo[i]) + k])
+
+// One lane of an element already loaded: `t = v.lane`.
+private void take_lane(^Lanes m, Read r, u32 slot):
+    ^ir.Fn f = m.f
+    u32 elem = shape(m.s, r.ty).elem
+    u32 from = ir.step(f, ir.at(f, slot), ir.ST_FIELD, r.lane, elem)
+    _ = ir.op(&m.out, ir.O_SET, 0, elem, f.node[r.end - 1], r.t, from)
+
+// The element's load behind the same check, the failing side kept.
+private u32 load_element(^Lanes m, u32 i, Read r):
+    ^ir.Fn f = m.f
+    u32 slot = ir.slot(f, r.ty, NONE, ir.S_TEMP, f.node[i])
+    u32 whole_ = ir.at(f, slot)
+    _ = ir.op(&m.out, ir.O_SET, 0, r.ty, f.node[i], whole_, ir.konst(m.s.w.k.tuple(&m.s.w.t, nil)))
+    u32 lo = f.plo[r.q]
+    u32 from = ir.at(f, f.root[r.q])
+    for j in 0..<f.phi[r.q] - lo - 1:
+        from = ir.step(f, from, f.step[lo + j], f.step_val[lo + j], r.ty)
+    u32 head = ir.op(&m.out, ir.O_IF, 0, NONE, f.node[i + 1], NONE, r.ok)
+    _ = ir.op(&m.out, ir.O_SET, 0, r.ty, f.node[i + 2], whole_, from)
+    ir.otherwise(&m.out, head)
+    for k in i + 3..<r.end:
+        copy_op(m, k)
+    ir.close(&m.out, head)
+    return slot
+
+private void stretch(^Lanes m, u32 lo, u32 hi):
+    ^ir.Fn f = m.f
+    i64 mark = #len(m.live_)
+    u32 i = lo
+    for i < hi:
+        Read r
+        u32 end = i + 1 + ir.span(f, i)
+        if guarded_read(m, i, hi, &r):
+            u32 slot = NONE
+            for k in mark..<#len(m.live_):
+                if m.live_[k].ok == r.ok && siblings(f, m.live_[k].q, r.q): slot = m.live_[k].slot
+            if slot == NONE && again(m, r, hi):
+                slot = load_element(m, i, r)
+                m.live_ = #append(m.live_, Loaded(r.ok, r.q, slot))
+            if slot != NONE:
+                take_lane(m, r, slot)
+                i = r.end
+                continue
+            // A lone lane stays as written.
+        u8 o = f.op[i]
+        if o == ir.O_IF:
+            #truncate(m.live_, mark)
+            u32 head = ir.op(&m.out, o, f.sub[i], f.ty_of[i], f.node[i], f.dst[i], f.a[i])
+            stretch(m, i + 1, i + 1 + f.b[i])
+            ir.otherwise(&m.out, head)
+            stretch(m, i + 1 + f.b[i], end)
+            ir.close(&m.out, head)
+        else if o == ir.O_BLOCK || o == ir.O_LOOP:
+            #truncate(m.live_, mark)
+            u32 head = ir.op(&m.out, o, f.sub[i], f.ty_of[i], f.node[i], f.dst[i], NONE, f.b[i], f.c[i])
+            stretch(m, i + 1, end)
+            ir.close(&m.out, head)
+        else:
+            if !quiet(f, i, NONE): #truncate(m.live_, mark)
+            copy_op(m, i)
+        i = end
+    #truncate(m.live_, mark)
+
+private void one_load(^Shader s, u32 fi):
+    Lanes m
+    m.s = s
+    m.f = &s.code[fi]
+    stretch(&m, 0, ir.count(m.f))
+    ir.take_ops(m.f, &m.out)
+    m.out.free()
+    #delete(m.live_)

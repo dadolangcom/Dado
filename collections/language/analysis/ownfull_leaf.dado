@@ -1,0 +1,434 @@
+// Ownership level 3: what a call does to each owner it can reach, one leaf at a time: a deref then
+// fields behind a `^` parameter, or a package variable and its fields.
+package analysis
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// What a call does to a leaf: nothing is known, leaves it empty, or does not write it.
+private const u8 LE_ANY = 0
+private const u8 LE_EMPTIES = 1
+private const u8 LE_LEAVES = 2
+
+// The head of a record of a package variable; else it is the parameter's index. A record is
+// head, effects, (variable,) field count, fields.
+private const u32 LS_GLOB = 0xFFFFFFFF
+
+// A root standing for a package variable the body does not name.
+private const u32 ROOT_AWAY = 0x40000000
+
+private type Eff: (u32 p, u8 ok, u8 fail, u32 root)
+
+// --- what holds for a body before its flow ---
+
+// Which pointer parameters stay in the body and the callees that keep them there, and whether
+// the body may write package variables that nothing lists.
+private void of_reach(^Full c, u32 fi):
+    ^Own o = c.o
+    ^ir.Fn f = c.f
+    ref []u32 from
+    defer #delete(from)
+    for sl in 0..<#len(f.slot_ty):
+        u32 r = of_core(c, f.slot_ty[sl]) if sl < f.params else ir.NONE
+        from = #append(from, u32(sl) if r != ir.NONE && c.o.w.t.tag[r] == types.T_PTR && sl < 64 else ir.NONE)
+    u64 out = 0
+    bool any = false
+    bool more = true
+    for more:
+        more = false
+        for i in 0..<ir.count(f):
+            u8 op = f.op[i]
+            if op == ir.O_SCOPE_END || op == ir.O_CHECK: continue
+            if op == ir.O_C_INLINE || op == ir.O_ADDR && of_publishes(c, i): any = true
+            u32 g = ir.NONE
+            if op == ir.O_CALL_INDIRECT: any = true
+            else if op == ir.O_CALL && (f.ref_flags[f.a[i]] & ir.R_FOREIGN) == 0:
+                g = callee_fn(o, f, i)
+                if g == ir.NONE || !o.fdone[g] || o.gany[g]: any = true
+            u32 d = f.dst[i]
+            u32 dsl = ir.NONE
+            if d != ir.NONE && of_bare(f, d):
+                dsl = f.root[d]
+                if dsl < f.params && from[dsl] != ir.NONE: out = out | (u64(1) << u64(dsl))
+            for k in 0..<3:
+                if ir.field_kind(op, k) != 'p': continue
+                u32 x = sz_opd(f, i, k)
+                if x == ir.NONE || ir.is_const(x) || (f.root[x] & ir.ROOT_GLOBAL) != 0 || from[f.root[x]] == ir.NONE: continue
+                u32 p = from[f.root[x]]
+                bool bare = f.plo[x] == f.phi[x]
+                // The address of a parameter itself may repoint it.
+                if op == ir.O_ADDR && bare:
+                    out = out | (u64(1) << u64(p))
+                    continue
+                if !bare && op != ir.O_ADDR: continue
+                bool temp = dsl != ir.NONE && (f.slot_flags[dsl] & ir.S_TEMP) != 0
+                if (op == ir.O_SET || op == ir.O_CONV || op == ir.O_ADDR) && temp:
+                    if from[dsl] == ir.NONE:
+                        from[dsl] = p
+                        more = true
+                else if !(op == ir.O_BIN && (f.sub[i] == ir.B_EQ || f.sub[i] == ir.B_NE)): out = out | (u64(1) << u64(p))
+            []u32 xs = ir.args(f, i)
+            for k in 0..<#len(xs):
+                u32 x = xs[k]
+                if x == ir.NONE || ir.is_const(x) || (f.root[x] & ir.ROOT_GLOBAL) != 0 || f.plo[x] != f.phi[x] || from[f.root[x]] == ir.NONE: continue
+                if g != ir.NONE && o.fdone[g] && k < 64 && (o.noesc[g] >> u64(k)) & 1 != 0: continue
+                out = out | (u64(1) << u64(from[f.root[x]]))
+    u64 kept = 0
+    for sl in 0..<f.params:
+        if sl < 64 && from[sl] != ir.NONE && (out >> u64(sl)) & 1 == 0: kept = kept | (u64(1) << u64(sl))
+    o.noesc[fi] = kept
+    o.gany[fi] = any
+
+// Whether op `i`, an `&v` of a package variable holding owners, is more than a call's argument
+// that stays in the callee.
+private bool of_publishes(^Full c, u32 i):
+    ^ir.Fn f = c.f
+    u32 a = f.a[i]
+    if ir.is_const(a) || (f.root[a] & ir.ROOT_GLOBAL) == 0 || !of_holds(c, f.glob_ty[f.root[a] & ~ir.ROOT_GLOBAL]): return false
+    u32 d = f.dst[i]
+    if !of_temp(f, d): return true
+    for j in i + 1..<ir.count(f):
+        // An insert's `&m` is used on the spot.
+        if f.op[j] == ir.O_INTRINSIC && f.sub[j] == check.B_MAP_SLOT && j == i + 1: return false
+        []u32 xs = ir.args(f, j)
+        for k in 0..<#len(xs):
+            if ir.is_const(xs[k]) || !of_bare(f, xs[k]) || f.root[xs[k]] != f.root[d]: continue
+            u32 g = callee_fn(c.o, f, j) if f.op[j] == ir.O_CALL else ir.NONE
+            return g == ir.NONE || !c.o.fdone[g] || k >= 64 || (c.o.noesc[g] >> u64(k)) & 1 == 0
+    return true
+
+private u32 of_gid(^Full c, u64 key, u32 ty):
+    ^Own o = c.o
+    if key in o.gids:
+        try u32 have = o.gids[key] else: return 0
+        return have
+    u32 id = u32(#len(o.gkeys))
+    o.gkeys = #append(o.gkeys, key)
+    o.gtys = #append(o.gtys, ty)
+    o.gids[key] = id
+    return id
+
+private u64 of_gkey(^ir.Fn f, u32 j):
+    return (u64(f.glob_pkg[j]) << 32) | u64(f.glob_name[j])
+
+// The root package variable `id` has in this body.
+private u32 of_groot(^Full c, u32 id):
+    ^ir.Fn f = c.f
+    for j in 0..<#len(f.glob_name):
+        if of_gkey(f, u32(j)) == c.o.gkeys[id]: return ir.ROOT_GLOBAL | u32(j)
+    return ir.ROOT_GLOBAL | ROOT_AWAY | id
+
+// Whether this body names, or a callee lists, a package variable that holds owners.
+private bool of_globals(^Full c):
+    ^ir.Fn f = c.f
+    for t in f.glob_ty:
+        if of_holds(c, t): return true
+    for i in 0..<ir.count(f):
+        if f.op[i] != ir.O_CALL: continue
+        u32 g = callee_fn(c.o, f, i)
+        if g == ir.NONE || !c.o.fdone[g]: continue
+        []u32 sum = c.o.lsum[g]
+        i64 at = 0
+        for at < #len(sum):
+            if sum[at] == LS_GLOB: return true
+            at += 3 + i64(sum[at + 2])
+    return false
+
+// Walks the fields `fs` of package variable `id` into the path buffers.
+private Path of_gpath(^Full c, u32 id, []const u32 fs):
+    u32 t = c.o.gtys[id]
+    #truncate(c.st, 0)
+    #truncate(c.sty, 0)
+    #truncate(c.sfl, 0)
+    c.sty = #append(c.sty, t)
+    c.sfl = #append(c.sfl, PL_SHARED)
+    Path p = Path(of_groot(c, id), t, PL_SHARED)
+    for v in fs:
+        u32 b = c.o.w.t.bare(p.ty)
+        []u32 slots = c.o.w.t.slots(b)
+        if v >= u32(#len(slots)): break
+        of_push(c, &p, v, check.slot_ty(&c.o.w.t, b, v), PL_SHARED)
+    return p
+
+// A quiet run's places for what its callees list, and for the variables it hands a callee.
+private void of_callee_places(^Full c):
+    ^ir.Fn f = c.f
+    if c.strict: return
+    for i in 0..<ir.count(f):
+        if f.op[i] != ir.O_CALL: continue
+        []u32 xs = ir.args(f, i)
+        for k in 0..<#len(xs):
+            u32 x = xs[k]
+            if x == ir.NONE || ir.is_const(x): continue
+            u32 ad = of_addr(c, i, x)
+            u32 cr = of_core(c, f.place_ty[x])
+            if ad == ir.NONE && (cr == ir.NONE || c.o.w.t.tag[cr] != types.T_PTR): continue
+            Path p = of_pointee(c, of_forwarded(c, i, x, ad), ad)
+            if (p.root & ir.ROOT_GLOBAL) == 0: continue
+            of_above(c, p)
+            of_leaves(c, p, &c.la)
+        u32 g = callee_fn(c.o, f, i)
+        if g == ir.NONE || !c.o.fdone[g]: continue
+        []u32 sum = c.o.lsum[g]
+        i64 at = 0
+        for at < #len(sum):
+            i64 n = i64(sum[at + 2])
+            if sum[at] == LS_GLOB:
+                n = i64(sum[at + 3])
+                Path p = of_gpath(c, sum[at + 2], sum[at + 4..<at + 4 + n])
+                _ = of_place(c, p.root, #len(c.st), PL_SHARED, p.ty)
+                at += 4 + n
+            else: at += 3 + n
+
+// --- the summary of a quiet run ---
+
+// Whether place `p` is a package variable or a field of it.
+private bool of_gfields(^Full c, u32 p):
+    if (c.proot[p] & ir.ROOT_GLOBAL) == 0: return false
+    for k in 0..<i64(c.pn[p]):
+        if c.ps[i64(c.plo[p]) + k] & PS_KIND != 0: return false
+    return true
+
+// Whether place `p` is one a summary speaks of.
+private bool of_summed(^Full c, u32 p):
+    u32 r = c.proot[p]
+    if (r & ir.ROOT_GLOBAL) != 0: return of_gfields(c, p)
+    return r < c.f.params && r < 64 && (c.o.noesc[c.fi] >> u64(r)) & 1 != 0 && of_behind(c, p)
+
+// What holds at a way out of a quiet run: per place, not empty somewhere, and written somewhere.
+private void of_note_exit(^Full c, ^ref []u64 s, u32 at):
+    bool fail = at != ir.NONE && c.f.op[at] == ir.O_RETURN_FAIL
+    if fail: c.failed = true
+    else: c.passed_out = true
+    u8 shift = u8(2) if fail else u8(0)
+    for p in 0..<#len(c.proot):
+        if !of_summed(c, u32(p)): continue
+        Bits v = of_get(c, s, u32(p))
+        i64 b = c.pb * i64(p)
+        bool stale = has(s, b + 9)
+        if v.live || v.dead || stale: c.lx[p] |= u8(1) << shift
+        if has(s, b + 8) || stale: c.lx[p] |= u8(2) << shift
+
+private u8 of_effect(^Full c, u32 p, bool seen, u8 shift):
+    if !seen: return LE_ANY
+    u8 x = c.lx[p] >> shift
+    if x & 1 == 0: return LE_EMPTIES
+    return LE_LEAVES if x & 2 == 0 else LE_ANY
+
+private void of_summarise(^Full c):
+    ^ir.Fn f = c.f
+    bool failable = (f.flags & ir.H_FAILABLE) != 0
+    ref []u32 sum
+    for p in 0..<#len(c.proot):
+        if !of_summed(c, u32(p)): continue
+        u8 ok = of_effect(c, u32(p), c.passed_out, 0)
+        u8 fail = of_effect(c, u32(p), c.failed, 2) if failable else ok
+        u32 r = c.proot[p]
+        bool global = (r & ir.ROOT_GLOBAL) != 0
+        if global:
+            // Untouched variables are not listed.
+            if ok == LE_LEAVES && fail == LE_LEAVES: continue
+        else if ok == LE_ANY && fail == LE_ANY: continue
+        i64 lo = i64(c.plo[p])
+        i64 n = i64(c.pn[p])
+        sum = #append(sum, LS_GLOB if global else r)
+        sum = #append(sum, u32(ok) | (u32(fail) << 2))
+        if global:
+            u32 j = r & ~ir.ROOT_GLOBAL
+            sum = #append(sum, j & ~ROOT_AWAY if (j & ROOT_AWAY) != 0 else of_gid(c, of_gkey(f, j), f.glob_ty[j]))
+        // A parameter's first step is the deref.
+        i64 from = 0 if global else 1
+        sum = #append(sum, u32(n - from))
+        for k in from..<n:
+            sum = #append(sum, c.ps[lo + k])
+    ^Own o = c.o
+    #delete(o.lsum[c.fi])
+    o.lsum[c.fi] = sum
+
+// --- at a call ---
+
+private u8 of_both(u8 a, u8 b):
+    if a == LE_ANY || b == LE_ANY: return LE_ANY
+    return LE_EMPTIES if a == LE_EMPTIES || b == LE_EMPTIES else LE_LEAVES
+
+// Two arguments may lead to one place: the weaker claim holds.
+private void of_add_eff(^Full c, u32 p, u8 ok, u8 fail, u32 root):
+    for &e in c.eff:
+        if e^.p != p: continue
+        e^.ok = of_both(e^.ok, ok)
+        e^.fail = of_both(e^.fail, fail)
+        return
+    c.eff = #append(c.eff, Eff(p, ok, fail, root))
+
+// The place of `root` whose steps are the path buffer's first `n`, else NONE.
+private u32 of_find(^Full c, u32 root, i64 n):
+    u32 q = of_first(c, root)
+    for q != ir.NONE:
+        if of_is(c, q, n): return q
+        q = c.pnext[q]
+    return ir.NONE
+
+// The effects parameter `k` of `g` has on the place whose steps past the pointee are `ps[lo..<hi]`.
+private u8 of_listed(^Full c, u32 g, u32 k, i64 lo, i64 hi):
+    []u32 sum = c.o.lsum[g]
+    i64 at = 0
+    for at < #len(sum):
+        if sum[at] == LS_GLOB:
+            at += 4 + i64(sum[at + 3])
+            continue
+        i64 n = i64(sum[at + 2])
+        if sum[at] == k && n == hi - lo:
+            bool same = true
+            for j in 0..<n:
+                if sum[at + 3 + j] != c.ps[lo + j]: same = false
+            if same: return u8(sum[at + 1])
+        at += 3 + n
+    return 0
+
+// Pointer argument `x` of call `i` by what it leads to: 0 nothing a callee moves an owner
+// through, 1 a local nobody else reaches, 2 a place behind this body's own parameter, 3 else.
+private u8 of_arg_kind(^Full c, u32 i, i64 k, u32 x, ^Path out):
+    ^ir.Fn f = c.f
+    if x == ir.NONE || ir.is_const(x): return 0
+    u32 ad = of_addr(c, i, x)
+    u32 y = of_forwarded(c, i, x, ad)
+    u32 pt = of_core(c, of_param_type(c, i, k, x))
+    u32 cr = of_core(c, f.place_ty[x])
+    bool ptr = ad != ir.NONE || cr != ir.NONE && c.o.w.t.tag[cr] == types.T_PTR
+    if !ptr || pt == ir.NONE || c.o.w.t.tag[pt] != types.T_PTR: return 3 if of_kp_writes(c, f.place_ty[x], 0) else 0
+    if lo_const(c.o.w, c.o.w.t.a[pt]): return 0
+    Path p = of_pointee(c, y, ad)
+    out^ = p
+    if (p.root & ir.ROOT_GLOBAL) != 0 || (p.flags & PL_LENT) != 0: return 3
+    if p.flags & PL_SHARED == 0:
+        return 1 if !c.aimed[p.root] && c.sf[p.root] & (SL_LENT | SL_THRU) == 0 else u8(3)
+    if p.root >= f.params || #len(c.st) == 0 || c.st[0] & PS_KIND != PS_DEREF: return 3
+    for j in 1..<#len(c.st):
+        if c.st[j] & PS_KIND != 0: return 3
+    return 2
+
+// What call `i` does to the places of this body, into `c.eff`.
+private void of_effects(^Full c, u32 i):
+    #truncate(c.eff, 0)
+    ^ir.Fn f = c.f
+    if c.strict || f.op[i] != ir.O_CALL: return
+    u32 g = callee_fn(c.o, f, i)
+    if g == ir.NONE || !c.o.fdone[g]: return
+    []u32 xs = ir.args(f, i)
+    i64 open = 0
+    Path p
+    for k in 0..<#len(xs):
+        if of_arg_kind(c, i, k, xs[k], &p) >= 2: open += 1
+    for k in 0..<#len(xs):
+        u8 kind = of_arg_kind(c, i, k, xs[k], &p)
+        if kind == 0 || (p.root == 0 && p.ty == 0): continue
+        u32 ad = of_addr(c, i, xs[k])
+        u32 cr = of_core(c, f.place_ty[xs[k]])
+        if ad == ir.NONE && (cr == ir.NONE || c.o.w.t.tag[cr] != types.T_PTR): continue
+        p = of_pointee(c, of_forwarded(c, i, xs[k], ad), ad)
+        // Behind a parameter, another pointer handed along may lead to the same place.
+        bool known = kind == 1 || kind == 2 && open == 1
+        i64 n = #len(c.st)
+        u32 q = of_first(c, p.root)
+        for q != ir.NONE:
+            u8 rel = of_rel(c, q)
+            if rel == 1 || rel == 3:
+                u8 e = of_listed(c, g, u32(k), i64(c.plo[q]) + n, i64(c.plo[q]) + i64(c.pn[q])) if known else u8(0)
+                of_add_eff(c, q, e & 3, e >> 2, p.root)
+            q = c.pnext[q]
+    []u32 sum = c.o.lsum[g]
+    i64 at = 0
+    for at < #len(sum):
+        if sum[at] != LS_GLOB:
+            at += 3 + i64(sum[at + 2])
+            continue
+        i64 n = i64(sum[at + 3])
+        Path gp = of_gpath(c, sum[at + 2], sum[at + 4..<at + 4 + n])
+        u32 q = of_find(c, gp.root, #len(c.st))
+        if q != ir.NONE: of_add_eff(c, q, u8(sum[at + 1]) & 3, u8(sum[at + 1]) >> 2, gp.root)
+        at += 4 + n
+
+// Before the arguments of call `i` are walked: the effects, and the states they start from.
+private void of_call_before(^Full c, ^ref []u64 s, u32 i):
+    of_effects(c, i)
+    #truncate(c.was, 0)
+    for e in c.eff:
+        i64 b = c.pb * i64(e.p)
+        for k in 0..<c.pb:
+            c.was = #append(c.was, has(s, b + k))
+
+private void of_call_after(^Full c, ^Flow fl, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    u32 g = callee_fn(c.o, f, i) if f.op[i] == ir.O_CALL else ir.NONE
+    // A callee nothing lists may write any package variable.
+    if c.quiet && !c.strict && (f.op[i] == ir.O_CALL_INDIRECT || (f.ref_flags[f.a[i]] & ir.R_FOREIGN) == 0 && (g == ir.NONE || !c.o.fdone[g] || c.o.gany[g])):
+        for p in 0..<#len(c.proot):
+            if (c.proot[p] & ir.ROOT_GLOBAL) != 0: set(s, c.pb * i64(p) + 9, true)
+    bool failable = g != ir.NONE && (c.o.w.fns[g].flags & ir.H_FAILABLE) != 0
+    for e, n in c.eff:
+        u8 both = e.ok
+        if failable && e.fail != e.ok: both = LE_ANY if e.ok == LE_ANY || e.fail == LE_ANY else LE_LEAVES
+        i64 b = c.pb * i64(e.p)
+        i64 w = i64(n) * c.pb
+        Bits now = of_get(c, s, e.p)
+        // Dead stays dead: how a callee leaves a place says nothing of what it did with it first.
+        if now.dead || c.was[w + 2]: continue
+        // What owed nothing keeps what was known of it: a claim only ever discharges.
+        if both != LE_ANY && !c.quiet && !of_owes(c, e.p, now): continue
+        if both != LE_ANY: c.loosened = true
+        if both == LE_EMPTIES:
+            of_set(c, s, e.p, of_empty())
+            c.rel[e.p] = 0
+        else if both == LE_LEAVES:
+            // A place nobody follows the fill of is as it was, whatever was passed.
+            if c.pflag[e.p] & PL_SHARED != 0 && (c.proot[e.p] & ir.ROOT_GLOBAL) != 0: continue
+            for k in 0..<c.pb:
+                set(s, b + k, c.was[w + k])
+            // Its elements may have been written through a view.
+            if of_get(c, s, e.p).live && of_deep_owns(c, c.pty[e.p]): set(s, b + 4, true)
+        else if c.quiet && c.pflag[e.p] & PL_SHARED != 0: set(s, b + 9, true)
+    if !fl.report || c.quiet || g == ir.NONE: return
+    for e in c.eff:
+        if e.ok != LE_EMPTIES: continue
+        for x in c.eff:
+            if x.root == e.root && x.ok != LE_EMPTIES: c.missed[x.p] = g
+
+// Whether nothing but the test of its failure lies between call `i` and the `if` at `h`.
+private bool of_tested_at_once(^Full c, u32 i, u32 h):
+    ^ir.Fn f = c.f
+    if h <= i: return false
+    for j in i + 1..<h:
+        u8 op = f.op[j]
+        if op == ir.O_CHECK || op == ir.O_SCOPE_END || op == ir.O_BIN || op == ir.O_UN: continue
+        if op != ir.O_SET || of_owner_opd(c, f.dst[j]): return false
+    return true
+
+// On an arm that knows how a call ended, what it empties that way is empty.
+private void of_call_arm(^Full c, u32 h, u32 sl, bool then, ^ref []u64 s):
+    u32 i = c.gcall[sl]
+    if i == ir.NONE || !of_tested_at_once(c, i, h): return
+    bool fail = (c.gcf[sl] == 1) == then
+    of_effects(c, i)
+    for e in c.eff:
+        Bits v = of_get(c, s, e.p)
+        if (e.fail if fail else e.ok) != LE_EMPTIES || v.dead || !c.quiet && !of_owes(c, e.p, v):
+            continue
+        c.loosened = true
+        of_note(c, s, e.p, of_empty())
+
+// On an arm where a `^` parameter is nil it has no pointee: nothing behind it is owed.
+private void of_nil_arm(^Full c, u32 sl, bool then, ^ref []u64 s):
+    u32 x = c.gnil[sl]
+    if c.strict || x == ir.NONE || (c.gnf[sl] == 1) != then: return
+    c.loosened = true
+    for p in 0..<#len(c.proot):
+        if c.proot[p] != x || !of_behind(c, u32(p)): continue
+        if c.quiet || of_owes(c, u32(p), of_get(c, s, u32(p))): of_note(c, s, u32(p), of_empty())
+
+// The test `d = a == nil` of a `^` parameter that stays as it was passed.
+private void of_nil_test(^Full c, u32 d, u32 a, u8 arm):
+    u32 sl = c.f.root[a]
+    if sl >= c.f.params || sl >= 64 || (c.o.noesc[c.fi] >> u64(sl)) & 1 == 0: return
+    c.gnil[d] = sl
+    c.gnf[d] = arm

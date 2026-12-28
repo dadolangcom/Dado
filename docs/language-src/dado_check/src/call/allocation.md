@@ -29,6 +29,26 @@
 //@     #truncate(stack^, top)
 //@     return value
 //@ ```
+//@
+//@ **Removing an element that owns, and keeping the order.** A shift,
+//@ `xs^[k] = xs^[k + 1]`, stores over an owner, so `@ownership(full)`
+//@ refuses it (`LNT0835`, `LNT0836`, `LNT0837`) even after the removed
+//@ element's blocks were freed. The accepted form swaps that element to
+//@ the end one pair at a time, then frees it there and truncates.
+//@
+//@ ```dado
+//@ public type Item:
+//@     ref []char8 name
+//@
+//@ public void remove_at(^ref []Item xs, i64 i):
+//@     i64 last = #len(xs^) - 1
+//@     for k in i..<last:
+//@         Item held = xs^[k]
+//@         xs^[k] = xs^[k + 1]
+//@         xs^[k + 1] = held
+//@     #delete(xs^[last].name)
+//@     #truncate(xs^, last)
+//@ ```
 
 //@ types/views 41
 //@ ### A run grows where it is, and answers its handle

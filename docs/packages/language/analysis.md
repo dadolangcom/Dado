@@ -1,4 +1,4 @@
-<!-- dadoc 1.0.0-rc.11.2 -->
+<!-- dadoc 1.0.0-rc.12 -->
 <!-- self-hosted (tools/dadoc) -->
 # language:analysis
 
@@ -7,9 +7,10 @@ point, and each function handed to `threads.spawn`), unless released.
 
 ## Declarations
 
-757 declarations, 29 public.
+862 declarations, 34 public.
 
 * `void consumers(^check.World w)`
+* `[]const char8 closing_words(^check.World w, u32 file, u32 ty, []const char8 at, i32 depth = 0)` — How help spells closing the value of `ty` written `at`: its `destroy()`, else a `#delete` of…
 * `type Fails`
 * `void fail_codes(^check.World w)`
 * `type Flow`
@@ -22,6 +23,10 @@ point, and each function handed to `threads.spawn`), unless released.
 * `ref []u64 entry(^Flow fl)`
 * `void join(^Flow fl, ^ref []u64 into, ^ref []u64 s)`
 * `bool walk(^Flow fl, ^ref []u64 s)` — The whole body from `s`; answers whether its end is reached.
+* `type ListProof`
+* `void ListProof.name_bodies(^self, ^check.World w)`
+* `void ListProof.free(^self)`
+* `bool may_write(^check.World w, ^ListProof p, u32 fi, u32 param)` — Whether body `fi` may write through its parameter `param`. A question still being answered…
 * `type Own`
 * `type Sum` — `fi` moves the block at `j^` + `sfx[lo..<hi]`; with `i` set, it then uses parameter `i`.
 * `type GSum` — Body `fi`'s global summary entry; `G_*` is its kind (move, answer, into, holds).

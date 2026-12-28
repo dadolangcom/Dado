@@ -1,0 +1,508 @@
+// How a GL host reaches what a shader is given. Uniforms are plain ones set by name, as sokol_gfx,
+// raylib and a renderer of one's own set them.
+package gl
+
+import "language:ir"
+import "language:types"
+
+// The name of an attribute written `said` in the source.
+private []const char8 gl_name(^Shader s, []const char8 said):
+    for c in said:
+        if c == '_': return glsl_clean(keep(#format("dado_u_", said)) if glsl_word(said) else said)
+    return ident(s, said)
+
+// A uniform as GL takes it: its own type and name, or packed into `words` vec4s of `base`,
+// laid out so that each read is made where the program makes it, and one call sets it.
+private type Uni:
+    i64 res
+    u32 words               // 0: a plain uniform of its own type
+    u8 base                 // packed: the lane type of the vec4 array
+    []const char8 name      // the GL uniform
+
+private bool taken(^Shader s, []const char8 n):
+    for x in s.struct_names:
+        if x == n: return true
+    for r in s.res:
+        if r.kind == RES_TEXTURE && ident(s, r.name) == n: return true
+    return false
+
+private bool is_record(^Shader s, u32 ty):
+    return s.w.t.tag[ty] == types.T_NAMED && names_of(s, ty) >= 1
+
+// A scalar, vector, matrix or vec4 array, set as itself.
+private bool plain_uniform(^Shader s, u32 ty):
+    if is_record(s, ty): return false
+    Shape h = shape(s, ty)
+    if h.kind == K_MAT: return true
+    if h.kind == K_SCALAR || h.kind == K_VEC: return h.prim != types.P_BOOL
+    if h.kind != K_ARR: return false
+    if is_record(s, h.elem): return false
+    Shape e = shape(s, h.elem)
+    return e.kind == K_VEC && e.n == 4 && e.prim != types.P_BOOL
+
+// The one lane type of everything in `ty`, or `P_BOOL` where they differ.
+private u8 lane_of(^Shader s, u32 ty, u8 seen):
+    if s.w.t.tag[ty] == types.T_NAMED && names_of(s, ty) == 1: return lane_of(s, s.w.t.body[ty], seen)
+    Shape h = shape(s, ty)
+    u8 out = seen
+    if h.kind == K_STRUCT:
+        []u32 ms = members(s, h.elem)
+        for k in 0..<#len(ms):
+            out = lane_of(s, members(s, h.elem)[k], out)
+        return out
+    if h.kind == K_ARR: return lane_of(s, h.elem, out)
+    u8 p = types.P_F32 if h.kind == K_MAT else h.prim
+    if out == types.P_VOID || out == p: return p
+    return types.P_BOOL
+
+// The bytes a host hands over for a uniform, to a multiple of 16.
+private u64 block_bytes(^Shader s, u32 ty):
+    return up(types.size_of(&s.w.t, ty) if s.tg.packs_uniforms else gpu_size(s, ty), 16)
+
+private bool packed_res(^Shader s, i64 r):
+    for x in s.unis:
+        if x.res == r: return x.words > 0
+    return false
+
+// Every uniform, decided once for all stages.
+private void plan_uniforms(^Shader s):
+    for i in 0..<#len(s.res):
+        Res r = s.res[i]
+        if r.kind != RES_UNIFORM: continue
+        u32 words = 0
+        u8 base = types.P_F32
+        if !plain_uniform(s, r.ty):
+            words = u32(up(lay_size(s, r.ty), 16) / 16)
+            base = lane_of(s, r.ty, types.P_VOID)
+            // Whole numbers, and mixed lanes, ride in `int`s, which every host can set (sokol_gfx has
+            // no unsigned uniform), and are cast back bit for bit where read.
+            if base != types.P_F32: base = types.P_I32
+        s.unis = #append(s.unis, Uni(i, words, base, ident(s, r.name)))
+
+// A plain uniform is read under its own name; a packed one by `glsl_uniform_read`.
+private []const char8 glsl_global(^Shader s, i64 r):
+    return ident(s, s.res[r].name)
+
+private []const char8 packed_type(u8 base):
+    return "vec4" if base == types.P_F32 else "ivec4"
+
+private void glsl_uniform_decls(^Shader s, i64 r, ^ref []char8 o):
+    for x in s.unis:
+        if x.res != r: continue
+        if x.words == 0: put(o, keep(#format("uniform ", type_name(s, s.res[r].ty), " ", x.name, ";\n")))
+        else: put(o, keep(#format("uniform ", packed_type(x.base), " ", x.name, "[", x.words, "];\n")))
+    for l in s.loads:
+        if l.res == r: put(o, l.text)
+
+// --- the packed layout ----------------------------------------------------------------------
+
+// A vector never straddles two vec4s and a struct starts on one, so most reads are one swizzle.
+private u64 lay_align(^Shader s, u32 ty):
+    if s.w.t.tag[ty] == types.T_NAMED && names_of(s, ty) == 1: return lay_align(s, s.w.t.body[ty])
+    Shape h = shape(s, ty)
+    if h.kind == K_STRUCT: return 16
+    if h.kind == K_ARR: return lay_align(s, h.elem)
+    u32 n = h.rows if h.kind == K_MAT else h.n if h.kind == K_VEC else 1
+    return 4 if n == 1 else 8 if n == 2 else 16
+
+private u64 lay_size(^Shader s, u32 ty):
+    if s.w.t.tag[ty] == types.T_NAMED && names_of(s, ty) == 1: return lay_size(s, s.w.t.body[ty])
+    Shape h = shape(s, ty)
+    if h.kind == K_STRUCT: return up(lay_offset(s, h.elem, member_count(s, h.elem)), 16)
+    if h.kind == K_ARR: return u64(h.n) * lay_stride(s, h.elem)
+    if h.kind == K_MAT: return u64(h.n) * column_stride(h.rows)
+    return u64(h.n) * 4 if h.kind == K_VEC else 4
+
+private u64 lay_stride(^Shader s, u32 ty):
+    return up(lay_size(s, ty), lay_align(s, ty))
+
+private u64 column_stride(u32 rows):
+    return 8 if rows == 2 else 16
+
+private i64 member_count(^Shader s, u32 st):
+    []u32 ms = members(s, st)
+    return #len(ms)
+
+// Where member `k` of a struct lies; one past the last, where they end.
+private u64 lay_offset(^Shader s, u32 st, i64 k):
+    u64 at = 0
+    i64 n = member_count(s, st)
+    for i in 0..<n:
+        u32 m = members(s, st)[i]
+        at = up(at, lay_align(s, m))
+        if i == k: return at
+        at += lay_size(s, m)
+    return at
+
+// --- how a host fills it --------------------------------------------------------------------
+
+// `count` pieces of `bytes`: from the host's `from` to `to`, stepped by each side's stride.
+private type Move:
+    u64 from
+    u64 to
+    u64 bytes
+    u64 count
+    u64 from_step
+    u64 to_step
+
+private void add_move(^ref []Move out, Move m):
+    i64 n = #len(out^)
+    if n > 0:
+        Move p = out^[n - 1]
+        if p.count == m.count && p.from_step == m.from_step && p.to_step == m.to_step && p.from + p.bytes == m.from && p.to + p.bytes == m.to:
+            p.bytes += m.bytes
+            out^[n - 1] = p
+            return
+    out^ = #append(out^, m)
+
+// `n` elements of `ty`, `hs` apart in the host and `ls` in the array.
+private void repeat_moves(^Shader s, u32 ty, u32 n, u64 from, u64 to, u64 hs, u64 ls, ^ref []Move out):
+    ref []Move one
+    defer #delete(one)
+    moves(s, ty, 0, 0, &one)
+    if #len(one) == 1 && one[0].count == 1 && one[0].from == 0 && one[0].to == 0 && one[0].bytes == hs && hs == ls:
+        add_move(out, Move(from, to, u64(n) * hs, 1, 0, 0))
+        return
+    for m in one:
+        if m.count == 1: add_move(out, Move(from + m.from, to + m.to, m.bytes, u64(n), hs, ls))
+        else:
+            for i in 0..<u64(n):
+                add_move(out, Move(from + m.from + i * hs, to + m.to + i * ls, m.bytes, m.count, m.from_step, m.to_step))
+
+private void moves(^Shader s, u32 ty, u64 from, u64 to, ^ref []Move out):
+    if s.w.t.tag[ty] == types.T_NAMED && names_of(s, ty) == 1:
+        moves(s, s.w.t.body[ty], from, to, out)
+        return
+    Shape h = shape(s, ty)
+    if h.kind == K_STRUCT:
+        i64 n = member_count(s, h.elem)
+        for k in 0..<n:
+            u64 off = types.offsets(&s.w.t, h.elem)[k]
+            moves(s, members(s, h.elem)[k], from + off, to + lay_offset(s, h.elem, k), out)
+    else if h.kind == K_ARR:
+        repeat_moves(s, h.elem, h.n, from, to, types.size_of(&s.w.t, h.elem), lay_stride(s, h.elem), out)
+    else if h.kind == K_MAT:
+        for c in 0..<u64(h.n):
+            add_move(out, Move(from + c * u64(h.rows) * 4, to + c * column_stride(h.rows), u64(h.rows) * 4, 1, 0, 0))
+    else: add_move(out, Move(from, to, u64(h.n) * 4 if h.kind == K_VEC else 4, 1, 0, 0))
+
+// The copy plan of packed uniform `r`; empty when the host's bytes are already laid so.
+private ref []Move uniform_moves(^Shader s, i64 r):
+    ref []Move out
+    if !packed_res(s, r): return out
+    u32 ty = s.res[r].ty
+    moves(s, ty, 0, 0, &out)
+    bool same = up(lay_size(s, ty), 16) == block_bytes(s, ty)
+    for m in out:
+        if m.from != m.to || m.count > 1 && m.from_step != m.to_step: same = false
+    if same: #truncate(out, 0)
+    return out
+
+// --- reading it -----------------------------------------------------------------------------
+
+// A place in the array: `at` words and the indexes' `words`; `vecs` while each steps whole vec4s.
+private type Addr:
+    u64 at
+    []const char8 words
+    []const char8 vecs
+    bool whole
+
+private Addr stepped(Addr a, []const char8 i, u64 stride):
+    a.words = keep(#format(a.words, " + ", i)) if stride == 1 else keep(#format(a.words, " + ", i, " * ", stride))
+    if stride % 4 != 0: a.whole = false
+    else: a.vecs = keep(#format(a.vecs, " + ", i)) if stride == 4 else keep(#format(a.vecs, " + ", i, " * ", stride / 4))
+    return a
+
+private Addr shifted(Addr a, u64 words):
+    a.at += words
+    return a
+
+// `k` and the terms after it, as one `int`.
+private []const char8 sum(u64 k, []const char8 terms):
+    if #len(terms) == 0: return keep(#format(k))
+    if k == 0: return terms[3..<#len(terms)]
+    return keep(#format(k, terms))
+
+// `n` lanes at `a`, as `to`.
+private []const char8 lanes_read(Uni x, u8 to, u32 n, Addr a):
+    []const char8 v
+    if a.whole:
+        v = keep(#format(x.name, "[", sum(a.at / 4, a.vecs), "]"))
+        u32 lane = u32(a.at % 4)
+        if n < 4: v = keep(#format(v, ".", "xyzw"[i64(lane)..<i64(lane + n)]))
+    else:
+        []const char8 w = sum(a.at, a.words)
+        for k in 0..<n:
+            []const char8 one = keep(#format(x.name, "[(", w, ") >> 2][(", w, ") & 3]")) if k == 0 else keep(#format(x.name, "[(", w, ") >> 2][((", w, ") & 3) + ", k, "]"))
+            v = one if k == 0 else keep(#format(v, ", ", one))
+        if n > 1: v = keep(#format(glsl_vec(x.base, n), "(", v, ")"))
+    if x.base == types.P_I32 && to == types.P_F32: return keep(#format("intBitsToFloat(", v, ")"))
+    if x.base == types.P_I32 && to == types.P_U32: return keep(#format(glsl_vec(to, n) if n > 1 else "uint", "(", v, ")"))
+    return v
+
+// The value of type `ty` at `a`; a struct or an array is loaded by a function of its own.
+private []const char8 load_value(^Shader s, Uni x, u32 ty, Addr a):
+    if s.w.t.tag[ty] == types.T_NAMED && names_of(s, ty) == 1: return load_value(s, x, s.w.t.body[ty], a)
+    Shape h = shape(s, ty)
+    if h.kind == K_STRUCT || h.kind == K_ARR: return keep(#format(loader(s, x, ty), "(", sum(a.at / 4, a.vecs) if lay_align(s, ty) == 16 else sum(a.at, a.words), ")"))
+    if h.kind == K_MAT:
+        []const char8 cols = ""
+        for c in 0..<h.n:
+            []const char8 one = lanes_read(x, types.P_F32, h.rows, shifted(a, u64(c) * column_stride(h.rows) / 4))
+            cols = one if c == 0 else keep(#format(cols, ", ", one))
+        return keep(#format(type_name(s, ty), "(", cols, ")"))
+    return lanes_read(x, h.prim, h.n if h.kind == K_VEC else 1, a)
+
+// The function loading a whole struct or array, made once. What starts on a vec4 is found by its
+// index, the rest by a word's.
+private []const char8 loader(^Shader s, Uni x, u32 ty):
+    for i in 0..<#len(s.loads):
+        if s.loads[i].res == x.res && s.loads[i].ty == ty: return keep(#format("dado_load", i))
+    Shape h = shape(s, ty)
+    []const char8 t = type_name(s, ty)
+    []const char8 body = ""
+    bool vecs = lay_align(s, ty) == 16
+    []const char8 arg = "v" if vecs else "w"
+    Addr base = Addr(0, " + v * 4", " + v", true) if vecs else Addr(0, " + w", "", false)
+    if h.kind == K_STRUCT:
+        i64 n = member_count(s, h.elem)
+        for k in 0..<n:
+            []const char8 one = load_value(s, x, members(s, h.elem)[k], shifted(base, lay_offset(s, h.elem, k) / 4))
+            body = keep(#format(body, "    r.", member_name(s, h.elem, k), " = ", one, ";\n"))
+    else:
+        []const char8 one = load_value(s, x, h.elem, stepped(base, "i", lay_stride(s, h.elem) / 4))
+        []const char8 row = s.tg.row(s, h.elem)
+        body = keep(#format("    for (int i = 0; i < ", h.n, "; ++i) {\n        r[i]", row, " = ", one, ";\n    }\n"))
+    i64 at = #len(s.loads)
+    []const char8 name = keep(#format("dado_load", at))
+    s.loads = #append(s.loads, Load(x.res, ty, keep(#format(t, " ", name, "(int ", arg, ") {\n    ", t, " r;\n", body, "    return r;\n}\n"))))
+    return name
+
+// What a place in packed uniform `r` reads, straight from the array; "" for a plain uniform.
+private []const char8 glsl_uniform_read(^Body b, u32 q, i64 r):
+    ^ir.Fn f = b.f
+    if b.s.res[r].kind == RES_READ: return table_read(b, q, r)
+    for x in b.s.unis:
+        if x.res != r || x.words == 0: continue
+        u32 cur = b.s.res[r].ty
+        Addr a = Addr(0, "", "", true)
+        for j in f.plo[q]..<f.phi[q]:
+            Shape h = shape(b.s, cur)
+            u8 st = f.step[j]
+            u32 v = f.step_val[j]
+            if st == ir.ST_FIELD && h.kind == K_STRUCT:
+                a = shifted(a, lay_offset(b.s, h.elem, v) / 4)
+                cur = members(b.s, h.elem)[v]
+                continue
+            if h.kind != K_VEC && h.kind != K_ARR && h.kind != K_MAT || st != ir.ST_FIELD && st != ir.ST_INDEX:
+                no(b, "this place has no shader form")
+                return "0"
+            u64 stride = 1 if h.kind == K_VEC else column_stride(h.rows) / 4 if h.kind == K_MAT else lay_stride(b.s, h.elem) / 4
+            i64 known = 0
+            if st == ir.ST_FIELD: a = shifted(a, u64(v) * stride)
+            else if int_const(b, v, &known):
+                // Out of range sits under a check that fails; GLSL refuses to see it written.
+                if known < 0 || known >= i64(h.n): known = 0
+                a = shifted(a, u64(known) * stride)
+            else:
+                u32 it = op_ty(b, v)
+                u8 p = types.P_U32 if wide_of(b, v) else prim_of(b, it) if it != NONE else types.P_I32
+                a = stepped(a, cast(b, index_text(b, v), p, types.P_I32), stride)
+            cur = h.elem
+        return load_value(b.s, x, cur, a)
+    return ""
+
+private []const char8 gl_type(^Shader s, ^Shape h):
+    if h.kind == K_MAT: return glsl_matrix(h.n, h.rows) if h.n != h.rows else keep(#format("mat", h.n))
+    if h.kind == K_VEC: return glsl_vec(h.prim, h.n)
+    return glsl_scalar(h.prim)
+
+// One name `glGetUniformLocation` answers, and the host bytes it is set from.
+private type Leaf:
+    []const char8 name
+    []const char8 ty
+    u32 count
+    u64 offset
+
+// The uniform of resource `r`: one name, whatever its type.
+private ref []Leaf uniform_leaves(^Shader s, i64 r):
+    ref []Leaf out
+    for x in s.unis:
+        if x.res != r: continue
+        if x.words > 0:
+            out = #append(out, Leaf(x.name, packed_type(x.base), x.words, 0))
+            continue
+        Shape h = shape(s, s.res[r].ty)
+        u32 count = 1
+        if h.kind == K_ARR:
+            count = h.n
+            h = shape(s, h.elem)
+        out = #append(out, Leaf(x.name, gl_type(s, &h), count, 0))
+    return out
+
+// `"gl_uniforms"` of resource `r`: what to set, and from which bytes.
+private void glsl_uniform_info(^Shader s, i64 r, ^ref []char8 o):
+    put(o, ", \"gl_uniforms\": [")
+    ref []Leaf ls = uniform_leaves(s, r)
+    for i in 0..<#len(ls):
+        put(o, keep(#format(", " if i > 0 else "", "{\"name\": \"", ls[i].name, "\", \"type\": \"", ls[i].ty, "\", \"count\": ", ls[i].count, ", \"offset\": ", ls[i].offset, "}")))
+    #delete(ls)
+    put(o, "]")
+    put(o, keep(#format(", \"packed\": ", packed_res(s, r))))
+    ref []Move ms = uniform_moves(s, r)
+    put(o, ", \"copies\": [")
+    for i in 0..<#len(ms):
+        Move m = ms[i]
+        put(o, keep(#format(", " if i > 0 else "", "{\"from\": ", m.from, ", \"to\": ", m.to, ", \"bytes\": ", m.bytes, ", \"count\": ", m.count, ", \"from_step\": ", m.from_step, ", \"to_step\": ", m.to_step, "}")))
+    put(o, "]")
+    #delete(ms)
+
+// --- tables: a read buffer where a target has no storage buffer -----------------------------
+//
+// The buffer is an RGBA32UI texture 1024 texels wide: texel 0 holds the count of elements, and
+// the bytes a storage buffer would hold start at texel 1.
+
+private bool tables(^Shader s):
+    return s.tg.packs_uniforms && !gl43(s)
+
+private []const char8 table_name(^Shader s, i64 r, []const char8 kind):
+    return glsl_clean(keep(#format("dado_", kind, "_", part(s, s.res[r].name))))
+
+private []const char8 table_cast([]const char8 v, u8 p, u32 n):
+    if p == types.P_F32: return keep(#format("uintBitsToFloat(", v, ")"))
+    if p == types.P_I32: return keep(#format(glsl_vec(p, n) if n > 1 else "int", "(", v, ")"))
+    return v
+
+// `n` lanes at `a`.
+private []const char8 table_lanes(^Shader s, i64 r, u8 p, u32 n, Addr a):
+    []const char8 v
+    if a.whole && u32(a.at % 4) + n <= 4:
+        v = keep(#format(table_name(s, r, "texel"), "(", sum(a.at / 4, a.vecs), ")"))
+        u32 lane = u32(a.at % 4)
+        if n < 4: v = keep(#format(v, ".", "xyzw"[i64(lane)..<i64(lane + n)]))
+    else:
+        []const char8 w = sum(a.at, a.words)
+        for k in 0..<n:
+            []const char8 one = keep(#format(table_name(s, r, "word"), "(", w, ")")) if k == 0 else keep(#format(table_name(s, r, "word"), "((", w, ") + ", k, ")"))
+            v = one if k == 0 else keep(#format(v, ", ", one))
+        if n > 1: v = keep(#format("uvec", n, "(", v, ")"))
+    return table_cast(v, p, n)
+
+private []const char8 table_value(^Shader s, i64 r, u32 ty, Addr a):
+    if s.w.t.tag[ty] == types.T_NAMED && names_of(s, ty) == 1: return table_value(s, r, s.w.t.body[ty], a)
+    Shape h = shape(s, ty)
+    if h.kind == K_STRUCT || h.kind == K_ARR: return keep(#format(table_loader(s, r, ty), "(", sum(a.at, a.words), ")"))
+    if h.kind == K_MAT:
+        []const char8 cols = ""
+        for c in 0..<h.n:
+            []const char8 one = table_lanes(s, r, types.P_F32, h.rows, shifted(a, u64(c) * column_stride(h.rows) / 4))
+            cols = one if c == 0 else keep(#format(cols, ", ", one))
+        return keep(#format(type_name(s, ty), "(", cols, ")"))
+    return table_lanes(s, r, h.prim, h.n if h.kind == K_VEC else 1, a)
+
+// The function loading a whole struct or array from word `w`, made once.
+private []const char8 table_loader(^Shader s, i64 r, u32 ty):
+    for i in 0..<#len(s.loads):
+        if s.loads[i].res == r && s.loads[i].ty == ty: return keep(#format("dado_load", i))
+    Shape h = shape(s, ty)
+    []const char8 t = type_name(s, ty)
+    []const char8 body = ""
+    Addr base = Addr(0, " + w", "", false)
+    if h.kind == K_STRUCT:
+        i64 n = member_count(s, h.elem)
+        for k in 0..<n:
+            u64 off = types.offsets(&s.w.t, h.elem)[k]
+            []const char8 one = table_value(s, r, members(s, h.elem)[k], shifted(base, off / 4))
+            body = keep(#format(body, "    r.", member_name(s, h.elem, k), " = ", one, ";\n"))
+    else:
+        []const char8 one = table_value(s, r, h.elem, stepped(base, "i", types.size_of(&s.w.t, h.elem) / 4))
+        []const char8 row = s.tg.row(s, h.elem)
+        body = keep(#format("    for (int i = 0; i < ", h.n, "; ++i) {\n        r[i]", row, " = ", one, ";\n    }\n"))
+    i64 at = #len(s.loads)
+    []const char8 name = keep(#format("dado_load", at))
+    s.loads = #append(s.loads, Load(r, ty, keep(#format(t, " ", name, "(int w) {\n    ", t, " r;\n", body, "    return r;\n}\n"))))
+    return name
+
+// The texture of table `r`, its two reads, and the loads of its elements.
+private void table_decls(^Shader s, i64 r, ^ref []char8 o):
+    []const char8 tab = table_name(s, r, "tab")
+    []const char8 texel = table_name(s, r, "texel")
+    if es(s): put(o, "precision highp usampler2D;\n")
+    put(o, keep(#format("uniform usampler2D ", tab, ";\n")))
+    put(o, keep(#format("uvec4 ", texel, "(int t) {\n    return texelFetch(", tab, ", ivec2(t & 1023, t >> 10), 0);\n}\n")))
+    put(o, keep(#format("uint ", table_name(s, r, "word"), "(int w) {\n    return ", texel, "(w >> 2)[w & 3];\n}\n")))
+    for l in s.loads:
+        if l.res == r: put(o, l.text)
+
+// What a place in read buffer `r` reads from its table; "" where the buffer is a buffer.
+private []const char8 table_read(^Body b, u32 q, i64 r):
+    ^ir.Fn f = b.f
+    if !tables(b.s) || f.plo[q] == f.phi[q] || f.step[f.plo[q]] != ir.ST_INDEX: return ""
+    u32 root = f.root[q]
+    u32 cur = b.s.res[r].ty
+    []const char8 at = index_text(b, f.step_val[f.plo[q]])
+    u32 it = op_ty(b, f.step_val[f.plo[q]])
+    u8 p = types.P_U32 if wide_of(b, f.step_val[f.plo[q]]) else prim_of(b, it) if it != NONE else types.P_I32
+    []const char8 index = cast(b, at, p, types.P_I32)
+    if windowed(b, root): index = keep(#format("(int(", window_name(b, "off", root), ") + ", index, ")"))
+    Addr a = stepped(Addr(4, "", "", true), index, types.size_of(&b.s.w.t, cur) / 4)
+    for j in f.plo[q] + 1..<f.phi[q]:
+        Shape h = shape(b.s, cur)
+        u8 st = f.step[j]
+        u32 v = f.step_val[j]
+        if st == ir.ST_FIELD && h.kind == K_STRUCT:
+            a = shifted(a, types.offsets(&b.s.w.t, h.elem)[v] / 4)
+            cur = members(b.s, h.elem)[v]
+            continue
+        if h.kind != K_VEC && h.kind != K_ARR && h.kind != K_MAT || st != ir.ST_FIELD && st != ir.ST_INDEX:
+            no(b, "this place has no shader form")
+            return "0"
+        u64 stride = 1 if h.kind == K_VEC else column_stride(h.rows) / 4 if h.kind == K_MAT else types.size_of(&b.s.w.t, h.elem) / 4
+        i64 known = 0
+        if st == ir.ST_FIELD: a = shifted(a, u64(v) * stride)
+        else if int_const(b, v, &known):
+            if known < 0 || known >= i64(h.n): known = 0
+            a = shifted(a, u64(known) * stride)
+        else:
+            u32 vt = op_ty(b, v)
+            u8 vp = types.P_U32 if wide_of(b, v) else prim_of(b, vt) if vt != NONE else types.P_I32
+            a = stepped(a, cast(b, index_text(b, v), vp, types.P_I32), stride)
+        cur = h.elem
+    return table_value(b.s, r, cur, a)
+
+// --- vertex inputs and textures -------------------------------------------------------------
+
+// Attributes go by the source's names, which raylib binds by.
+private void plan_attributes(^Shader s, ^Stage st):
+    u32 k = 0
+    for i in 0..<#len(st.stream_ty):
+        ref []Field fs
+        _ = fields(s, st.stream_ty[i], &fs)
+        for m in 0..<#len(fs):
+            []const char8 said = s.w.t.text(s.w.t.slot_names(st.stream_ty[i])[m])
+            []const char8 n = gl_name(s, said)
+            bool hit = taken(s, n)
+            for a in s.unis:
+                if a.name == n: hit = true
+            for x in s.gl_attrs:
+                if x == n: hit = true
+            s.gl_attrs = #append(s.gl_attrs, glsl_clean(keep(#format("dado_a", k, "_", said))) if hit else n)
+            k += 1
+        #delete(fs)
+
+// A texture used with one sampler keeps its own name.
+private []const char8 combined_name(^Shader s, i64 t, i64 sm):
+    i64 n = 0
+    for p in s.pairs:
+        if p.texture == t: n += 1
+    // A texture only fetched from has no sampler; `sm` -1 there, and for a fetch of a sampled one.
+    if sm < 0:
+        for p in s.pairs:
+            if p.texture == t && p.sampler >= 0: return combined_name(s, t, p.sampler)
+    return ident(s, s.res[t].name) if n <= 1 || sm < 0 else glsl_clean(keep(#format(part(s, s.res[t].name), "_", part(s, s.res[sm].name))))
+
+// A resource's name as a part of a longer one: another file's has a `.`, which no name may.
+private []const char8 part(^Shader s, []const char8 n):
+    for c in n:
+        if c == '.': return ident(s, n)
+    return n

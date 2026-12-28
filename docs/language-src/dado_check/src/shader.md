@@ -1,26 +1,22 @@
 //@ gpu/reserved 10
-//@ ### DadoGL is reserved
+//@ ### What a build does with a shader
 //@
-//@ **A `.dadogl` file is a DadoGL shader unit.** DadoGL is not built yet, so a
-//@ package directory holding one is refused, `ERR0001`, naming the file: the
-//@ compiler recognises the file by its name and reads nothing in it.
+//@ **A `.dadogl` file is DadoGL.** One with vertex and fragment functions, or a
+//@ compute kernel, is one shader; one with no stage function is a library for
+//@ others. A build without `--experimental-shader` reads none of them.
 //@
-//@ **`#shader_load(Lit)` will load one** — `Lit.dadogl` in this package, or
-//@ `#shader_load(pkg.Lit)` for one in an imported package — and answer a
-//@ `Shader`, the trait `core:shader` declares whole today: `to_string()` for
-//@ the text formats (WGSL, GLSL, GLSL ES, HLSL, MSL), `to_bytes()` for the
-//@ binary ones (SPIR-V, DXIL, metallib), `format()` saying which, and the
-//@ reflection a backend lays out its pipeline from — `entry_points()` and
-//@ their stages, `bindings()` by group and slot, and the vertex layout,
-//@ `vertex_attributes()` and `vertex_buffers()`. Until DadoGL is built the call
-//@ is refused `ERR0001`, after its argument is checked to name a unit.
+//@ **`#shader_load(Lit)` compiles `Lit.dadogl`** in this package, or
+//@ `#shader_load(pkg.Lit)` one in an imported package, and answers a `Shader`, the
+//@ trait `core:shader` declares. It needs `--experimental-shader` on dado build,
+//@ run, test or check; without it the call is refused, `ERR0001`, naming the
+//@ flag. The flag alone builds essl300 for the web, glsl410 on macOS and
+//@ glsl330 elsewhere; `--experimental-shader=glsl430,wgsl,msl` names profiles.
 //@
-//@ **A backend can be written now.** It takes a `Shader` — as a template
-//@ parameter, or a trait value held in a slot — and nothing about it changes
-//@ when shaders arrive; a test hands it an implementer of its own.
+//@ **A backend reads the `Shader`.** `vendor:raylib/raylib_shader` and
+//@ `vendor:sokol/sokol_shader` run the GL text. For WGSL or Metal, take the text
+//@ and the reflection and drive the API yourself.
 //@
-//@ **`--shader=` picks the formats** a build compiles its shaders to, a list
-//@ from the closed set — all eight written out,
-//@ `--shader=wgsl,glsl,essl,hlsl,msl,spirv,dxil,metallib` — one bundle may carry several. A name outside the set is
-//@ refused, naming the set; a build asking for any of them is told DadoGL is
-//@ not built yet.
+//@ **`--shader=` is not that flag.** It names formats from the closed set
+//@ `wgsl,glsl,essl,hlsl,msl,spirv,dxil,metallib` and is still reserved: a name
+//@ outside the set is refused, naming the set, and a build naming any is refused
+//@ `ERR0001`, with `--experimental-shader` or without.

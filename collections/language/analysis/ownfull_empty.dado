@@ -1,0 +1,224 @@
+// Ownership level 3: memory that is known to hold nothing. A local block or value starts empty at
+// `#new`, `#make` or its zero, and stays so until another name can reach it (the `OUT` bit).
+package analysis
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// The state bit of a place that something beyond the body's own statements may write.
+private const i64 OUT = 10
+// The state bit of a place emptied here and not written since.
+private const i64 CLEARED = 11
+
+// Whether op `j` gives another name to what is in local `r`.
+private bool of_exposes(^Full c, u32 j, u32 r):
+    ^ir.Fn f = c.f
+    u8 op = f.op[j]
+    if op == ir.O_CHECK || op == ir.O_SCOPE_END || op == ir.O_RETURN: return false
+    if op == ir.O_MOVE && f.sub[j] == ir.MV_FREE: return false
+    if op == ir.O_INTRINSIC && (f.sub[j] == check.B_LEN || f.sub[j] == check.B_DELETE): return false
+    bool borrows = op == ir.O_ADDR || op == ir.O_VIEW
+    // A value copied by value shares nothing; a pointer copied, or a copy that owns nothing, does.
+    bool value = of_core(c, f.slot_ty[r]) != ir.NONE && c.o.w.t.tag[of_core(c, f.slot_ty[r])] == types.T_TUPLE
+    bool copies = value && (of_call_op(op) || f.dst[j] != ir.NONE && of_owner_opd(c, f.dst[j]))
+    bool hands = of_call_op(op) || op == ir.O_SET || op == ir.O_CONV
+    for k in 0..<3:
+        if ir.field_kind(op, k) != 'p': continue
+        if of_gives(c, sz_opd(f, j, k), r, borrows, copies, hands): return true
+    for x in ir.args(f, j):
+        if of_gives(c, x, r, borrows, copies, hands): return true
+    return false
+
+private bool of_gives(^Full c, u32 x, u32 r, bool borrows, bool copies, bool hands):
+    ^ir.Fn f = c.f
+    if x == ir.NONE || ir.is_const(x) || f.root[x] != r: return false
+    if borrows: return true
+    if f.plo[x] == f.phi[x]: return !copies
+    return hands && of_elem_owns(c, f.place_ty[x])
+
+// Whether the body stores through an index of `r` that is not a constant: which element a place
+// stands for is then not known.
+private bool of_indexed(^Full c, u32 r):
+    ^ir.Fn f = c.f
+    for j in 0..<ir.count(f):
+        u32 d = f.dst[j]
+        if f.op[j] == ir.O_CHECK || d == ir.NONE || ir.is_const(d) || f.root[d] != r: continue
+        for k in f.plo[d]..<f.phi[d]:
+            if f.step[k] == ir.ST_INDEX && !ir.is_const(f.step_val[k]): return true
+    return false
+
+// Whether temporary `x`, read at op `i`, is the block a `#new` or `#make` just answered.
+private bool of_minted_zero(^Full c, u32 i, u32 x):
+    ^ir.Fn f = c.f
+    if !of_temp(f, x): return false
+    u32 j = of_def(f, i, x)
+    return j != ir.NONE && f.op[j] == ir.O_INTRINSIC && (f.sub[j] == check.B_MAKE || f.sub[j] == check.B_AL_NEW)
+
+// Marks the places of the local behind operand `x` as `OUT`, if op `i` exposes it.
+private void of_expose(^Full c, ^ref []u64 s, u32 i, u32 x):
+    if x == ir.NONE || ir.is_const(x): return
+    u32 r = c.f.root[x]
+    if r >= u32(#len(c.places_of)) || !c.places_of[r] || !of_exposes(c, i, r): return
+    u32 q = of_first(c, r)
+    for q != ir.NONE:
+        i64 b = c.pb * i64(q)
+        if !has(s, b + OUT):
+            Bits v = of_get(c, s, q)
+            // Only what was emptied here goes back to what it was.
+            if has(s, b + CLEARED) && !v.live && !v.dead: of_note(c, s, q, of_full())
+            set(s, b + OUT, true)
+        q = c.pnext[q]
+
+// After op `i`: a new or zeroed local holds nothing behind it, and a shared one may hold anything.
+private void of_known_empty(^Full c, ^ref []u64 s, u32 i):
+    ^ir.Fn f = c.f
+    if c.strict: return
+    // Only a local the op names can be exposed by it.
+    for k in 0..<3:
+        if ir.field_kind(f.op[i], k) == 'p': of_expose(c, s, i, sz_opd(f, i, k))
+    for x in ir.args(f, i): of_expose(c, s, i, x)
+    u32 d = f.dst[i]
+    if f.op[i] != ir.O_SET || !of_bare(f, d): return
+    u32 r = f.root[d]
+    if r < f.params || r >= u32(#len(c.places_of)) || !c.places_of[r]: return
+    if !(ir.is_const(f.a[i]) || of_minted_zero(c, i, f.a[i])) || of_indexed(c, r): return
+    u32 q = of_first(c, r)
+    for q != ir.NONE:
+        // What held nothing already is left as it is, for good.
+        if i64(c.pn[q]) > 0 && !has(s, c.pb * i64(q) + OUT) && of_get(c, s, q).live:
+            of_note(c, s, q, of_empty())
+            set(s, c.pb * i64(q) + CLEARED, true)
+            c.loosened = true
+        q = c.pnext[q]
+
+// Whether the places in `c.la`, of the walked path, are certainly all empty: copying them moves
+// nothing, so the source stays usable.
+private bool of_holds_nothing(^Full c, ^ref []u64 s, Path p):
+    if c.strict || (p.root & ir.ROOT_GLOBAL) != 0 || p.root < c.f.params: return false
+    if p.flags & (PL_SHARED | PL_LENT) != 0 || #len(c.la) == 0: return false
+    for q in c.la:
+        Bits v = of_get(c, s, q)
+        if v.live || v.dead || has(s, c.pb * i64(q) + OUT): return false
+    c.loosened = true
+    return true
+
+// Whether every owner in the struct behind place `p`, a whole `ref` slot, has a place of its own
+// that holds no block: freeing the pointer then loses nothing.
+private bool of_emptied_behind(^Full c, ^ref []u64 s, u32 p):
+    u32 r = c.proot[p]
+    if c.strict || (r & ir.ROOT_GLOBAL) != 0 || c.pn[p] != 0 || has(s, c.pb * i64(p) + OUT): return false
+    u32 t = of_core(c, c.pty[p])
+    if t == ir.NONE || c.o.w.t.tag[t] != types.T_REF: return false
+    ref []u32 path
+    defer #delete(path)
+    path = #append(path, PS_DEREF)
+    if !of_emptied(c, s, r, of_elem(c, t), &path): return false
+    c.loosened = true
+    return true
+
+private bool of_emptied(^Full c, ^ref []u64 s, u32 r, u32 ty, ^ref []u32 path):
+    u32 b = of_core(c, ty)
+    if b == ir.NONE || c.o.w.t.tag[b] != types.T_TUPLE: return false
+    []u32 slots = c.o.w.t.slots(b)
+    for v in 0..<#len(slots):
+        u32 ft = check.slot_ty(&c.o.w.t, b, u32(v))
+        if !of_holds(c, ft): continue
+        path^ = #append(path^, u32(v))
+        u32 fb = of_core(c, ft)
+        u8 g = c.o.w.t.tag[fb]
+        bool ok = false
+        if g == types.T_REF || g == types.T_MAP:
+            u32 q = of_first(c, r)
+            for q != ir.NONE:
+                if i64(c.pn[q]) == #len(path^) && of_steps_are(c, q, path^[:]): break
+                q = c.pnext[q]
+            if q != ir.NONE:
+                Bits now = of_get(c, s, q)
+                ok = !now.live && !has(s, c.pb * i64(q) + OUT)
+        else: ok = of_emptied(c, s, r, ft, path)
+        #truncate(path^, #len(path^) - 1)
+        if !ok: return false
+    return true
+
+private bool of_steps_are(^Full c, u32 q, []const u32 path):
+    i64 lo = i64(c.plo[q])
+    if c.ps[lo] & PS_KIND != PS_DEREF: return false
+    for k in 1..<#len(path):
+        if c.ps[lo + k] != path[k]: return false
+    return true
+
+// Whether op `i` stores into the element at a counting loop's own counter, of a run `#make`
+// answered just before the loop and nothing else touched: each pass meets an empty element.
+private bool of_fills_once(^Full c, u32 i):
+    ^ir.Fn f = c.f
+    u32 d = f.dst[i]
+    if c.strict || f.op[i] != ir.O_SET || d == ir.NONE || (f.root[d] & ir.ROOT_GLOBAL) != 0 || f.phi[d] == f.plo[d]: return false
+    u32 r = f.root[d]
+    u32 k = f.plo[d]
+    if r < f.params || f.step[k] != ir.ST_INDEX || ir.is_const(f.step_val[k]): return false
+    for j in k + 1..<f.phi[d]:
+        if f.step[j] != ir.ST_FIELD: return false
+    // The one loop around the store that is not around the `#make`.
+    u32 def = ir.NONE
+    u32 loop = ir.NONE
+    for j in 0..<i:
+        if f.op[j] == ir.O_SET && of_bare(f, f.dst[j]) && f.root[f.dst[j]] == r: def = j
+    if def == ir.NONE || !of_minted_zero(c, def, f.a[def]): return false
+    for l in 0..<i:
+        if f.op[l] != ir.O_LOOP || l + 1 + ir.span(f, l) <= i: continue
+        if l < def && l + 1 + ir.span(f, l) > def: continue
+        if loop != ir.NONE || l < def: return false
+        loop = l
+    if loop == ir.NONE: return false
+    u32 end = loop + 1 + ir.span(f, loop)
+    for j in def + 1..<end:
+        if j == i || f.op[j] == ir.O_CHECK: continue
+        u32 w = f.dst[j]
+        if f.op[j] != ir.O_SCOPE_END && w != ir.NONE && !ir.is_const(w) && f.root[w] == r: return false
+        if of_exposes(c, j, r): return false
+        if f.op[j] == ir.O_CONTINUE: return false
+    if !of_minted_in_scope(c, def, loop): return false
+    return of_counts(c, f.step_val[k], i, loop, end)
+
+// Whether no body holds `def` without holding `loop` too, or `loop` without `def`.
+private bool of_minted_in_scope(^Full c, u32 def, u32 loop):
+    return of_same_block(c.f, def, loop) && of_same_block(c.f, loop, def)
+
+// Whether `x`, the index at op `i`, is a counter of the loop: 0 before it, one more per pass.
+private bool of_counts(^Full c, u32 x, u32 i, u32 loop, u32 end):
+    ^ir.Fn f = c.f
+    for _ in 0..<3:
+        if x == ir.NONE || ir.is_const(x) || !of_bare(f, x): return false
+        u32 sl = f.root[x]
+        if sl < f.params: return false
+        u32 one = ir.NONE
+        i64 inside = 0
+        for j in loop + 1..<end:
+            if f.op[j] != ir.O_CHECK && f.op[j] != ir.O_SCOPE_END && f.dst[j] != ir.NONE && of_bare(f, f.dst[j]) && f.root[f.dst[j]] == sl:
+                one = j
+                inside += 1
+        if inside != 1: return false
+        // The user's `i` is a copy of the counter.
+        if f.op[one] == ir.O_SET && !ir.is_const(f.a[one]) && one < i:
+            x = f.a[one]
+            continue
+        if f.op[one] != ir.O_BIN || f.sub[one] != ir.B_ADD || f.a[one] != f.dst[one] || !of_one(c, f.b[one]): return false
+        // Every pass runs it: nothing between it and the loop opens a body around it.
+        u32 j = loop + 1
+        for j < one:
+            u8 op = f.op[j]
+            if op == ir.O_IF || op == ir.O_LOOP || op == ir.O_BLOCK:
+                if j + 1 + ir.span(f, j) > one: return false
+                j += 1 + ir.span(f, j)
+            else: j += 1
+        i64 before = 0
+        for d in 0..<loop:
+            if f.op[d] == ir.O_SET && of_bare(f, f.dst[d]) && f.root[f.dst[d]] == sl:
+                if !ir.is_const(f.a[d]) || c.o.w.k.w0[f.a[d] & ~ir.OPD_CONST] != 0: return false
+                before += 1
+        return before == 1
+    return false
+
+private bool of_one(^Full c, u32 x):
+    return ir.is_const(x) && c.o.w.k.w0[x & ~ir.OPD_CONST] == 1

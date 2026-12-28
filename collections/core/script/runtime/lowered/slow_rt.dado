@@ -1,0 +1,1094 @@
+// What a program's compiled DadoScript runs on: the VM, its failures, printing and the host verbs.
+// The driver copies this file beside the program and writes the bodies marked "written by".
+@ownership(full)
+package lowered
+
+import "core:fmt"
+import "core:io"
+import "core:math"
+import "core:strings"
+import "core:script/runtime"
+import "core:script/runtime/heap"
+
+foreign "stdlib.h":
+    rawptr calloc(#c.size_t n, #c.size_t size)
+    void free(rawptr p)
+
+// The one counted type: an offset in the VM's heap, 0 is nil.
+distinct type SlowR: u32
+
+const i32 SLOW_DEPTH = 4000
+// Engine frames a trace holds: the location and nine callers.
+const i32 SLOW_FRAMES = 10
+const u32 SLOW_FIRST_CLASS = runtime.FIRST_TYPE
+private const u64 SLOW_HEAP = 1 << 30
+private const u64 SLOW_STACK = 6 << 20
+private const i32 SLOW_STALE = -2147483646
+private const i32 SLOW_UNTRIED = 70
+
+type SlowPending:
+    i64 whole
+    f64 real
+    []const char8 text
+    u32 obj             // a reference pushed, held until the call is over
+
+type SlowVm:
+    heap.Heap h
+    // One entry per frame below the running one; nil is a frame a trace does not show.
+    [5024]cstring site
+    u64 floor
+    [16]SlowPending args
+    i64 nargs
+    ref []char8 report
+    // The failure on its way out.
+    ref []char8 message
+    i32 code
+    i32 depth
+    cstring at
+    bool raising
+    cstring here
+    // The `Error` object on its way out, or 0: then the fields above say what failed.
+    SlowR thrown
+    u32 err_type
+    bool nil_traced
+    // The task running, the depth of the frame that runs it, and its resume function's number.
+    SlowR current
+    i32 depth_now
+    u32 resume_id
+    i64 ret_int
+    f64 ret_float
+    bool ret_bool
+    u32 ret_obj
+    ref []char8 ret_text
+    ref []^SlowHandle held
+    ref []u32 offsets
+    ref []u32 lits
+    // While an `any` is shown: that it is, and the arrays and maps it is inside of.
+    bool loose
+    ref []u32 showing
+    // The types an `any` may name, by number from 1; which one each class's record cell is;
+    // and the class of an `int` too large for a number.
+    ref [][]const char8 spells
+    ref []u32 cell_spells
+    ref [][]const char8 cell_names
+    u32 int_type
+    i32 any_code     // the failure of a read by name just made
+    ref []rawptr temps
+    ref []ref [][]const char8 runs
+    SlowCounts log
+
+// The text of this program's last failure, as `#script_error()` reads it.
+ref []char8 slow_last
+
+// ── references ──────────────────────────────────────────────────────────
+
+void rt_retain(SlowR r):
+    pass
+
+void rt_release(SlowR r):
+    pass
+
+void slow_retain(^SlowVm vm, SlowR r):
+    heap.retain(&vm^.h, u32(r))
+
+// A release runs no script or Dado code: a failure's report is built after the releases on its
+// way out. Frees that run Dado code would have to queue to a safe point.
+void slow_release(^SlowVm vm, SlowR r):
+    // A call from Dado through a stale handle releases nothing and has no VM.
+    if u32(r) == 0: return
+    heap.release(&vm^.h, u32(r))
+
+// Lists what the field at `at` of `r` now holds, should it have come there by a move.
+void slow_moved(^SlowVm vm, SlowR r, u32 at):
+    ^u32 field = ^u32(rawptr(#c.uintptr_t(heap.body(&vm^.h, u32(r))) + #c.uintptr_t(at)))
+    heap.moved(&vm^.h, field^)
+
+rawptr slow_body(^SlowVm vm, SlowR r):
+    return heap.body(&vm^.h, u32(r))
+
+i32 slow_class(^SlowVm vm, SlowR r):
+    return i32(heap.type_of(&vm^.h, u32(r)) - SLOW_FIRST_CLASS)
+
+// A call of a function value whose class is none the lowering wrote: its bug, never silent.
+void slow_no_function():
+    #panic("slow: a function value of no known function")
+
+bool slow_same_object(SlowR a, SlowR b):
+    return u32(a) == u32(b)
+
+SlowR slow_new(^SlowVm vm, i32 cls, i32 size):
+    try u32 o = heap.alloc(&vm^.h, SLOW_FIRST_CLASS + u32(cls), u32(size)) else _:
+        #panic("slow: the script heap is full")
+    return SlowR(o)
+
+// The payload offset of a reference in the next class registered.
+void slow_offset(^SlowVm vm, u32 at):
+    vm^.offsets = #append(vm^.offsets, at)
+
+void slow_type(^SlowVm vm, bool acyclic):
+    try _ = heap.register_slots(&vm^.h, acyclic, vm^.offsets[:]) else _:
+        #panic("slow: too many classes")
+    #truncate(vm^.offsets, 0)
+
+// ── strings ─────────────────────────────────────────────────────────────
+
+SlowR slow_lit(^SlowVm vm, []const char8 text):
+    try u32 s = runtime.str_utf8(&vm^.h, text) else _:
+        #panic("slow: the script heap is full")
+    return SlowR(s)
+
+// The next literal, made once.
+void slow_literal(^SlowVm vm, []const u16 units):
+    try u32 s = runtime.str_from_units(&vm^.h, units) else _:
+        #panic("slow: the script heap is full")
+    vm^.lits = #append(vm^.lits, s)
+
+SlowR slow_const(^SlowVm vm, i32 n):
+    u32 s = vm^.lits[n]
+    heap.retain(&vm^.h, s)
+    return SlowR(s)
+
+bool slow_str_eq(^SlowVm vm, SlowR a, SlowR b):
+    return runtime.str_eq(&vm^.h, u32(a), u32(b))
+
+SlowR slow_concat(^SlowVm vm, SlowR a, SlowR b):
+    try u32 s = runtime.str_concat(&vm^.h, u32(a), u32(b)) else _:
+        #panic("slow: the script heap is full")
+    return SlowR(s)
+
+// `v` in decimal at the end of `out`; answers where it starts.
+private i64 slow_digits(i64 v, ^[24]u16 out):
+    u64 u = u64(0) - u64(v) if v < 0 else u64(v)
+    i64 at = 24
+    for true:
+        at -= 1
+        out^[at] = u16(48) + u16(u % 10)
+        u /= 10
+        if u == 0: break
+    if v < 0:
+        at -= 1
+        out^[at] = u16(45)
+    return at
+
+// `s` and `v`'s digits, `v` first or last, as one string.
+private SlowR slow_joined(^SlowVm vm, SlowR s, i64 v, bool first):
+    [24]u16 digits
+    i64 at = slow_digits(v, &digits)
+    []u16 x = runtime.str_view(&vm^.h, u32(s))
+    i64 n = #len(x)
+    i64 m = 24 - at
+    [48]u16 whole
+    // A long text goes the general way.
+    if n + m > 48:
+        SlowR t = slow_int_str(vm, v)
+        SlowR r = slow_concat(vm, t, s) if first else slow_concat(vm, s, t)
+        heap.release(&vm^.h, u32(t))
+        return r
+    i64 head = m if first else 0
+    i64 tail = 0 if first else n
+    _ = #copy_into(whole[head..<head + n], x)
+    _ = #copy_into(whole[tail..<tail + m], digits[at..<24])
+    try u32 r = runtime.str_from_units(&vm^.h, whole[0..<n + m]) else _:
+        #panic("slow: the script heap is full")
+    return SlowR(r)
+
+SlowR slow_concat_int(^SlowVm vm, SlowR s, i64 v):
+    return slow_joined(vm, s, v, false)
+
+SlowR slow_int_concat(^SlowVm vm, SlowR s, i64 v):
+    return slow_joined(vm, s, v, true)
+
+// -1, 0 or 1, by UTF-16 units.
+i32 slow_str_order(^SlowVm vm, SlowR a, SlowR b):
+    []u16 x = runtime.str_view(&vm^.h, u32(a))
+    []u16 y = runtime.str_view(&vm^.h, u32(b))
+    i64 n = math.min(#len(x), #len(y))
+    for i in 0..<n:
+        if x[i] != y[i]:
+            return -1 if x[i] < y[i] else 1
+    if #len(x) == #len(y):
+        return 0
+    return -1 if #len(x) < #len(y) else 1
+
+SlowR slow_int_str(^SlowVm vm, i64 v):
+    try u32 s = runtime.str_from_int(&vm^.h, v) else _:
+        #panic("slow: the script heap is full")
+    return SlowR(s)
+
+private i64 slow_float_text(f64 f, ^[64]char8 out):
+    fmt.Cursor c = fmt.over(out^[:])
+    _ = fmt.put_float_shortest(f, fmt.to_bytes(&c))
+    []const char8 text = fmt.written(c)
+    return #len(text)
+
+SlowR slow_float_str(^SlowVm vm, f64 f):
+    [64]char8 text
+    i64 n = slow_float_text(f, &text)
+    return slow_lit(vm, text[0..<n])
+
+SlowR slow_bool_str(^SlowVm vm, bool v):
+    return slow_lit(vm, "true" if v else "false")
+
+// ── printing ────────────────────────────────────────────────────────────
+
+private void slow_write(Sink out, []const char8 text):
+    if #len(text) > 0:
+        _ = out.proc(out.data, rawptr(&text[0]), #len(text))
+
+// A piece at a time from the stack: a long string is never held twice.
+void slow_put_str(^SlowVm vm, SlowR s):
+    []u16 u = runtime.str_view(&vm^.h, u32(s))
+    [16384]char8 buf
+    i64 at = 0
+    for at < #len(u):
+        i64 k = runtime.str_utf8_chunk(u, &at, buf[:])
+        slow_write(io.stdout_sink(), buf[0..<k])
+
+void slow_put_text([]const char8 text):
+    slow_write(io.stdout_sink(), text)
+
+void slow_put_int(i64 v):
+    _ = fmt.put_signed(v, io.stdout_sink())
+
+void slow_put_float(f64 v):
+    _ = fmt.put_float_shortest(v, io.stdout_sink())
+
+void slow_put_bool(bool v):
+    slow_write(io.stdout_sink(), "true" if v else "false")
+
+// ── integers ────────────────────────────────────────────────────────────
+
+// `b` is not 0.
+i64 slow_div(i64 a, i64 b):
+    if b == -1:
+        return i64(u64(0) - u64(a))
+    return a / b
+
+i64 slow_rem(i64 a, i64 b):
+    if b == -1:
+        return 0
+    return a % b
+
+i64 slow_shl(i64 a, i64 n):
+    if u64(n) >= 64:
+        return 0
+    return i64(u64(a) << u64(n))
+
+i64 slow_shr(i64 a, i64 n):
+    if u64(n) >= 64:
+        return -1 if a < 0 else 0
+    return a >> n
+
+i64 slow_float_int(f64 f):
+    if f != f:
+        return 0
+    if f >= 9223372036854775808.0:
+        return 9223372036854775807
+    if f < -9223372036854775808.0:
+        return -9223372036854775807 - 1
+    return i64(f)
+
+// ── failures ────────────────────────────────────────────────────────────
+
+void slow_site(^SlowVm vm, i32 d, cstring at):
+    vm^.site[d] = at
+
+// About where the running frame's stack is.
+private u64 slow_frame():
+    u64 here = 0
+    return u64(#c.uintptr_t(rawptr(&here)))
+
+// Whether a frame at depth `d` on a cycle of calls is one too many.
+bool slow_deep(^SlowVm vm, i32 d):
+    if d > vm^.log.deepest: vm^.log.deepest = d
+    return d >= SLOW_DEPTH || slow_frame() < vm^.floor
+
+private []const char8 slow_cstr(cstring s):
+    return strings.from_cstring(s) if s != nil else ""
+
+// `file:line:col (fn)` up to its column.
+private []const char8 slow_line_of([]const char8 at):
+    i64 end = #len(at)
+    for i in 0..<#len(at):
+        if at[i] == ' ':
+            end = i
+            break
+    for end > 0:
+        end -= 1
+        if at[end] == ':':
+            break
+    return at[0..<end]
+
+bool slow_same_name([]const char8 a, []const char8 b):
+    return a == b
+
+void slow_say(^ref []char8 out, []const char8 text):
+    out^ = #append(out^, ..text)
+
+private void slow_at_line(^ref []char8 out, []const char8 at):
+    slow_say(out, "  at ")
+    slow_say(out, at if #len(at) > 0 else "<unknown>")
+    slow_say(out, "\n")
+
+// Keeps a failure raised in the frame at depth `d`. `at` is the location the script gave, or
+// nil; `raising` says the frame itself is one a trace counts, `here` its place.
+void slow_fail(^SlowVm vm, i32 d, i32 code, []const char8 message, cstring at, bool raising, cstring here):
+    heap.release(&vm^.h, u32(vm^.thrown))
+    vm^.thrown = SlowR(0)
+    #truncate(vm^.message, 0)
+    vm^.message = #append(vm^.message, ..message)
+    vm^.code = code
+    vm^.depth = d
+    vm^.at = at
+    vm^.raising = raising
+    vm^.here = here
+    slow_log_raised(vm, d, code, at, raising, here)
+
+// The frames of the failure at hand, innermost first.
+private i32 slow_frames(^SlowVm vm, ^[10]cstring frames):
+    i32 n = 0
+    i32 seen = 0
+    if vm^.raising:
+        seen = 1
+        if vm^.here != nil:
+            frames^[0] = vm^.here
+            n = 1
+    i32 k = vm^.depth - 1
+    for k >= 0 && seen < SLOW_FRAMES:
+        if vm^.site[k] != nil:
+            frames^[n] = vm^.site[k]
+            n += 1
+        seen += 1
+        k -= 1
+    return n
+
+// The location of the failure at hand, and its trace: one line a frame, the location's own left out.
+private void slow_located(^SlowVm vm, ^ref []char8 location, ^ref []char8 trace):
+    [10]cstring frames
+    i32 n = slow_frames(vm, &frames)
+    cstring loc = vm^.at
+    if loc == nil && n > 0:
+        loc = frames[0]
+    []const char8 where = slow_cstr(loc)
+    slow_say(location, where)
+    slow_trace(&frames, n, where, trace)
+
+private void slow_trace(^[10]cstring frames, i32 n, []const char8 where, ^ref []char8 trace):
+    i32 first = 0
+    if n > 0 && slow_same_name(slow_line_of(slow_cstr(frames^[0])), slow_line_of(where)):
+        first = 1
+    for i in first..<n:
+        slow_say(trace, slow_cstr(frames^[i]))
+        slow_say(trace, "\n")
+
+private void slow_decimal(^ref []char8 out, i64 v):
+    [24]char8 num
+    fmt.Cursor c = fmt.over(num[:])
+    _ = fmt.put_signed(v, fmt.to_bytes(&c))
+    slow_say(out, fmt.written(c))
+
+// The report, once the failure has passed every frame below and each has left its place.
+private void slow_report(^SlowVm vm):
+    ref []char8 location = #make([]char8, 0)
+    ref []char8 trace = #make([]char8, 0)
+    ref []char8 message = #make([]char8, 0)
+    if u32(vm^.thrown) != 0:
+        ^SlowError e = slow_error_of(vm, vm^.thrown)
+        slow_text(vm, e^.message, &message)
+        slow_text(vm, e^.location, &location)
+        slow_text(vm, e^.trace, &trace)
+        heap.release(&vm^.h, u32(vm^.thrown))
+        vm^.thrown = SlowR(0)
+    else:
+        message = #append(message, ..vm^.message[:])
+        slow_located(vm, &location, &trace)
+    ref []char8 out = #make([]char8, 0)
+    slow_say(&out, "error ")
+    slow_decimal(&out, i64(vm^.code))
+    slow_say(&out, ": ")
+    slow_say(&out, message[:])
+    slow_say(&out, "\n")
+    slow_at_line(&out, location[:])
+    i64 from = 0
+    for i in 0..<#len(trace):
+        if trace[i] == '\n':
+            slow_at_line(&out, trace[from..<i])
+            from = i + 1
+    #delete(location)
+    #delete(trace)
+    #delete(message)
+    #delete(vm^.report)
+    vm^.report = out
+
+// ── `Error` and `Location` ──────────────────────────────────────────────
+
+// An `Error`'s record. `trace` is nil until it is raised, then a line a frame.
+type SlowError:
+    SlowR message
+    SlowR location
+    SlowR trace
+    i32 code
+
+private ^SlowError slow_error_of(^SlowVm vm, SlowR e):
+    return ^SlowError(slow_body(vm, e))
+
+private void slow_register_error(^SlowVm vm):
+    [3]u32 offsets = [0, 4, 8]
+    try vm^.err_type = heap.register_slots(&vm^.h, true, offsets[:]) else _:
+        #panic("slow: too many classes")
+
+private void slow_text(^SlowVm vm, SlowR s, ^ref []char8 out):
+    if u32(s) != 0:
+        runtime.str_to_utf8(&vm^.h, u32(s), out)
+
+private SlowR slow_owned(^SlowVm vm, SlowR s):
+    if u32(s) == 0:
+        return slow_lit(vm, "")
+    heap.retain(&vm^.h, u32(s))
+    return s
+
+private SlowR slow_error_new(^SlowVm vm, i32 code):
+    try u32 o = heap.alloc(&vm^.h, vm^.err_type, u32(#size(SlowError))) else _:
+        #panic("slow: the script heap is full")
+    ^SlowError e = slow_error_of(vm, SlowR(o))
+    e^.code = code
+    return SlowR(o)
+
+// `Error(message, number, location)`.
+SlowR slow_error(^SlowVm vm, SlowR message, i64 number, SlowR location):
+    SlowR r = slow_error_new(vm, slow_code_of(number))
+    ^SlowError e = slow_error_of(vm, r)
+    e^.message = slow_owned(vm, message)
+    e^.location = slow_owned(vm, location)
+    return r
+
+// `fail e`: its trace is that of its first raise.
+i32 slow_raise_error(^SlowVm vm, i32 d, SlowR err, cstring here):
+    if u32(err) == 0:
+        // An `Error` never set: code 70, no message, nowhere.
+        if vm^.nil_traced:
+            #panic("slow: `fail` of an `Error` never set, after the trace of one was read, is not built")
+        SlowR empty = slow_lit(vm, "")
+        SlowR made = slow_error(vm, empty, 70, empty)
+        i32 code = slow_raise_error(vm, d, made, here)
+        heap.release(&vm^.h, u32(made))
+        heap.release(&vm^.h, u32(empty))
+        return code
+    ^SlowError e = slow_error_of(vm, err)
+    if u32(e^.trace) == 0:
+        vm^.depth = d
+        vm^.raising = true
+        vm^.here = here
+        [10]cstring frames
+        i32 n = slow_frames(vm, &frames)
+        ref []char8 location = #make([]char8, 0)
+        ref []char8 trace = #make([]char8, 0)
+        slow_text(vm, e^.location, &location)
+        slow_trace(&frames, n, location[:], &trace)
+        e^.trace = slow_lit(vm, trace[:])
+        #delete(location)
+        #delete(trace)
+    return slow_rethrow(vm, err)
+
+// The failure at hand as an `Error`, the caller's to keep.
+SlowR slow_caught(^SlowVm vm, i32 d):
+    SlowR r = vm^.thrown
+    if u32(r) != 0:
+        vm^.thrown = SlowR(0)
+        return r
+    r = slow_error_new(vm, vm^.code)
+    ^SlowError e = slow_error_of(vm, r)
+    ref []char8 location = #make([]char8, 0)
+    ref []char8 trace = #make([]char8, 0)
+    slow_located(vm, &location, &trace)
+    e^.message = slow_lit(vm, vm^.message[:])
+    e^.location = slow_lit(vm, location[:])
+    e^.trace = slow_lit(vm, trace[:])
+    #delete(location)
+    #delete(trace)
+    return r
+
+// Sends `e` on its way again; answers its status.
+i32 slow_rethrow(^SlowVm vm, SlowR e):
+    heap.retain(&vm^.h, u32(e))
+    heap.release(&vm^.h, u32(vm^.thrown))
+    vm^.thrown = e
+    vm^.code = slow_error_of(vm, e)^.code
+    return vm^.code
+
+// An `Error` never set reads as code 70 with no message, nowhere.
+i64 slow_err_code(^SlowVm vm, SlowR e):
+    return i64(slow_error_of(vm, e)^.code) if u32(e) != 0 else 70
+
+SlowR slow_err_message(^SlowVm vm, SlowR e):
+    return slow_owned(vm, slow_error_of(vm, e)^.message if u32(e) != 0 else SlowR(0))
+
+// `e.trace`: a new array of `Location`s, one a line.
+SlowR slow_err_trace(^SlowVm vm, SlowR e):
+    SlowR r = slow_arr_new(vm, i32(runtime.ELEM_REF), 0)
+    ref []char8 all = #make([]char8, 0)
+    // QuickJS keeps what the first reading found: a trace read before a raise stays empty.
+    if u32(e) == 0:
+        vm^.nil_traced = true
+    else:
+        ^SlowError x = slow_error_of(vm, e)
+        if u32(x^.trace) == 0:
+            x^.trace = slow_lit(vm, "")
+        slow_text(vm, x^.trace, &all)
+    i64 from = 0
+    for i in 0..<#len(all):
+        if all[i] == '\n':
+            SlowR at = slow_lit(vm, all[from..<i])
+            slow_arr_push_r(vm, r, at)
+            heap.release(&vm^.h, u32(at))
+            from = i + 1
+    #delete(all)
+    return r
+
+SlowR slow_err_location(^SlowVm vm, SlowR e):
+    return slow_owned(vm, slow_error_of(vm, e)^.location if u32(e) != 0 else SlowR(0))
+
+void slow_err_text(^SlowVm vm, SlowR e, ^ref []char8 out):
+    slow_say(out, "error ")
+    slow_decimal(out, slow_err_code(vm, e))
+    slow_say(out, ": ")
+    if u32(e) != 0:
+        slow_text(vm, slow_error_of(vm, e)^.message, out)
+
+SlowR slow_err_str(^SlowVm vm, SlowR e):
+    ref []char8 out = #make([]char8, 0)
+    slow_err_text(vm, e, &out)
+    SlowR r = slow_lit(vm, out[:])
+    #delete(out)
+    return r
+
+void slow_put_error(^SlowVm vm, SlowR e):
+    ref []char8 out = #make([]char8, 0)
+    slow_err_text(vm, e, &out)
+    slow_put_text(out[:])
+    #delete(out)
+
+// The parts of `file:line:col (function)`, split from the right.
+private void slow_parts([]const char8 at, ^i64 file, ^i64 line, ^i64 column, ^i64 name):
+    i64 end = #len(at)
+    name^ = end
+    for i in 0..<#len(at):
+        if at[i] == ' ' && i + 1 < #len(at) && at[i + 1] == '(':
+            end = i
+            name^ = i + 2
+            break
+    i64 i = end
+    column^ = 0
+    line^ = 0
+    for i > 0 && at[i - 1] != ':':
+        i -= 1
+    i64 col_at = i
+    for k in col_at..<end:
+        column^ = column^ * 10 + i64(at[k]) - 48
+    i = col_at - 1 if col_at > 0 else 0
+    i64 line_end = i
+    for i > 0 && at[i - 1] != ':':
+        i -= 1
+    for k in i..<line_end:
+        line^ = line^ * 10 + i64(at[k]) - 48
+    file^ = i - 1 if i > 0 else 0
+
+void slow_loc_text(^SlowVm vm, SlowR at, ^ref []char8 out):
+    ref []char8 all = #make([]char8, 0)
+    slow_text(vm, at, &all)
+    i64 file = 0
+    i64 line = 0
+    i64 column = 0
+    i64 name = 0
+    slow_parts(all[:], &file, &line, &column, &name)
+    if file == 0:
+        slow_say(out, "<unknown>")
+    else:
+        i64 end = name - 2 if name < #len(all) else #len(all)
+        slow_say(out, all[0..<end])
+    #delete(all)
+
+SlowR slow_loc_str(^SlowVm vm, SlowR at):
+    ref []char8 out = #make([]char8, 0)
+    slow_loc_text(vm, at, &out)
+    SlowR r = slow_lit(vm, out[:])
+    #delete(out)
+    return r
+
+void slow_put_location(^SlowVm vm, SlowR at):
+    ref []char8 out = #make([]char8, 0)
+    slow_loc_text(vm, at, &out)
+    slow_put_text(out[:])
+    #delete(out)
+
+// Part 0 the file, 1 the line, 2 the column, 3 the function.
+private i64 slow_loc_part(^SlowVm vm, SlowR at, i32 part, ^SlowR text):
+    ref []char8 all = #make([]char8, 0)
+    slow_text(vm, at, &all)
+    i64 file = 0
+    i64 line = 0
+    i64 column = 0
+    i64 name = 0
+    slow_parts(all[:], &file, &line, &column, &name)
+    if part == 0:
+        text^ = slow_lit(vm, all[0..<file])
+    if part == 3:
+        text^ = slow_lit(vm, all[name..<#len(all) - 1] if name < #len(all) else "")
+    #delete(all)
+    return line if part == 1 else column
+
+SlowR slow_loc_file(^SlowVm vm, SlowR at):
+    SlowR r = SlowR(0)
+    _ = slow_loc_part(vm, at, 0, &r)
+    return r
+
+SlowR slow_loc_function(^SlowVm vm, SlowR at):
+    SlowR r = SlowR(0)
+    _ = slow_loc_part(vm, at, 3, &r)
+    return r
+
+i64 slow_loc_line(^SlowVm vm, SlowR at):
+    SlowR r = SlowR(0)
+    return slow_loc_part(vm, at, 1, &r)
+
+i64 slow_loc_column(^SlowVm vm, SlowR at):
+    SlowR r = SlowR(0)
+    return slow_loc_part(vm, at, 2, &r)
+
+// ── raising ─────────────────────────────────────────────────────────────
+
+i32 slow_raise_text(^SlowVm vm, i32 d, SlowR message, i32 code, cstring at, bool raising, cstring here):
+    ref []char8 text = #make([]char8, 0)
+    runtime.str_to_utf8(&vm^.h, u32(message), &text)
+    slow_fail(vm, d, code, text[:], at, raising, here)
+    #delete(text)
+    return code
+
+i32 slow_raise_code(^SlowVm vm, i32 d, i64 number, cstring at, bool raising, cstring here):
+    i32 code = i32(number) if number >= -2147483648 && number <= 2147483647 else 70
+    if code == 0:
+        code = -2147483647 - 1
+    [64]char8 text
+    fmt.Cursor c = fmt.over(text[:])
+    _ = fmt.put_string("failed with code ", fmt.to_bytes(&c))
+    _ = fmt.put_signed(number, fmt.to_bytes(&c))
+    slow_fail(vm, d, code, fmt.written(c), at, raising, here)
+    return code
+
+// `Error(message, number, …)`: the code it keeps.
+i32 slow_code_of(i64 number):
+    if number == 0:
+        return -2147483647 - 1
+    return i32(number) if number >= -2147483648 && number <= 2147483647 else 70
+
+i32 slow_raise_assert(^SlowVm vm, i32 d, SlowR message, bool said, SlowR location, cstring here):
+    ref []char8 text = #make([]char8, 0)
+    slow_say(&text, "assertion failed")
+    if said:
+        slow_say(&text, ": ")
+        runtime.str_to_utf8(&vm^.h, u32(message), &text)
+    SlowR m = slow_lit(vm, text[:])
+    SlowR e = slow_error(vm, m, 70, location)
+    heap.release(&vm^.h, u32(m))
+    i32 code = slow_raise_error(vm, d, e, here)
+    heap.release(&vm^.h, u32(e))
+    #delete(text)
+    return code
+
+i32 slow_fault(^SlowVm vm, i32 d, []const char8 message, bool raising, cstring here):
+    slow_fail(vm, d, 70, message, nil, raising, here)
+    return 70
+
+// Entering a cycle one call too deep: the frame asked for never exists.
+i32 slow_overflow(^SlowVm vm, i32 d):
+    slow_fail(vm, d, 70, "Maximum call stack size exceeded", nil, false, nil)
+    return 70
+
+// ── host verbs ──────────────────────────────────────────────────────────
+
+// Written by the driver: registers the program's classes, in class-number order.
+void slow_register(^SlowVm vm):
+    pass
+
+// Written by the driver: constructs the class `module` names from the pushed arguments.
+i32 slow_dispatch_new(^SlowVm vm, []const char8 module, ^SlowR made, ^i32 cls):
+    return 0
+
+// Written by the driver: runs method `entry` of `self`, whose class is `cls`.
+i32 slow_dispatch_run(^SlowVm vm, SlowR self, i32 cls, []const char8 entry):
+    return 0
+
+private void slow_keep(Sink err, []const char8 text):
+    slow_write(err, text)
+    slow_say(&slow_last, text)
+
+private i32 slow_stale():
+    #truncate(slow_last, 0)
+    slow_keep(io.stderr_sink(), "script: this handle holds no script: it was never one, or `#delete` ended it or the VM it was made in\n")
+    return SLOW_STALE
+
+// The pushed argument `i`.
+i64 slow_arg_int(^SlowVm vm, i32 i):
+    return vm^.args[i].whole
+
+f64 slow_arg_float(^SlowVm vm, i32 i):
+    return vm^.args[i].real
+
+bool slow_arg_bool(^SlowVm vm, i32 i):
+    return vm^.args[i].whole != 0
+
+SlowR slow_arg_str(^SlowVm vm, i32 i):
+    if vm^.args[i].obj != 0:
+        return slow_arg_ref(vm, i)
+    return slow_lit(vm, vm^.args[i].text)
+
+void slow_ret_int(^SlowVm vm, i64 v):
+    vm^.ret_int = v
+
+void slow_ret_float(^SlowVm vm, f64 v):
+    vm^.ret_float = v
+
+void slow_ret_bool(^SlowVm vm, bool v):
+    vm^.ret_bool = v
+
+void slow_ret_str(^SlowVm vm, SlowR s):
+    #truncate(vm^.ret_text, 0)
+    runtime.str_to_utf8(&vm^.h, u32(s), &vm^.ret_text)
+
+private !void slow_start(^SlowVm vm):
+    try heap.create(&vm^.h, SLOW_HEAP)
+    try runtime.init(&vm^.h)
+    vm^.resume_id = heap.resumable(&vm^.h, slow_resume)
+    slow_register(vm)
+    slow_register_error(vm)
+
+!rawptr slow_vm_create_on_heap(const rawptr table, const rawptr bound, const rawptr channels):
+    ^SlowVm vm = ^SlowVm(calloc(1, #c.size_t(#size(SlowVm))))
+    try slow_start(vm) else _:
+        free(rawptr(vm))
+        fail -2147483644
+    slow_log_open(vm)
+    ^SlowHandle s = slow_handle_new()
+    if s == nil:
+        slow_end(vm)
+        free(rawptr(vm))
+        fail -2147483644
+    s^.owner = true
+    s^.vm = vm
+    return slow_handle_bits(s)
+
+// Releases what the host holds and counts what the script's counting lost.
+private void slow_end(^SlowVm vm):
+    slow_log_held(vm)
+    for x in vm^.held:
+        heap.release(&vm^.h, u32(x^.obj))
+        slow_release_slot(x)
+    for s in vm^.lits:
+        heap.release(&vm^.h, s)
+    heap.release(&vm^.h, u32(vm^.thrown))
+    heap.release(&vm^.h, vm^.ret_obj)
+    for &a in vm^.args:
+        heap.release(&vm^.h, a^.obj)
+    heap.drop_queue(&vm^.h)
+    runtime.shutdown(&vm^.h)
+    i64 live = vm^.h.stats.live
+    if live != 0 || SLOW_COUNT:
+        fmt.eprintln("slow: live=", live)
+    slow_log_end(vm)
+    #delete(vm^.log.names)
+    heap.destroy(&vm^.h)
+    #delete(vm^.report)
+    #delete(vm^.message)
+    #delete(vm^.ret_text)
+    #delete(vm^.held)
+    #delete(vm^.offsets)
+    #delete(vm^.lits)
+    #delete(vm^.showing)
+    #delete(vm^.spells)
+    #delete(vm^.cell_spells)
+    #delete(vm^.cell_names)
+    #delete(vm^.temps)
+    for &e in vm^.runs:
+        #delete(e^)
+    #delete(vm^.runs)
+
+// Prints the live count at every VM's end, for the harness. `-D SLOW_COUNT=true`.
+@const bool SLOW_COUNT = true
+
+void slow_close(rawptr s):
+    ^SlowHandle x = slow_handle(s)
+    if x == nil:
+        return
+    ^SlowVm vm = x^.vm
+    if x^.owner:
+        slow_release_slot(x)
+        slow_end(vm)
+        free(rawptr(vm))
+        return
+    heap.release(&vm^.h, u32(x^.obj))
+    slow_forget(vm, x)
+    slow_release_slot(x)
+
+private void slow_forget(^SlowVm vm, ^SlowHandle x):
+    i64 n = #len(vm^.held)
+    for i in 0..<n:
+        if vm^.held[i] == x:
+            vm^.held[i] = vm^.held[n - 1]
+            #truncate(vm^.held, n - 1)
+            return
+
+private void slow_failed(^SlowVm vm):
+    vm^.log.uncaught += 1
+    slow_report(vm)
+    #truncate(slow_last, 0)
+    slow_keep(io.stderr_sink(), vm^.report[:])
+
+private void slow_clear(^SlowVm vm):
+    vm^.nargs = 0
+    vm^.floor = slow_frame() - SLOW_STACK
+
+!rawptr slow_new_instance(rawptr v, cstring module, cstring class):
+    ^SlowHandle s = slow_handle(v)
+    if s == nil || !s^.live:
+        fail slow_stale()
+    ^SlowVm vm = s^.vm
+    slow_clear(vm)
+    slow_log_entered(vm, class, "init")
+    SlowR made = SlowR(0)
+    i32 cls = 0
+    i32 code = slow_dispatch_new(vm, slow_cstr(module), &made, &cls)
+    slow_log_left(vm)
+    if code != 0:
+        slow_failed(vm)
+        fail code
+    heap.run(&vm^.h)
+    ^SlowHandle o = slow_handle_new()
+    if o == nil:
+        heap.release(&vm^.h, u32(made))
+        return nil
+    o^.vm = vm
+    o^.obj = made
+    o^.cls = cls
+    o^.class = class
+    vm^.held = #append(vm^.held, o)
+    return slow_handle_bits(o)
+
+private i32 slow_call(rawptr s, cstring entry):
+    ^SlowHandle x = slow_handle(s)
+    if x == nil || !x^.live:
+        return slow_stale()
+    ^SlowVm vm = x^.vm
+    slow_clear(vm)
+    slow_log_entered(vm, x^.class, entry)
+    i32 code = slow_dispatch_run(vm, x^.obj, x^.cls, slow_cstr(entry))
+    slow_log_left(vm)
+    if code != 0:
+        slow_failed(vm)
+    // Every task ready to go on does, before the host has control again. After a failed call they
+    // wait for the next one that succeeds, as QuickJS's jobs do.
+    else:
+        heap.run(&vm^.h)
+    return code
+
+private void slow_push(rawptr s, i64 whole, f64 real, []const char8 text):
+    ^SlowHandle x = slow_handle(s)
+    if x == nil || !x^.live:
+        return
+    ^SlowVm vm = x^.vm
+    if vm^.nargs < 16:
+        heap.release(&vm^.h, vm^.args[vm^.nargs].obj)
+        vm^.args[vm^.nargs] = SlowPending(whole, real, text, 0)
+        vm^.nargs += 1
+
+void slow_push_int(rawptr s, i64 v):
+    slow_push(s, v, 0.0, "")
+
+void slow_push_float(rawptr s, f64 v):
+    slow_push(s, 0, v, "")
+
+void slow_push_bool(rawptr s, bool v):
+    slow_push(s, 1 if v else 0, 0.0, "")
+
+void slow_push_string(rawptr s, []const char8 v):
+    slow_push(s, 0, 0.0, v)
+
+!void slow_run(rawptr s, cstring entry):
+    i32 code = slow_call(s, entry)
+    if code != 0:
+        fail code
+
+private ^SlowVm slow_vm_of(rawptr s):
+    return slow_handle(s)^.vm
+
+!i64 slow_run_int(rawptr s, cstring entry):
+    try slow_run(s, entry)
+    return slow_vm_of(s)^.ret_int
+
+!f64 slow_run_float(rawptr s, cstring entry):
+    try slow_run(s, entry)
+    return slow_vm_of(s)^.ret_float
+
+!bool slow_run_bool(rawptr s, cstring entry):
+    try slow_run(s, entry)
+    return slow_vm_of(s)^.ret_bool
+
+!ref([]char8) slow_run_string(rawptr s, cstring entry):
+    try slow_run(s, entry)
+    ref []char8 out = #make([]char8, 0)
+    slow_say(&out, slow_vm_of(s)^.ret_text[:])
+    slow_ended(&out)
+    return out
+
+// A 0 past the end, with room for it: an answered text serves as a `cstring`.
+void slow_ended(^ref []char8 t):
+    t^ = #append(t^, '\0')
+    #truncate(t^, #len(t^) - 1)
+
+private i32 slow_status(i32 code):
+    i32 low = code & 255
+    return low if low != 0 else SLOW_UNTRIED
+
+// A failure no `try` caught ends the program.
+private void slow_quit(rawptr s, []const char8 entry, i32 code):
+    ref []char8 line = #make([]char8, 0)
+    slow_say(&line, "script: `")
+    ^SlowHandle x = slow_handle(s)
+    if x != nil && x^.class != nil:
+        slow_say(&line, slow_cstr(x^.class))
+        slow_say(&line, ".")
+    slow_say(&line, entry)
+    slow_say(&line, "` failed, and the call is not under `try`, so the program ends with ")
+    [24]char8 num
+    fmt.Cursor c = fmt.over(num[:])
+    _ = fmt.put_signed(i64(slow_status(code)), fmt.to_bytes(&c))
+    slow_say(&line, fmt.written(c))
+    slow_say(&line, "\n")
+    slow_keep(io.stderr_sink(), line[:])
+    #delete(line)
+    if x != nil && x^.live:
+        ^SlowVm vm = x^.vm
+        vm^.log.quit_status = slow_status(code)
+        slow_end(vm)
+    quit slow_status(code)
+
+void slow_run_or_quit(rawptr s, cstring entry):
+    try slow_run(s, entry) else code:
+        slow_quit(s, slow_cstr(entry), code)
+
+i64 slow_run_int_or_quit(rawptr s, cstring entry):
+    try i64 v = slow_run_int(s, entry) else code:
+        slow_quit(s, slow_cstr(entry), code)
+        return 0
+    return v
+
+f64 slow_run_float_or_quit(rawptr s, cstring entry):
+    try f64 v = slow_run_float(s, entry) else code:
+        slow_quit(s, slow_cstr(entry), code)
+        return 0.0
+    return v
+
+bool slow_run_bool_or_quit(rawptr s, cstring entry):
+    try bool v = slow_run_bool(s, entry) else code:
+        slow_quit(s, slow_cstr(entry), code)
+        return false
+    return v
+
+ref([]char8) slow_run_string_or_quit(rawptr s, cstring entry):
+    try ref([]char8) v = slow_run_string(s, entry) else code:
+        slow_quit(s, slow_cstr(entry), code)
+        return #make([]char8, 0)
+    return v
+
+i64 slow_run_ready(rawptr s, bool answers):
+    try slow_run(s, "ready") else code:
+        return i64(slow_status(code))
+    return slow_vm_of(s)^.ret_int if answers else 0
+
+[]const char8 slow_failure_text():
+    return slow_last[:]
+
+// ── tasks ───────────────────────────────────────────────────────────────
+
+// Written by the driver: runs the frame of an `async` function from where it stopped.
+void slow_dispatch_resume(^SlowVm vm, SlowR frame):
+    pass
+
+private void slow_resume(^heap.Heap h, u32 task):
+    ^SlowVm vm = ^SlowVm(rawptr(h))
+    vm^.current = SlowR(task)
+    vm^.depth_now = 0
+    slow_dispatch_resume(vm, SlowR(heap.task_at(h, task)^.frame))
+
+// A task over `frame`, run to its first `await` before the caller goes on.
+SlowR slow_spawn(^SlowVm vm, SlowR frame, i32 depth):
+    try u32 t = heap.task_new(&vm^.h, vm^.resume_id, u32(frame)) else _:
+        #panic("slow: the script heap is full")
+    SlowR was = vm^.current
+    i32 above = vm^.depth_now
+    vm^.current = SlowR(t)
+    vm^.depth_now = depth
+    slow_dispatch_resume(vm, frame)
+    vm^.current = was
+    vm^.depth_now = above
+    return SlowR(t)
+
+// Marks a body as an `async` one, for the counting pass.
+void slow_async(^SlowVm vm):
+    pass
+
+// Where an `async` body stops until `p` settles; the split pass writes `slow_suspend` here.
+void slow_await(^SlowVm vm, SlowR p):
+    pass
+
+void slow_suspend(^SlowVm vm, SlowR p):
+    try heap.task_await(&vm^.h, u32(vm^.current), u32(p)) else _:
+        #panic("slow: the script heap is full")
+
+i32 slow_depth_now(^SlowVm vm):
+    return vm^.depth_now
+
+// After an `await`: 0, or the status of the failure `p` ended with, now on its way again.
+i32 slow_settled(^SlowVm vm, SlowR p):
+    ^heap.Task t = heap.task_at(&vm^.h, u32(p))
+    if t^.state != heap.FAILED:
+        return 0
+    return slow_rethrow(vm, SlowR(t^.result_ref))
+
+i64 slow_value_int(^SlowVm vm, SlowR p):
+    return i64(heap.task_at(&vm^.h, u32(p))^.result)
+
+f64 slow_value_float(^SlowVm vm, SlowR p):
+    return ^f64(rawptr(&heap.task_at(&vm^.h, u32(p))^.result))^
+
+bool slow_value_bool(^SlowVm vm, SlowR p):
+    return heap.task_at(&vm^.h, u32(p))^.result != 0
+
+SlowR slow_value_ref(^SlowVm vm, SlowR p):
+    u32 r = heap.task_at(&vm^.h, u32(p))^.result_ref
+    heap.retain(&vm^.h, r)
+    return SlowR(r)
+
+private void slow_done(^SlowVm vm, u64 word, u32 r):
+    heap.task_settle(&vm^.h, u32(vm^.current), heap.DONE, word, r)
+
+void slow_done_void(^SlowVm vm):
+    slow_done(vm, 0, 0)
+
+void slow_done_int(^SlowVm vm, i64 v):
+    slow_done(vm, u64(v), 0)
+
+void slow_done_float(^SlowVm vm, f64 v):
+    f64 x = v
+    slow_done(vm, ^u64(rawptr(&x))^, 0)
+
+void slow_done_bool(^SlowVm vm, bool v):
+    slow_done(vm, 1 if v else 0, 0)
+
+void slow_done_ref(^SlowVm vm, SlowR r):
+    slow_done(vm, 0, u32(r))
+
+// A failure that leaves an `async` function is its task's answer; unawaited, it says nothing.
+void slow_reject(^SlowVm vm, i32 code):
+    SlowR e = slow_caught(vm, 0)
+    heap.task_settle(&vm^.h, u32(vm^.current), heap.FAILED, 0, u32(e))
+    heap.release(&vm^.h, u32(e))

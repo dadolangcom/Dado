@@ -1,0 +1,756 @@
+// Reference counting: every slot and field of the counted type owns one reference or holds 0.
+@ownership(full)
+package scriptir
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// The runtime as the program declares it.
+type Runtime:
+    u32 counted
+    u32 retain
+    u32 release
+    // The second counted type, a tagged word holding a reference or not, or NONE.
+    u32 any
+    u32 any_retain
+    u32 any_release
+    // `heap.moved`, or NONE: the toy heap has no collector.
+    u32 moved
+    // `^Heap`: every count takes the function's parameter of this type first. NONE: the toy heap.
+    u32 heap
+
+// The counted types.
+type Kinds:
+    u32 ref_
+    u32 any
+
+type Stats:
+    i64 retains
+    i64 releases
+    i64 ops_before
+    i64 ops_after
+
+// What the analysis knows of a slot.
+type Slot:
+    u32 scope
+    u32 writes
+    u32 reads
+    u32 def_op
+    u32 use_op
+    bool addressed
+    bool counted
+    bool owned
+    bool moved
+    bool transient
+
+// An update in place: the copy made of `p` for the call is not made, and the store of the answer
+// back into `p` releases nothing, the callee having taken `p`'s reference over.
+const u8 SKIP_COPY = 1
+const u8 RAW_STORE = 2
+
+type Count:
+    ^check.World w
+    ^ir.Fn f
+    Code o
+    Runtime rt
+    Kinds kinds
+    // The heap parameter's place, or NONE.
+    u32 hp
+    bool naive
+    bool is_async
+    ref []Slot slots
+    ref []u32 parent
+    ref []u32 body_of
+    // The bodies open in the rewrite, and every owned slot with the body that releases it.
+    ref []u32 open_bodies
+    ref []u32 rel_slot
+    ref []u32 rel_body
+    u32 next_body
+    // Per old op: SKIP_COPY or RAW_STORE, the two ends of an update in place.
+    ref []u8 fused
+    // Per old consuming call: the place updated, or NONE.
+    ref []u32 updated
+    []const char8 refused
+
+    void free(^self):
+        self.o.free()
+        #delete(self.slots)
+        #delete(self.parent)
+        #delete(self.body_of)
+        #delete(self.open_bodies)
+        #delete(self.rel_slot)
+        #delete(self.rel_body)
+        #delete(self.fused)
+        #delete(self.updated)
+
+// Which counted type `ty` is, or a name (one-slot record, distinct) standing for one: 0 none.
+private u8 is_counted(^check.World w, Kinds k, u32 ty):
+    u32 x = ty
+    for _ in 0..<64:
+        if x == ir.NONE: return 0
+        if x == k.ref_: return 1
+        if x == k.any: return 2
+        u8 g = w^.t.tag[x]
+        if g == types.T_NAMED: x = w^.t.body[x]
+        else if g == types.T_QUAL || g == types.T_ALIGNED: x = w^.t.b[x]
+        else: return 0
+    return 0
+
+bool has_counted(^check.World w, Kinds k, u32 ty, i64 depth = 0):
+    if ty == ir.NONE || depth > 16: return false
+    if is_counted(w, k, ty) != 0: return true
+    u32 r = w^.t.resolve(ty)
+    if r == ir.NONE: return false
+    u8 g = w^.t.tag[r]
+    if g == types.T_TUPLE || g == types.T_DISTINCT || g == types.T_QUAL:
+        for s in w^.t.slots(r):
+            if s != r && has_counted(w, k, s, depth + 1): return true
+        return false
+    if g == types.T_SLICE || g == types.T_REF || g == types.T_SOA: return has_counted(w, k, w^.t.a[r], depth + 1)
+    if g == types.T_MAP: return has_counted(w, k, w^.t.a[r], depth + 1) || has_counted(w, k, w^.t.b[r], depth + 1)
+    if g == types.T_UNION:
+        for s in w^.t.list(r):
+            if has_counted(w, k, s, depth + 1): return true
+    return false
+
+// A shape whose counted leaves the pass cannot walk.
+private bool opaque(^check.World w, Kinds k, u32 ty):
+    if is_counted(w, k, ty) != 0 || !has_counted(w, k, ty): return false
+    u32 r = w^.t.resolve(ty)
+    if w^.t.tag[r] != types.T_TUPLE: return true
+    for s in w^.t.slots(r):
+        if opaque(w, k, s): return true
+    return false
+
+private bool counted_ty(^Count x, u32 ty):
+    return has_counted(x^.w, x^.kinds, ty)
+
+private u32 place_ty(^Count x, u32 p):
+    return x^.f^.place_ty[p]
+
+// Analysis: where each slot is written, read, and the body that holds all of it.
+private u32 lca(^Count x, u32 a, u32 b):
+    if a == ir.NONE: return b
+    u32 i = a
+    for i != ir.NONE:
+        u32 j = b
+        for j != ir.NONE:
+            if i == j: return i
+            j = x^.parent[j]
+        i = x^.parent[i]
+    return 0
+
+private void touch(^Count x, u32 s, u32 body):
+    x^.slots[s].scope = lca(x, x^.slots[s].scope, body)
+
+private void read_place(^Count x, u32 p, u32 i, u32 body):
+    if p == ir.NONE || ir.is_const(p): return
+    ^ir.Fn f = x^.f
+    for k in f^.plo[p]..<f^.phi[p]:
+        if f^.step[k] == ir.ST_INDEX: read_place(x, f^.step_val[k], i, body)
+    u32 r = f^.root[p]
+    if (r & ir.ROOT_GLOBAL) != 0: return
+    x^.slots[r].reads += 1
+    x^.slots[r].use_op = i
+    touch(x, r, body)
+
+private void write_place(^Count x, u32 p, u32 i, u32 body):
+    if p == ir.NONE || ir.is_const(p): return
+    if through_pointer(x^.f, p) || (x^.f^.root[p] & ir.ROOT_GLOBAL) != 0:
+        read_place(x, p, i, body)
+        return
+    for k in x^.f^.plo[p]..<x^.f^.phi[p]:
+        if x^.f^.step[k] == ir.ST_INDEX: read_place(x, x^.f^.step_val[k], i, body)
+    u32 r = x^.f^.root[p]
+    x^.slots[r].writes += 1
+    x^.slots[r].def_op = i
+    touch(x, r, body)
+
+private u32 new_body(^Count x, u32 parent):
+    x^.parent = #append(x^.parent, parent)
+    return u32(#len(x^.parent) - 1)
+
+private void scan(^Count x, u32 lo, u32 hi, u32 body):
+    u32 i = lo
+    for i < hi:
+        u8 op = x^.o.op[i]
+        x^.body_of[i] = body
+        if op != ir.O_SCOPE_END:
+            [3]u32 abc = [x^.o.a[i], x^.o.b[i], x^.o.c[i]]
+            for k in 0..<3:
+                if ir.field_kind(op, k) != 'p': continue
+                if is_call(op) && k == 2: write_place(x, abc[k], i, body)
+                else: read_place(x, abc[k], i, body)
+            for p in operands(&x^.o, i):
+                read_place(x, p, i, body)
+            if op == ir.O_ADDR && !ir.is_const(x^.o.a[i]) && !through_pointer(x^.f, x^.o.a[i]):
+                u32 r = x^.f^.root[x^.o.a[i]]
+                if (r & ir.ROOT_GLOBAL) == 0: x^.slots[r].addressed = true
+            if op != ir.O_LOOP: write_place(x, x^.o.dst[i], i, body)
+        if op == ir.O_IF:
+            scan(x, i + 1, i + 1 + x^.o.b[i], new_body(x, body))
+            scan(x, i + 1 + x^.o.b[i], i + 1 + span(&x^.o, i), new_body(x, body))
+        else if is_head(op): scan(x, i + 1, i + 1 + span(&x^.o, i), new_body(x, body))
+        i += 1 + span(&x^.o, i)
+
+private bool encloses(^Count x, u32 outer, u32 inner):
+    u32 i = inner
+    for i != ir.NONE:
+        if i == outer: return true
+        i = x^.parent[i]
+    return false
+
+private bool may_leave(^Count x, u32 i):
+    u8 op = x^.o.op[i]
+    if op == ir.O_RETURN || op == ir.O_RETURN_FAIL || op == ir.O_BREAK || op == ir.O_CONTINUE || op == ir.O_QUIT: return true
+    return op == ir.O_CALL && is_await(x^.w, x^.f, x^.o.a[i])
+
+// Who counts. A temp read once, beside its write, is moved; a copy of a value that
+// outlives it is borrowed. Neither holds in a task, whose drop releases every field.
+private void classify(^Count x):
+    ^ir.Fn f = x^.f
+    for s in 0..<#len(x^.slots):
+        ^Slot v = &x^.slots[s]
+        v^.addressed = v^.addressed || (f^.slot_flags[s] & ir.S_ADDR_TAKEN) != 0
+        v^.counted = counted_ty(x, f^.slot_ty[s])
+        v^.owned = v^.counted
+        if !v^.counted: continue
+        if opaque(x^.w, x^.kinds, f^.slot_ty[s]):
+            x^.refused = "a slice, map, `ref` or union holding counted references"
+        if u32(s) < f^.params && !x^.is_async && v^.writes == 0 && !v^.addressed: v^.owned = false
+        if x^.naive || u32(s) < f^.params || v^.addressed || (f^.slot_flags[s] & ir.S_TEMP) == 0: continue
+        if v^.writes != 1 || v^.reads != 1 || v^.def_op > v^.use_op || x^.body_of[v^.def_op] != x^.body_of[v^.use_op]: continue
+        u8 use = x^.o.op[v^.use_op]
+        u32 d = x^.o.dst[v^.use_op]
+        bool into_set = use == ir.O_SET && d != ir.NONE && ir.at(f, u32(s)) == x^.o.a[v^.use_op]
+        bool into_make = false
+        if use == ir.O_MAKE:
+            for p in operands(&x^.o, v^.use_op):
+                if p == ir.at(f, u32(s)): into_make = true
+        if !into_set && !into_make: continue
+        v^.moved = true
+        v^.transient = true
+        for i in v^.def_op..<v^.use_op:
+            if may_leave(x, i): v^.transient = false
+    if x^.naive || x^.is_async: return
+    for i in 0..<u32(#len(x^.o.op)):
+        if x^.o.op[i] != ir.O_SET || !whole(f, x^.o.dst[i]) || !whole(f, x^.o.a[i]): continue
+        u32 s = f^.root[x^.o.dst[i]]
+        u32 r = f^.root[x^.o.a[i]]
+        ^Slot v = &x^.slots[s]
+        ^Slot from = &x^.slots[r]
+        if !v^.counted || s < f^.params || v^.writes != 1 || v^.addressed || v^.moved || from^.moved: continue
+        // A param arrives holding a value, so one write makes two: it lends only unwritten.
+        bool stays = !from^.owned || r >= f^.params && from^.writes == 1 && !from^.addressed && encloses(x, from^.scope, v^.scope)
+        if stays: v^.owned = false
+
+// The counted leaves of place `p`.
+void leaves(^check.World w, ^ir.Fn f, Kinds k, u32 p, u32 ty, ^ref []u32 out):
+    u32 r = w^.t.resolve(ty)
+    // A record of one slot is that slot: its place is the leaf.
+    if is_counted(w, k, ty) != 0:
+        out^ = #append(out^, p)
+        return
+    []u32 all = w^.t.slots(r)
+    i64 n = #len(all)
+    for j in 0..<n:
+        u32 s = w^.t.slots(r)[j]
+        if has_counted(w, k, s): leaves(w, f, k, ir.step(f, p, ir.ST_FIELD, u32(j), s), s, out)
+
+private void count_call(^Count x, u32 p, u32 fun, u32 node):
+    u32 r = call_ref(x^.w, x^.f, fun)
+    _ = ir.op(x^.f, ir.O_CALL, 0, u32(types.P_VOID), node, ir.NONE, r)
+    if x^.hp != ir.NONE: ir.arg(x^.f, x^.hp)
+    ir.arg(x^.f, p)
+
+private void counts(^Count x, u32 p, u32 ty, u32 node, bool up):
+    ref []u32 ls
+    leaves(x^.w, x^.f, x^.kinds, p, ty, &ls)
+    for q in ls:
+        bool word = is_counted(x^.w, x^.kinds, place_ty(x, q)) == 2
+        if up: count_call(x, q, x^.rt.any_retain if word else x^.rt.retain, node)
+        else: count_call(x, q, x^.rt.any_release if word else x^.rt.release, node)
+    #delete(ls)
+
+private void retain(^Count x, u32 p, u32 ty, u32 node):
+    counts(x, p, ty, node, true)
+
+private void release(^Count x, u32 p, u32 ty, u32 node):
+    counts(x, p, ty, node, false)
+    // A task's slot may be a field of its frame, which the collector reads while it waits.
+    if x^.is_async && p != ir.NONE && !ir.is_const(p) && whole(x^.f, p) && (x^.f^.root[p] & ir.ROOT_GLOBAL) == 0: clear(x, p, ty, node)
+
+private void clear(^Count x, u32 p, u32 ty, u32 node):
+    ref []u32 ls
+    leaves(x^.w, x^.f, x^.kinds, p, ty, &ls)
+    u32 zero = int_const(x^.w, 0)
+    for q in ls:
+        set(x, q, zero, place_ty(x, q), node)
+    #delete(ls)
+
+private void set(^Count x, u32 dst, u32 src, u32 ty, u32 node):
+    _ = ir.op(x^.f, ir.O_SET, 0, ty, node, dst, src)
+
+private void owns(^Count x, u32 s, u32 body):
+    x^.rel_slot = #append(x^.rel_slot, s)
+    x^.rel_body = #append(x^.rel_body, body)
+
+// A temp holding its own reference until the body it is made in ends.
+private u32 held_copy(^Count x, u32 src, u32 ty, u32 node):
+    u32 t = temp(x^.f, ty, node)
+    set(x, t, src, ty, node)
+    retain(x, t, ty, node)
+    owns(x, x^.f^.root[t], x^.open_bodies[#len(x^.open_bodies) - 1])
+    return t
+
+// Releases what the innermost `levels` bodies own, `skip` excepted, newest first.
+private void unwind(^Count x, i64 levels, u32 node, bool zero, u32 skip = ir.NONE):
+    i64 n = #len(x^.open_bodies)
+    i64 i = #len(x^.rel_slot)
+    for i > 0:
+        i -= 1
+        u32 s = x^.rel_slot[i]
+        if s == skip: continue
+        bool here = false
+        for k in n - levels..<n:
+            if x^.open_bodies[k] == x^.rel_body[i]: here = true
+        if !here: continue
+        u32 p = ir.at(x^.f, s)
+        release(x, p, x^.f^.slot_ty[s], node)
+        if zero: clear(x, p, x^.f^.slot_ty[s], node)
+
+private bool releases_anything(^Count x):
+    return #len(x^.rel_slot) > 0
+
+// A slot written once, in the body that releases it: it holds 0 when the write runs.
+private bool fresh(^Count x, u32 p):
+    ^ir.Fn f = x^.f
+    if x^.naive || p == ir.NONE || !whole(f, p) || f^.root[p] < f^.params: return false
+    ^Slot v = &x^.slots[f^.root[p]]
+    return v^.writes == 1 && v^.scope == x^.open_bodies[#len(x^.open_bodies) - 1]
+
+// A reference stored in an object with no count changed: the collector must be told, or a cycle
+// entered only that way is never found. A tagged word is counted up and down, which lists it too.
+private void stored_by_move(^Count x, u32 src, u32 ty, u32 node):
+    if x^.rt.moved == ir.NONE: return
+    ref []u32 ls
+    leaves(x^.w, x^.f, x^.kinds, src, ty, &ls)
+    for q in ls:
+        if is_counted(x^.w, x^.kinds, place_ty(x, q)) == 1: count_call(x, q, x^.rt.moved, node)
+        else:
+            count_call(x, q, x^.rt.any_retain, node)
+            count_call(x, q, x^.rt.any_release, node)
+    #delete(ls)
+
+// `moved`: `src` brings its own reference, so nothing was counted for this store.
+private void replace(^Count x, u32 dst, u32 src, u32 ty, u32 node, bool moved):
+    if fresh(x, dst):
+        set(x, dst, src, ty, node)
+        return
+    u32 old = temp(x^.f, ty, node)
+    set(x, old, dst, ty, node)
+    set(x, dst, src, ty, node)
+    // Before the release below, which may free the object `dst` is in.
+    if moved && through_pointer(x^.f, dst): stored_by_move(x, src, ty, node)
+    release(x, old, ty, node)
+
+// `dst = src` over counted leaves.
+private void store(^Count x, u32 dst, u32 src, u32 ty, u32 node):
+    ^ir.Fn f = x^.f
+    if whole(f, dst) && !x^.slots[f^.root[dst]].owned && x^.slots[f^.root[dst]].counted:
+        set(x, dst, src, ty, node)
+        return
+    bool move = !ir.is_const(src) && whole(f, src) && x^.slots[f^.root[src]].moved
+    if fresh(x, dst):
+        set(x, dst, src, ty, node)
+        if move:
+            if !x^.slots[f^.root[src]].transient: clear(x, src, ty, node)
+        else if !ir.is_const(src): retain(x, dst, ty, node)
+        return
+    u32 t = temp(f, ty, node)
+    set(x, t, src, ty, node)
+    if move:
+        if !x^.slots[f^.root[src]].transient: clear(x, src, ty, node)
+    else if !ir.is_const(src): retain(x, t, ty, node)
+    replace(x, dst, t, ty, node, move)
+
+private void refuse(^Count x, []const char8 why):
+    if #len(x^.refused) == 0: x^.refused = why
+
+// `t` is a local made to carry one value: read once.
+private bool carrier(^Count x, u32 t):
+    return whole(x^.f, t) && x^.f^.root[t] >= x^.f^.params && x^.slots[x^.f^.root[t]].reads == 1 && x^.slots[x^.f^.root[t]].writes == 1 && !x^.slots[x^.f^.root[t]].addressed
+
+private bool between_is_pure(^Count x, u32 lo, u32 hi, u32 p):
+    for k in lo..<hi:
+        u8 op = x^.o.op[k]
+        if op != ir.O_SET && op != ir.O_UN && op != ir.O_BIN && op != ir.O_CONV || x^.o.dst[k] == p: return false
+    return true
+
+// Finds `p = op(p, …)` as the front end writes it: a copy of `p` as the argument, the call, the
+// test of its failure, copies of the answer, the store into `p`. A failed call took nothing over,
+// so `p` keeps its reference and needs no restoring: nothing is cleared before the call.
+private void find_update(^Count x, u32 i, i64 take_at):
+    []const u32 args = operands(&x^.o, i)
+    u32 arg = args[take_at]
+    u32 d = x^.o.dst[i]
+    if d == ir.NONE || ir.is_const(arg) || x^.naive: return
+    // Where the argument came from.
+    u32 p = arg
+    u32 copy = ir.NONE
+    if carrier(x, arg):
+        for k in 0..<i:
+            if x^.o.dst[k] == arg && x^.o.op[k] == ir.O_SET: copy = k
+        if copy != ir.NONE:
+            p = x^.o.a[copy]
+            if x^.body_of[copy] != x^.body_of[i] || !between_is_pure(x, copy + 1, i, p): return
+    u32 n = u32(#len(x^.o.op))
+    u32 j = i + 1
+    u32 code = x^.o.c[i]
+    if d != p && code != ir.NONE:
+        if j + 1 >= n || x^.o.op[j] != ir.O_BIN || x^.o.a[j] != code || x^.o.sub[j] != ir.B_NE || x^.o.op[j + 1] != ir.O_IF || x^.o.a[j + 1] != x^.o.dst[j]: return
+        u32 then_lo = j + 2
+        u32 then_hi = then_lo + x^.o.b[j + 1]
+        // The answer's way to `p` must be taken on success alone.
+        if x^.o.c[j + 1] != 0: j = then_hi
+        else if leaves_body(&x^.o, then_lo, then_hi): j = then_hi
+        else: return
+    u32 cur = d
+    if d != p:
+        for j < n && x^.o.op[j] == ir.O_SET && x^.o.a[j] == cur && x^.o.dst[j] != p && carrier(x, x^.o.dst[j]):
+            cur = x^.o.dst[j]
+            j += 1
+        if j >= n || x^.o.op[j] != ir.O_SET || x^.o.a[j] != cur || x^.o.dst[j] != p || !carrier(x, d): return
+        x^.fused[j] = RAW_STORE
+    if copy != ir.NONE: x^.fused[copy] = SKIP_COPY
+    x^.updated[i] = p
+
+private void call(^Count x, u32 i):
+    ^ir.Fn f = x^.f
+    u32 node = x^.o.node[i]
+    ref []u32 args
+    defer #delete(args)
+    args = #append(args, ..operands(&x^.o, i))
+    i32 row = NOT_RUNTIME if x^.o.op[i] != ir.O_CALL else call_row(x^.w, f, x^.o.a[i])
+    if row == UNLISTED: refuse(x, "a runtime function the table does not list")
+    if row >= 0 && (TABLE[row].flags & COUNT) != 0: refuse(x, "counting by hand")
+    i64 take_at = taken(row)
+    if take_at >= #len(args): take_at = -1
+    u32 updated = x^.updated[i]
+    bool in_place = updated != ir.NONE
+    if in_place: args[take_at] = updated
+    for k in 0..<#len(args):
+        u32 p = args[k]
+        if p == ir.NONE || ir.is_const(p) || k == take_at: continue
+        u32 ty = place_ty(x, p)
+        if !counted_ty(x, ty): continue
+        // A slot the callee cannot reach holds the value through the call; a second view of the
+        // place being updated needs its own reference.
+        bool held = whole(f, p) && !x^.slots[f^.root[p]].addressed
+        if in_place && f^.root[p] == f^.root[args[take_at]]: held = false
+        if !held || x^.naive: args[k] = held_copy(x, p, ty, node)
+    bool takes = take_at >= 0 && !ir.is_const(args[take_at]) && counted_ty(x, place_ty(x, args[take_at]))
+    if takes && !in_place:
+        u32 p = args[take_at]
+        u32 ty = place_ty(x, p)
+        u32 t = temp(f, ty, node)
+        set(x, t, p, ty, node)
+        // The callee takes over a new reference.
+        retain(x, t, ty, node)
+        args[take_at] = t
+    u32 dst = x^.o.dst[i]
+    u32 ty = x^.o.ty_of[i]
+    bool counted = counted_ty(x, ty)
+    bool borrowed = counted && gives_borrowed(row)
+    u32 code = x^.o.c[i]
+    // An answer written straight over the argument replaces the reference the callee took.
+    bool direct = counted && (in_place && dst == updated || fresh(x, dst))
+    u32 into = dst
+    if counted:
+        if !direct:
+            into = temp(f, ty, node)
+            clear(x, into, ty, node)
+    u32 h = copy_op(f, &x^.o, i)
+    f^.dst[h] = into
+    for k in 0..<#len(args):
+        f^.args[f^.alo[h] + u32(k)] = args[k]
+    // A consuming call that failed took nothing over: the reference made for it goes.
+    if takes && !in_place && code != ir.NONE:
+        u32 bad = temp(f, u32(types.P_BOOL), node)
+        _ = ir.op(f, ir.O_BIN, ir.B_NE, u32(types.P_BOOL), node, bad, code, int_const(x^.w, 0))
+        u32 failed = ir.op(f, ir.O_IF, 0, ir.NONE, node, ir.NONE, bad)
+        release(x, args[take_at], place_ty(x, args[take_at]), node)
+        ir.close(f, failed)
+    if counted && direct && in_place && dst == updated && through_pointer(f, dst): stored_by_move(x, dst, ty, node)
+    if !counted || direct && !borrowed: return
+    // A failed call wrote nothing: the destination keeps what it had.
+    u32 open = ir.NONE
+    if code != ir.NONE:
+        u32 bt = u32(types.P_BOOL)
+        u32 ok = temp(f, bt, node)
+        _ = ir.op(f, ir.O_BIN, ir.B_EQ, bt, node, ok, code, int_const(x^.w, 0))
+        open = ir.op(f, ir.O_IF, 0, ir.NONE, node, ir.NONE, ok)
+    // What the callee only lends is counted before anything else runs.
+    if borrowed: retain(x, into, ty, node)
+    if !direct:
+        if dst == ir.NONE: release(x, into, ty, node)
+        else: replace(x, dst, into, ty, node, !borrowed)
+    if open != ir.NONE: ir.close(f, open)
+
+private void make(^Count x, u32 i):
+    ^ir.Fn f = x^.f
+    u32 node = x^.o.node[i]
+    u32 dst = x^.o.dst[i]
+    u32 ty = x^.o.ty_of[i]
+    if dst == ir.NONE || !counted_ty(x, place_ty(x, dst)):
+        _ = copy_op(f, &x^.o, i)
+        return
+    ty = place_ty(x, dst)
+    u32 t = temp(f, ty, node)
+    u32 h = copy_op(f, &x^.o, i)
+    f^.dst[h] = t
+    []const u32 ks = operands(&x^.o, i)
+    for k in 0..<#len(ks):
+        u32 p = ks[k]
+        if p == ir.NONE || ir.is_const(p) || !counted_ty(x, place_ty(x, p)): continue
+        u32 st = place_ty(x, p)
+        if whole(f, p) && x^.slots[f^.root[p]].moved:
+            if !x^.slots[f^.root[p]].transient: clear(x, p, st, node)
+        else: retain(x, p, st, node)
+    replace(x, dst, t, ty, node, true)
+
+private void ret(^Count x, u32 i):
+    ^ir.Fn f = x^.f
+    u32 node = x^.o.node[i]
+    u32 v = x^.o.a[i]
+    u32 skip = ir.NONE
+    if v != ir.NONE && !ir.is_const(v):
+        u32 ty = place_ty(x, v)
+        if counted_ty(x, ty):
+            bool mine = whole(f, v) && x^.slots[f^.root[v]].owned && !x^.slots[f^.root[v]].addressed && f^.root[v] >= f^.params
+            if mine && !x^.naive: skip = f^.root[v]
+            else:
+                u32 t = temp(f, ty, node)
+                set(x, t, v, ty, node)
+                retain(x, t, ty, node)
+                v = t
+        else if releases_anything(x) && (through_pointer(f, v) || (f^.root[v] & ir.ROOT_GLOBAL) != 0):
+            // Read before the releases below may free what it points into.
+            u32 t = temp(f, ty, node)
+            set(x, t, v, ty, node)
+            v = t
+    unwind(x, #len(x^.open_bodies), node, false, skip)
+    u32 h = copy_op(f, &x^.o, i)
+    f^.a[h] = v
+
+// Whether every path through `lo..<hi` jumps away.
+private bool leaves_body(^Code o, u32 lo, u32 hi):
+    u32 last = ir.NONE
+    u32 i = lo
+    for i < hi:
+        last = i
+        i += 1 + span(o, i)
+    if last == ir.NONE: return false
+    u8 op = o^.op[last]
+    if op == ir.O_RETURN || op == ir.O_RETURN_FAIL || op == ir.O_BREAK || op == ir.O_CONTINUE || op == ir.O_QUIT: return true
+    if op != ir.O_IF || o^.c[last] == 0: return false
+    u32 mid = last + 1 + o^.b[last]
+    return leaves_body(o, last + 1, mid) && leaves_body(o, mid, mid + o^.c[last])
+
+// A counted reference made from a number is nil or a forgery.
+private bool is_nil(^Count x, u32 v):
+    if !ir.is_const(v): return false
+    u32 k = v & ~ir.OPD_CONST
+    return x^.w^.k.w0[k] == 0
+
+private void rewrite(^Count x, u32 i):
+    ^ir.Fn f = x^.f
+    u8 op = x^.o.op[i]
+    u32 node = x^.o.node[i]
+    u32 dst = x^.o.dst[i]
+    bool counted_dst = dst != ir.NONE && !is_head(op) && counted_ty(x, place_ty(x, dst))
+    if x^.fused[i] == SKIP_COPY: return
+    if x^.fused[i] == RAW_STORE:
+        u32 v = x^.o.a[i]
+        u32 ty = place_ty(x, dst)
+        set(x, dst, v, ty, node)
+        if through_pointer(f, dst): stored_by_move(x, v, ty, node)
+        if !x^.slots[f^.root[v]].transient: clear(x, v, ty, node)
+        return
+    if op == ir.O_BREAK || op == ir.O_CONTINUE:
+        unwind(x, i64(x^.o.a[i]) + 1, node, true)
+        _ = copy_op(f, &x^.o, i)
+    else if op == ir.O_RETURN: ret(x, i)
+    else if op == ir.O_RETURN_FAIL:
+        u32 v = x^.o.a[i]
+        if !ir.is_const(v) && releases_anything(x) && (through_pointer(f, v) || (f^.root[v] & ir.ROOT_GLOBAL) != 0):
+            u32 t = temp(f, place_ty(x, v), node)
+            set(x, t, v, place_ty(x, v), node)
+            v = t
+        unwind(x, #len(x^.open_bodies), node, false)
+        u32 h = copy_op(f, &x^.o, i)
+        f^.a[h] = v
+    else if is_call(op): call(x, i)
+    else if op == ir.O_MAKE: make(x, i)
+    else if op == ir.O_SET && counted_dst: store(x, dst, x^.o.a[i], place_ty(x, dst), node)
+    else if op == ir.O_CONV && counted_dst && is_nil(x, x^.o.a[i]): _ = copy_op(f, &x^.o, i)
+    else if op == ir.O_C_INLINE:
+        refuse(x, "C written inline")
+        _ = copy_op(f, &x^.o, i)
+    else:
+        if counted_dst && op != ir.O_SCOPE_END: refuse(x, "an operation that answers a counted reference")
+        // A conversion out of a counted type is a view of the bits, counted by nobody.
+        if op == ir.O_INTRINSIC || op == ir.O_VIEW || op == ir.O_MOVE:
+            for p in operands(&x^.o, i):
+                if p != ir.NONE && !ir.is_const(p) && counted_ty(x, place_ty(x, p)): refuse(x, "a builtin over a counted reference")
+        _ = copy_op(f, &x^.o, i)
+
+private void body(^Count x, u32 lo, u32 hi, u32 id):
+    x^.open_bodies = #append(x^.open_bodies, id)
+    u32 node = x^.o.node[lo] if lo < hi else 0
+    u32 i = lo
+    for i < hi:
+        u8 op = x^.o.op[i]
+        if is_head(op):
+            u32 h = copy_op(x^.f, &x^.o, i)
+            u32 first = x^.next_body
+            if op == ir.O_IF:
+                x^.next_body = first + 1
+                body(x, i + 1, i + 1 + x^.o.b[i], first)
+                ir.otherwise(x^.f, h)
+                u32 second = x^.next_body
+                x^.next_body = second + 1
+                body(x, i + 1 + x^.o.b[i], i + 1 + span(&x^.o, i), second)
+            else:
+                x^.next_body = first + 1
+                body(x, i + 1, i + 1 + span(&x^.o, i), first)
+            ir.close(x^.f, h)
+        else: rewrite(x, i)
+        i += 1 + span(&x^.o, i)
+    if !leaves_body(&x^.o, lo, hi): unwind(x, 1, node, true)
+    #truncate(x^.open_bodies, #len(x^.open_bodies) - 1)
+
+private i64 sites(^Count x, u32 callee):
+    i64 n = 0
+    for i in 0..<ir.count(x^.f):
+        if x^.f^.op[i] == ir.O_CALL && x^.f^.ref_name[x^.f^.a[i]] == x^.w^.fns[callee].name: n += 1
+    return n
+
+// The runtime speaks `u32` and `u64`. Every local the table says holds a reference takes the
+// counted type, so all later steps see it; answers why that cannot be done, or "".
+private []const char8 retype(^check.World w, ^ir.Fn f, Kinds kinds):
+    bool changed = true
+    for changed:
+        changed = false
+        for i in 0..<ir.count(f):
+            if f^.op[i] == ir.O_SET:
+                u32 d = f^.dst[i]
+                u32 v = f^.a[i]
+                if d == ir.NONE || ir.is_const(v): continue
+                u8 kind = is_counted(w, kinds, f^.place_ty[v])
+                if kind == 0 || is_counted(w, kinds, f^.place_ty[d]) != 0 || has_counted(w, kinds, f^.place_ty[d]): continue
+                if !whole(f, d) || !retyped(w, f, kinds, f^.root[d], kind): return "a reference kept as a plain word"
+                changed = true
+                continue
+            if f^.op[i] != ir.O_CALL: continue
+            i32 row = call_row(w, f, f^.a[i])
+            if row < 0: continue
+            []u32 args = ir.args(f, i)
+            for k in 0..<#len(args):
+                u32 p = args[k]
+                if p == ir.NONE || ir.is_const(p) || !whole(f, p): continue
+                u8 kind = 1 if (TABLE[row].refs & (u8(1) << u32(k))) != 0 else 0
+                if (TABLE[row].anys & (u8(1) << u32(k))) != 0: kind = 2
+                if kind != 0 && retyped(w, f, kinds, f^.root[p], kind): changed = true
+            u8 gives = TABLE[row].gives
+            // What a container's word holds is the lowering's to say, by typing the result.
+            if gives == NONE || gives == OWNED_WORD || gives == BORROWED_WORD: continue
+            u8 kind = 2 if gives == OWNED_ANY || gives == BORROWED_ANY else 1
+            u32 d = f^.dst[i]
+            if d == ir.NONE:
+                if gives_owned(row) && is_counted(w, kinds, f^.ty_of[i]) == 0: f^.ty_of[i] = kinds.any if kind == 2 else kinds.ref_
+            else if whole(f, d) && retyped(w, f, kinds, f^.root[d], kind):
+                f^.ty_of[i] = f^.slot_ty[f^.root[d]]
+                changed = true
+            else if is_counted(w, kinds, f^.place_ty[d]) == 0 && (gives_owned(row) || kinds.any != ir.NONE || kind == 1): return "a reference kept as a plain word"
+    return ""
+
+// Gives local `s` counted type `kind`, if it holds the runtime's plain word.
+private bool retyped(^check.World w, ^ir.Fn f, Kinds kinds, u32 s, u8 kind):
+    u32 ty = kinds.ref_ if kind == 1 else kinds.any
+    u32 plain = u32(types.P_U32) if kind == 1 else u32(types.P_U64)
+    if ty == ir.NONE || s < f^.params || f^.slot_ty[s] != plain: return false
+    f^.slot_ty[s] = ty
+    f^.place_ty[ir.at(f, s)] = ty
+    return true
+
+// Inserts the counting into function `fi`, `owned` taking the slots that hold a reference;
+// answers why it was refused, or "".
+[]const char8 count(^check.World w, u32 fi, Runtime rt, bool naive, ^Stats stats, ^ref []u32 owned):
+    Count x
+    defer x.free()
+    x.w = w
+    x.f = &w^.fns[fi]
+    x.rt = rt
+    x.kinds = (rt.counted, rt.any)
+    x.hp = ir.NONE
+    x.naive = naive
+    x.is_async = is_async(w, x.f, rt.counted)
+    ^ir.Fn f = x.f
+    // A script throws from any call and keeps `defer`, `catch` and lambdas as blocks: not lowered.
+    if f^.dialect == ir.D_SCRIPT: return "DadoScript IR"
+    []const char8 why = retype(w, f, x.kinds)
+    if #len(why) > 0: return why
+    bool any = false
+    for t in f^.slot_ty:
+        if has_counted(w, x.kinds, t): any = true
+    for t in f^.place_ty:
+        if has_counted(w, x.kinds, t): any = true
+    if !any: return ""
+    if rt.heap != ir.NONE:
+        for s in 0..<f^.params:
+            if f^.slot_ty[s] == rt.heap:
+                x.hp = ir.at(f, s)
+                break
+        if x.hp == ir.NONE: return "counted references in a function with no heap parameter"
+    stats^.ops_before += i64(ir.count(f))
+    x.o = take(f)
+    i64 n = #len(f^.slot_ty)
+    for _ in 0..<n:
+        x.slots = #append(x.slots, Slot(ir.NONE, 0, 0, 0, 0, false, false, false, false, false))
+    for _ in 0..<#len(x.o.op):
+        x.body_of = #append(x.body_of, 0)
+    _ = new_body(&x, ir.NONE)
+    scan(&x, 0, u32(#len(x.o.op)), 0)
+    // A param holds its value from entry, however deep its uses are.
+    for s in 0..<f^.params:
+        x.slots[s].scope = 0
+    classify(&x)
+    for i in 0..<#len(x.o.op):
+        x.fused = #append(x.fused, u8(0))
+        x.updated = #append(x.updated, ir.NONE)
+    for i in 0..<u32(#len(x.o.op)):
+        if x.o.op[i] != ir.O_CALL: continue
+        i64 take_at = taken(call_row(w, f, x.o.a[i]))
+        if take_at >= 0 && take_at < i64(x.o.ahi[i] - x.o.alo[i]): find_update(&x, i, take_at)
+    x.next_body = 1
+    for s in 0..<n:
+        if !x.slots[s].owned || x.slots[s].transient: continue
+        owns(&x, u32(s), x.slots[s].scope)
+    // Entry: every owned slot is 0 before anything can release it; a counted param owns.
+    for s in 0..<n:
+        if !x.slots[s].owned: continue
+        u32 p = ir.at(f, u32(s))
+        if u32(s) < f^.params: retain(&x, p, f^.slot_ty[s], 0)
+        else: clear(&x, p, f^.slot_ty[s], 0)
+    // A slot no op names is still released, by the outermost body.
+    for i in 0..<#len(x.rel_body):
+        if x.rel_body[i] == ir.NONE: x.rel_body[i] = 0
+    body(&x, 0, u32(#len(x.o.op)), 0)
+    owned^ = #append(owned^, ..x.rel_slot)
+    stats^.ops_after += i64(ir.count(f))
+    stats^.retains += sites(&x, rt.retain)
+    stats^.releases += sites(&x, rt.release)
+    if ir.verify(f) != ir.NONE: return "the counted IR does not verify"
+    return x.refused

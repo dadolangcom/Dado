@@ -1,0 +1,229 @@
+// DadoScript's order of evaluation: operands and arguments left to right, a
+// store's place fixed before its right side runs. The IR runs each call where it stands and reads
+// places where they are used, so a read a later call could change is saved before that call.
+@ownership(full)
+package scriptlow
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// Operand `k` of op `user`, read into old slot `s` before op `at`.
+// `k` is its position in the order written, or NONE for the object a store goes into, whose own
+// place `old` keeps.
+type Snap: (u32 at, u32 user, u32 k, u32 s, u32 x, u32 old)
+
+private bool takes_args(u8 op):
+    return op == ir.O_CALL || op == ir.O_CALL_INDIRECT || op == ir.O_INTRINSIC || op == ir.O_MAKE
+
+// Whether op `i` may change what a place holds: a call, or a builtin that is not known to only read.
+private bool writes(^ir.Fn f, u32 i):
+    u8 op = f^.op[i]
+    if op == ir.O_CALL || op == ir.O_CALL_INDIRECT: return true
+    if op != ir.O_INTRINSIC: return false
+    u8 v = f^.sub[i]
+    if v >= check.B_MATH && v < check.B_MATH + 29: return false
+    return v != check.B_SINDEX && v != check.B_SARRAY && v != check.B_SMAP && v != check.B_SSLICE && v != check.B_SERR
+
+// The operands of op `i` in the order they are written.
+private void operands_of(^ir.Fn f, u32 i, ^ref []u32 xs):
+    u8 op = f^.op[i]
+    if op == ir.O_CALL_INDIRECT || op == ir.O_BIN: xs^ = #append(xs^, f^.a[i])
+    if op == ir.O_BIN: xs^ = #append(xs^, f^.b[i])
+    if takes_args(op):
+        for x in ir.args(f, i):
+            xs^ = #append(xs^, x)
+
+// The temporary `x` names as a whole, or NONE.
+private u32 temp_of(^ir.Fn f, u32 x):
+    if x == ir.NONE || ir.is_const(x) || (f^.root[x] & ir.ROOT_GLOBAL) != 0 || f^.phi[x] != f^.plo[x]: return ir.NONE
+    u32 s = f^.root[x]
+    return s if s >= f^.params && (f^.slot_flags[s] & ir.S_TEMP) != 0 else ir.NONE
+
+// The ops that make a value: where they begin, and whether one of them writes.
+private type Made: (u32 from, bool writes)
+
+// Adds to `m` what makes temporary `t` for op `user`, from the ops before `end`. A write inside a
+// block that `user` is not in (`a && f()`, `x if c else y`) counts as the whole block.
+private void making(^ir.Fn f, []u32 around, u32 t, u32 end, u32 user, ^Made m, ^ref []u32 seen):
+    for q in seen^:
+        if q == t: return
+    seen^ = #append(seen^, t)
+    for j in 0..<end:
+        if temp_of(f, f^.dst[j]) != t: continue
+        u32 top = j
+        for around[top] != ir.NONE && !(user <= around[top] + ir.span(f, around[top])):
+            top = around[top]
+        if top < m^.from: m^.from = top
+        ref []u32 xs
+        for k in top..<top + 1 + ir.span(f, top):
+            if writes(f, k): m^.writes = true
+            operands_of(f, k, &xs)
+            u8 op = f^.op[k]
+            if op == ir.O_SET || op == ir.O_UN || op == ir.O_CONV || op == ir.O_IF: xs = #append(xs, f^.a[k])
+        for x in xs:
+            u32 inner = temp_of(f, x)
+            if inner != ir.NONE: making(f, around, inner, top, user, m, seen)
+        #delete(xs)
+
+// Where the first of `xs[after..]` that writes begins to be made, or NONE.
+private u32 first_write(^ir.Fn f, []u32 around, []u32 xs, i64 after, u32 user):
+    u32 at = ir.NONE
+    ref []u32 seen
+    for k in after..<#len(xs):
+        u32 t = temp_of(f, xs[k])
+        if t == ir.NONE: continue
+        Made m = (user, false)
+        #truncate(seen, 0)
+        making(f, around, t, user, user, &m, &seen)
+        if m.writes && (at == ir.NONE || m.from < at): at = m.from
+    #delete(seen)
+    return at
+
+// The block each op is directly in, or NONE.
+private ref []u32 blocks_around(^ir.Fn f):
+    ref []u32 around = #make([]u32, ir.count(f))
+    for i in 0..<ir.count(f):
+        around[i] = ir.NONE
+    for h in 0..<ir.count(f):
+        for k in h + 1..<h + 1 + ir.span(f, h):
+            around[k] = h
+    return around
+
+private bool in_self(^ir.Fn f, u32 x):
+    u32 p = x
+    return f^.root[p] == 0 && f^.phi[p] - f^.plo[p] <= 1
+
+// The operands of `f` that are read early, with a new slot for each.
+void snapshots(^Lower lw, ^Body b, u32 lo, u32 hi):
+    ^ir.Fn f = b^.o
+    ref []u32 around = blocks_around(f)
+    ref []u32 xs
+    for i in lo..<hi:
+        #truncate(xs, 0)
+        operands_of(f, i, &xs)
+        if f^.op[i] == ir.O_SET: xs = #append(xs, f^.a[i])
+        store_base(lw, b, i, around[:], xs[:])
+        if !takes_args(f^.op[i]) && f^.op[i] != ir.O_BIN: continue
+        for k in 0..<#len(xs):
+            u32 x = xs[k]
+            if ir.is_const(x) || (f^.root[x] & ir.ROOT_GLOBAL) != 0 || in_self(f, x): continue
+            u32 ty = operand_ty(lw, f, x)
+            // A local no lambda holds keeps its value. A record's may be an element's cell, read
+            // late, and it is the value it had when its turn came. `print` is a call like another:
+            // a container is shown as it is when the text is made.
+            if !is_record(lw, ty) && f^.phi[x] == f^.plo[x] && !boxed(b, f^.root[x]): continue
+            u32 at = first_write(f, around[:], xs[:], k + 1, i)
+            if at == ir.NONE: continue
+            u32 s = ir.slot(f, ty, ir.NONE, ir.S_TEMP, f^.node[i])
+            b^.snaps = #append(b^.snaps, Snap(at, i, u32(k), s, x, ir.NONE))
+    #delete(xs)
+    #delete(around)
+
+// The place that is the first `count` steps of `p`, which made every one of them.
+private u32 prefix(^ir.Fn f, u32 p, u32 count):
+    u32 q = ir.at(f, f^.root[p])
+    for k in f^.plo[p]..<f^.plo[p] + count:
+        q = ir.step(f, q, f^.step[k], f^.step_val[k], ir.NONE)
+    return q
+
+// Whether some method, past construction, gives a record of type `ty` to a field as a whole.
+private bool replaced(^Lower lw, u32 ty):
+    for i in 0..<#len(lw^.fns):
+        if !lw^.fns[i].script || lw^.fns[i].lambda || lw^.fns[i].bound != check.NONE: continue
+        u32 d = lw^.fns[i].decl
+        if d == check.NONE: continue
+        u32 ci = lw^.fns[i].cls
+        if ci != check.NONE && lw^.w^.classes[ci].init == d: continue
+        ^ir.Fn f = &lw^.w^.fns[i]
+        for k in 0..<ir.count(f):
+            u32 p = f^.dst[k]
+            if p == ir.NONE || f^.phi[p] == f^.plo[p]: continue
+            if f^.step[f^.phi[p] - 1] == ir.ST_FIELD && lw^.w^.t.resolve(f^.place_ty[p]) == lw^.w^.t.resolve(ty): return true
+    return false
+
+// Whether a lambda gives local `s` a new value as a whole: how a call could replace it.
+private bool assigned_in_lambda(^ir.Fn f, u32 s):
+    for h in 0..<ir.count(f):
+        if f^.op[h] != ir.O_BLOCK || f^.sub[h] != 1: continue
+        for k in h + 1..<h + 1 + ir.span(f, h):
+            u32 p = f^.dst[k]
+            if p != ir.NONE && f^.root[p] == s && f^.phi[p] == f^.plo[p]: return true
+    return false
+
+// `a.b.c = f()` finds `a.b` before it calls, so a call that changes `a` or `a.b` leaves the store
+// where it was going.
+private void store_base(^Lower lw, ^Body b, u32 i, []u32 around, []u32 xs):
+    ^ir.Fn f = b^.o
+    u32 p = f^.dst[i]
+    if p == ir.NONE || (f^.root[p] & ir.ROOT_GLOBAL) != 0 || f^.phi[p] == f^.plo[p]: return
+    u32 at = first_write(f, around, xs, 0, i)
+    if at == ir.NONE && writes(f, i): at = i
+    if at == ir.NONE: return
+    u32 root = f^.root[p]
+    if (f^.slot_flags[root] & ir.S_TEMP) != 0: return
+    u32 steps = f^.phi[p] - f^.plo[p]
+    // The deepest object on the way, `steps` when there is none.
+    u32 base = steps
+    for m in 0..<steps:
+        u32 ty = f^.slot_ty[root] if m == 0 else f^.place_ty[prefix(f, p, m)]
+        if m == 0 && root == 0: continue
+        if class_of_ty(lw, ty) != check.NONE || root == 0 && m == 1: base = m
+    u32 first = 0 if base == steps else base
+    for m in first + 1..<steps:
+        u32 ty = f^.place_ty[prefix(f, p, m)]
+        if is_record(lw, ty) && !(root == 0 && m == 1) && replaced(lw, ty): refuse(lw, b^.fi, f^.node[i], "a store into a record that a call in it may replace")
+    if base == steps:
+        if boxed(b, root) && assigned_in_lambda(f, root): refuse(lw, b^.fi, f^.node[i], "a store into a captured record that a call in it may replace")
+        return
+    // `self` is what it is.
+    if root == 0 && base <= 1: return
+    u32 x = prefix(f, p, base)
+    u32 s = ir.slot(f, f^.slot_ty[root] if base == 0 else f^.place_ty[x], ir.NONE, ir.S_TEMP, f^.node[i])
+    b^.snaps = #append(b^.snaps, Snap(at, i, ir.NONE, s, x, ir.NONE))
+
+// Reads what is due before op `i`.
+void snap_before(^Lower lw, ^Body b, u32 i):
+    ^ir.Fn f = b^.o
+    for n in 0..<#len(b^.snaps):
+        Snap s = b^.snaps[n]
+        if s.at != i: continue
+        u32 v = read(lw, b, s.x)
+        u32 lt = low_ty(lw, f^.slot_ty[s.s])
+        if lt == ir.NONE:
+            refuse(lw, b^.fi, b^.node, "an argument a later one may change")
+            continue
+        u32 t = new_slot(b, lt, ir.S_TEMP)
+        for #len(b^.map) <= i64(s.s):
+            b^.map = #append(b^.map, ir.NONE)
+        b^.map[s.s] = t
+        set(b, ir.at(&b^.n, t), v)
+
+// Names the early reads in op `i`'s arguments, or puts back what was there.
+void snap_use(^Body b, u32 i, bool early):
+    ^ir.Fn f = b^.o
+    for n in 0..<#len(b^.snaps):
+        Snap s = b^.snaps[n]
+        if s.user != i: continue
+        if s.k != ir.NONE:
+            u32 to = ir.at(f, s.s) if early else s.x
+            u8 op = f^.op[i]
+            u32 ahead = 2 if op == ir.O_BIN else 1 if op == ir.O_CALL_INDIRECT else 0
+            if s.k >= ahead:
+                []u32 xs = ir.args(f, i)
+                xs[s.k - ahead] = to
+            else if s.k == 0: f^.a[i] = to
+            else: f^.b[i] = to
+            continue
+        if !early:
+            f^.dst[i] = s.old
+            continue
+        // The same steps from the slot read early.
+        u32 p = f^.dst[i]
+        u32 q = ir.at(f, s.s)
+        for m in f^.phi[s.x] - f^.plo[s.x]..<f^.phi[p] - f^.plo[p]:
+            u32 k = f^.plo[p] + m
+            u32 ty = f^.place_ty[prefix(f, p, m + 1)]
+            q = ir.step(f, q, f^.step[k], f^.step_val[k], ty)
+        b^.snaps[n].old = p
+        f^.dst[i] = q

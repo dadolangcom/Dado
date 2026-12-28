@@ -255,11 +255,10 @@ without a word of any of it in the source.
 
 <!--@ build/driver -->
 
-## Shaders: DadoGL, reserved
+## Shaders: DadoGL, experimental
 
-DadoGL is the shader language a later increment builds. Its spellings are
-reserved now, so a program and a graphics backend written today do not change
-when it lands.
+DadoGL is the shader dialect. It is experimental and opt-in, and may change in
+any release. The guide is [`dadogl.md`](dadogl.md).
 
 <!--@ gpu/reserved -->
 

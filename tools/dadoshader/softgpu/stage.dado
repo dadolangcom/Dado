@@ -1,0 +1,293 @@
+// package softgpu — runs one DadoGL shader on the CPU. A generated driver binds the shader's variables
+// and stage functions; `dadoc --shader-cpu=` turns the shader's stage operations into the calls here.
+package softgpu
+
+import "core:math"
+
+// --- the running invocation -----------------------------------------------------------
+
+private u32 g_vertex
+private u32 g_instance
+private [4]f32 g_frag
+private [3]u32 g_global
+private [3]u32 g_group
+private [3]u32 g_local
+private u32 g_local_index
+private bool g_discarded
+
+u32 vertex_index():
+    return g_vertex
+
+u32 instance_index():
+    return g_instance
+
+[4]f32 frag_coord():
+    return g_frag
+
+[3]u32 global_id():
+    return g_global
+
+u32 local_index():
+    return g_local_index
+
+[3]u32 workgroup_id():
+    return g_group
+
+[3]u32 local_id():
+    return g_local
+
+void discard_pixel():
+    g_discarded = true
+
+// OpenGL's clip depth (-w..w) as the depth every DadoGL target takes (0..w).
+[4]f32 clip_from_gl([4]f32 p):
+    return [p[0], p[1], (p[2] + p[3]) * 0.5, p[3]]
+
+// --- derivatives ----------------------------------------------------------------------
+// A 2 by 2 quad runs twice when it needs them: once writing down what each derivative site was
+// given, then again with the differences. Lane 1 is to the right of lane 0, lane 2 above it.
+
+private const i64 SITES = 64
+private const u8 MODE_RECORD = 0
+private const u8 MODE_APPLY = 1
+
+private [256][2]f32 g_seen     // site * 4 + lane
+private i64 g_site
+private i64 g_lane
+private u8 g_mode
+private bool g_wanted          // a derivative was asked for in this quad
+
+private void note(f32 x, f32 y):
+    if g_site < SITES: g_seen[g_site * 4 + g_lane] = [x, y]
+
+// The change along x (`axis` 0) or y of value `c` at the site, on this lane's row or column.
+private f32 delta(i64 c, bool along_y):
+    i64 at = g_site * 4
+    if along_y: return g_seen[at + (g_lane & 1) + 2][c] - g_seen[at + (g_lane & 1)][c]
+    return g_seen[at + (g_lane & 2) + 1][c] - g_seen[at + (g_lane & 2)][c]
+
+f32 fwidth(f32 x):
+    g_wanted = true
+    f32 out = 0.0
+    if g_mode == MODE_RECORD: note(x, 0.0)
+    else if g_site < SITES: out = #abs(delta(0, false)) + #abs(delta(0, true))
+    g_site += 1
+    return out
+
+f32 dfdx(f32 x):
+    g_wanted = true
+    f32 out = 0.0
+    if g_mode == MODE_RECORD: note(x, 0.0)
+    else if g_site < SITES: out = delta(0, false)
+    g_site += 1
+    return out
+
+f32 dfdy(f32 x):
+    g_wanted = true
+    f32 out = 0.0
+    if g_mode == MODE_RECORD: note(x, 0.0)
+    else if g_site < SITES: out = delta(0, true)
+    g_site += 1
+    return out
+
+// --- textures -------------------------------------------------------------------------
+// rgba8 bytes throughout: a float texture reads them as 0..1, an `i32` or `u32` one as they are.
+// A texel outside its level or layers, or at a level there is not, reads 0.
+
+private type Level:
+    i64 w
+    i64 h
+    ref []u8 px         // rgba8, row 0 first, layer after layer
+
+private type Texture:
+    ref []Level levels
+    i64 layers
+
+private ref []Texture g_textures
+
+// A texture from rgba8 rows of `layers` images; with `mips` every smaller level too. Its handle.
+u32 texture_from(i64 w, i64 h, i64 layers, []const u8 px, bool mips):
+    Texture t
+    t.layers = layers
+    Level base
+    base.w = w
+    base.h = h
+    base.px = #make([]u8, w * h * 4 * layers)
+    for i in 0..<#min(#len(base.px), #len(px)):
+        base.px[i] = px[i]
+    t.levels = #append(t.levels, base)
+    i64 lw = w
+    i64 lh = h
+    for mips && (lw > 1 || lh > 1):
+        i64 nw = lw / 2 if lw > 1 else 1
+        i64 nh = lh / 2 if lh > 1 else 1
+        Level l
+        l.w = nw
+        l.h = nh
+        l.px = #make([]u8, nw * nh * 4 * layers)
+        []u8 from = t.levels[#len(t.levels) - 1].px[:]
+        for z in 0..<layers:
+            i64 above = z * lw * lh
+            for y in 0..<nh:
+                for x in 0..<nw:
+                    i64 x1 = x * 2 + 1 if x * 2 + 1 < lw else x * 2
+                    i64 y1 = y * 2 + 1 if y * 2 + 1 < lh else y * 2
+                    for c in 0..<4:
+                        i64 sum = i64(from[(above + y * 2 * lw + x * 2) * 4 + c]) + i64(from[(above + y * 2 * lw + x1) * 4 + c]) + i64(from[(above + y1 * lw + x * 2) * 4 + c]) + i64(from[(above + y1 * lw + x1) * 4 + c])
+                        l.px[(z * nw * nh + y * nw + x) * 4 + c] = u8((sum + 2) / 4)
+        t.levels = #append(t.levels, l)
+        lw = nw
+        lh = nh
+    g_textures = #append(g_textures, t)
+    return u32(#len(g_textures) - 1)
+
+// Sampler bits, as the driver writes them into the shader's sampler variable.
+const u32 LINEAR = 1
+const u32 REPEAT = 2
+
+private i64 wrapped(i64 x, i64 n, bool repeat):
+    if repeat:
+        i64 m = x % n
+        return m + n if m < 0 else m
+    return 0 if x < 0 else (n - 1 if x >= n else x)
+
+private i64 floor_i(f32 x):
+    f32 f = #floor(x)
+    // Far out of any texture, and NaN.
+    if !(f > -1.0e9 && f < 1.0e9): return 0
+    return i64(f)
+
+private [4]f32 tap(^Level l, i64 layer, i64 x, i64 y, bool repeat):
+    i64 at = ((layer * l.h + wrapped(y, l.h, repeat)) * l.w + wrapped(x, l.w, repeat)) * 4
+    return [f32(l.px[at]) / 255.0, f32(l.px[at + 1]) / 255.0, f32(l.px[at + 2]) / 255.0, f32(l.px[at + 3]) / 255.0]
+
+private [4]f32 filtered_at(^Level l, i64 layer, u32 samp, f32 u, f32 v):
+    bool repeat = (samp & REPEAT) != 0
+    if (samp & LINEAR) == 0: return tap(l, layer, floor_i(u * f32(l.w)), floor_i(v * f32(l.h)), repeat)
+    f32 x = u * f32(l.w) - 0.5
+    f32 y = v * f32(l.h) - 0.5
+    i64 x0 = floor_i(x)
+    i64 y0 = floor_i(y)
+    f32 fx = x - #floor(x)
+    f32 fy = y - #floor(y)
+    [4]f32 a = tap(l, layer, x0, y0, repeat)
+    [4]f32 b = tap(l, layer, x0 + 1, y0, repeat)
+    [4]f32 c = tap(l, layer, x0, y0 + 1, repeat)
+    [4]f32 d = tap(l, layer, x0 + 1, y0 + 1, repeat)
+    [4]f32 out
+    for k in 0..<4:
+        out[k] = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
+    return out
+
+// The nearest mip level for a squared footprint in texels.
+private i64 nearest_level(^Texture t, f32 rho):
+    i64 level = 0
+    if rho > 1.0: level = i64(0.5 * #log2(rho) + 0.5)
+    return #min(level, #len(t.levels) - 1)
+
+private f32 footprint(^Texture t, [2]f32 dx, [2]f32 dy):
+    f32 w = f32(t.levels[0].w)
+    f32 h = f32(t.levels[0].h)
+    f32 ax = dx[0] * w
+    f32 ay = dx[1] * h
+    f32 bx = dy[0] * w
+    f32 by = dy[1] * h
+    return #max(ax * ax + ay * ay, bx * bx + by * by)
+
+// The level a sample with the implicit derivatives reads.
+private i64 implied(^Texture t, f32 u, f32 v):
+    if #len(t.levels) == 1: return 0
+    i64 level = 0
+    g_wanted = true
+    if g_mode == MODE_RECORD: note(u, v)
+    else if g_site < SITES: level = nearest_level(t, footprint(t, [delta(0, false), delta(1, false)], [delta(0, true), delta(1, true)]))
+    g_site += 1
+    return level
+
+private i64 layer_of(^Texture t, f32 z):
+    return #min(#max(floor_i(z + 0.5), i64(0)), t.layers - 1)
+
+private bool known(u32 tex):
+    return i64(tex) < #len(g_textures)
+
+[4]f32 sample(u32 tex, u32 samp, [2]f32 uv):
+    if !known(tex): return [0.0, 0.0, 0.0, 0.0]
+    ^Texture t = &g_textures[tex]
+    return filtered_at(&t.levels[implied(t, uv[0], uv[1])], 0, samp, uv[0], uv[1])
+
+[4]f32 sample_array(u32 tex, u32 samp, [3]f32 uv):
+    if !known(tex): return [0.0, 0.0, 0.0, 0.0]
+    ^Texture t = &g_textures[tex]
+    return filtered_at(&t.levels[implied(t, uv[0], uv[1])], layer_of(t, uv[2]), samp, uv[0], uv[1])
+
+// An explicit level: GL's nearest mip is `ceil(level + 0.5) - 1`.
+private i64 chosen(^Texture t, f32 level):
+    if !(level > 0.5): return 0
+    if level >= f32(#len(t.levels)): return #len(t.levels) - 1
+    return #min(i64(#ceil(level + 0.5)) - 1, #len(t.levels) - 1)
+
+[4]f32 sample_level(u32 tex, u32 samp, [2]f32 uv, f32 level):
+    if !known(tex): return [0.0, 0.0, 0.0, 0.0]
+    ^Texture t = &g_textures[tex]
+    return filtered_at(&t.levels[chosen(t, level)], 0, samp, uv[0], uv[1])
+
+[4]f32 sample_level_array(u32 tex, u32 samp, [3]f32 uv, f32 level):
+    if !known(tex): return [0.0, 0.0, 0.0, 0.0]
+    ^Texture t = &g_textures[tex]
+    return filtered_at(&t.levels[chosen(t, level)], layer_of(t, uv[2]), samp, uv[0], uv[1])
+
+[4]f32 sample_grad(u32 tex, u32 samp, [2]f32 uv, [2]f32 dx, [2]f32 dy):
+    if !known(tex): return [0.0, 0.0, 0.0, 0.0]
+    ^Texture t = &g_textures[tex]
+    return filtered_at(&t.levels[nearest_level(t, footprint(t, dx, dy))], 0, samp, uv[0], uv[1])
+
+[4]f32 sample_grad_array(u32 tex, u32 samp, [3]f32 uv, [2]f32 dx, [2]f32 dy):
+    if !known(tex): return [0.0, 0.0, 0.0, 0.0]
+    ^Texture t = &g_textures[tex]
+    return filtered_at(&t.levels[nearest_level(t, footprint(t, dx, dy))], layer_of(t, uv[2]), samp, uv[0], uv[1])
+
+// Where texel (x, y) of `layer` at `level` starts, or -1.
+private i64 texel_at(u32 tex, i64 x, i64 y, i64 layer, i64 level):
+    if !known(tex): return -1
+    ^Texture t = &g_textures[tex]
+    if level < 0 || level >= #len(t.levels) || layer < 0 || layer >= t.layers: return -1
+    ^Level l = &t.levels[level]
+    if x < 0 || y < 0 || x >= l.w || y >= l.h: return -1
+    return ((layer * l.h + y) * l.w + x) * 4
+
+private [4]u32 bytes_at(u32 tex, i64 x, i64 y, i64 layer, i64 level):
+    i64 at = texel_at(tex, x, y, layer, level)
+    if at < 0: return [0, 0, 0, 0]
+    ^Level l = &g_textures[tex].levels[level]
+    return [u32(l.px[at]), u32(l.px[at + 1]), u32(l.px[at + 2]), u32(l.px[at + 3])]
+
+private [4]f32 unit_of([4]u32 b):
+    return [f32(b[0]) / 255.0, f32(b[1]) / 255.0, f32(b[2]) / 255.0, f32(b[3]) / 255.0]
+
+[4]f32 texel(u32 tex, [2]i32 at, i32 level):
+    return unit_of(bytes_at(tex, i64(at[0]), i64(at[1]), 0, i64(level)))
+
+[4]f32 texel_array(u32 tex, [3]i32 at, i32 level):
+    return unit_of(bytes_at(tex, i64(at[0]), i64(at[1]), i64(at[2]), i64(level)))
+
+[4]i32 texel_i32(u32 tex, [2]i32 at, i32 level):
+    [4]u32 b = bytes_at(tex, i64(at[0]), i64(at[1]), 0, i64(level))
+    return [i32(b[0]), i32(b[1]), i32(b[2]), i32(b[3])]
+
+[4]u32 texel_u32(u32 tex, [2]i32 at, i32 level):
+    return bytes_at(tex, i64(at[0]), i64(at[1]), 0, i64(level))
+
+// A level past the last answers the size it would have.
+private i32 halved(i64 n, i32 level):
+    i64 by = 0 if level < 0 else #min(i64(level), i64(30))
+    return i32(#max(n >> by, i64(1)))
+
+[2]i32 texture_size(u32 tex, i32 level):
+    if !known(tex): return [0, 0]
+    ^Texture t = &g_textures[tex]
+    return [halved(t.levels[0].w, level), halved(t.levels[0].h, level)]
+
+[3]i32 texture_size_array(u32 tex, i32 level):
+    if !known(tex): return [0, 0, 0]
+    ^Texture t = &g_textures[tex]
+    return [halved(t.levels[0].w, level), halved(t.levels[0].h, level), i32(t.layers)]

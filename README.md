@@ -9,8 +9,8 @@ Dado is a programming language with dialects for systems programming, scripting 
 programming. The dialects share a single syntax tree and one compiler, and the compiler generates
 the glue between them. Systems code compiles to C11, which any C compiler can build into a native
 program or WebAssembly. Scripts compile to JavaScript and run in an embedded engine, under Node or
-in a browser. DadoGL, the graphics dialect, is designed but not built: the compiler recognises its
-files and refuses them with a message saying so.
+in a browser. DadoGL, the graphics dialect, is experimental: a build made with
+`--experimental-shader` compiles it to GLSL, WGSL or Metal.
 
 ## A first program
 
@@ -107,7 +107,7 @@ Every code has a longer explanation: `dado explain ERR0410`.
 |:-:|---|---|---|---|
 | <picture><source media="(prefers-color-scheme: dark)" srcset="graphics/dado-dark.svg"><img src="graphics/dado.svg" width="40" alt=""></picture> | Dado: systems | `.dado` | C11, then native code or WebAssembly | usable |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="graphics/dados-dark.svg"><img src="graphics/dados.svg" width="40" alt=""></picture> | DadoScript: scripting | `.dados` | JavaScript, run by an embedded engine, Node or a browser | usable |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="graphics/dadogl-dark.svg"><img src="graphics/dadogl.svg" width="40" alt=""></picture> | DadoGL: graphics | `.dadogl` | SPIR-V, then WGSL, GLSL, HLSL and MSL | designed, not built |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="graphics/dadogl-dark.svg"><img src="graphics/dadogl.svg" width="40" alt=""></picture> | DadoGL: graphics | `.dadogl` | GLSL, WGSL or Metal | experimental |
 
 The dialects meet at declarations. DadoScript code is written as classes, either in `.dados`
 files or in `class` blocks inside a Dado package. Dado code creates instances and calls their

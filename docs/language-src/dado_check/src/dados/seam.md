@@ -23,6 +23,24 @@
 //@ number and a message and not a Dado enum, so the script calls a `!T`
 //@ function that calls it and fails with the code's number.
 //@
+//@ **A script may call a generic function.** The types of the call's
+//@ arguments bind it, and the call crosses into that instance as into any
+//@ function: `int` binds `i64`, `float` `f64`, `string` a string, an array
+//@ and a map the same of what they hold, and a record Dado answered that
+//@ record. Where a binder is the element of a slice, as in `[]const $T`, and
+//@ the argument is a script's `string`, it binds `char16`: a generic text
+//@ function such as `strings.find` counts in the script's own positions,
+//@ those of `s.index_of` and `s[i]`, while a function that takes a plain
+//@ `[]const char8` counts in bytes. A binder no argument fixes (`ERR0504`),
+//@ an `any` argument (`ERR1201`), and a generic over a count, a default, a
+//@ pack, a trait or a function (`ERR1206`) are refused. A reload that asks
+//@ for an instance the running program does not have is refused naming it,
+//@ such as `mine.last$f64`.
+//@
+//@ A `ref` answered, a new string or array, is the script's once the function
+//@ returns: the glue copies it into the script and ends it, as `#delete`
+//@ would, so answer a block the program keeps as `#copy` of it.
+//@
 //@ The script passes its own values and the compiler converts them. A
 //@ script's `int` is Dado's, so it adapts to the width it meets as a Dado
 //@ `int` does: an int passed to a narrower integer wraps, as Dado's written

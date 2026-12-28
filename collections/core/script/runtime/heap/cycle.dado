@@ -1,0 +1,195 @@
+// Synchronous trial deletion (Bacon and Rajan) over candidate roots, with explicit stacks.
+//
+// Two generations by birth. An object is *young* if it was made in the current collection
+// interval or the one before. A minor collection, every TRIGGER allocations or TRIGGER_BYTES,
+// traces only young objects and treats an edge from an old one as external, so its work is
+// bounded by two intervals' allocations. A major one traces everything, after as much new
+// allocation as survived the last one. The collector runs on counts, never on time.
+//
+// **The seam for an incremental major** is `collect_now`'s three passes over `visited`:
+// marking works on `rc` itself, so it cannot be interrupted as written. To slice it, keep the
+// trial count in a side table, mark in slices with `retain` and `release` recording any object
+// they touch while gray, and finish with one atomic pass that rescues the recorded objects and
+// what they reach before anything is freed.
+//
+// The birth epoch wraps. An old object taken for young only widens what a minor traces, but one
+// that is listed must come out of the trace still listed, or a major would pass it by.
+@ownership(full)
+package heap
+
+@const i64 TRIGGER = 5000
+@const i64 TRIGGER_BYTES = 8388608
+@const i64 MAJOR_FLOOR = 200000
+
+private bool old(^Heap h, u32 gc):
+    return ((h^.epoch - (gc >> EPOCH_SHIFT)) & EPOCH_MASK) > 1
+
+void possible_root(^Heap h, u32 o):
+    ^Head hd = header(h, o)
+    if (hd^.gc & COLOR) != PURPLE:
+        hd^.gc = (hd^.gc & ~COLOR) | PURPLE
+        if (hd^.gc & BUFFERED) == 0:
+            hd^.gc = hd^.gc | BUFFERED
+            if old(h, hd^.gc):
+                push(&h^.elders, o)
+            else:
+                push(&h^.roots, o)
+
+// The budget is spent.
+private void maybe_collect(^Heap h):
+    if h^.collector_off || h^.collecting || h^.dropping:
+        return
+    if STRESS:
+        collect(h, (h^.stats.minors + h^.stats.majors) % 8 == 7)
+    else:
+        collect(h, h^.since_major >= h^.major_next)
+
+// Collects the young generation, or with `full` everything.
+void collect(^Heap h, bool full):
+    if h^.collecting || h^.dropping:
+        return
+    h^.collecting = true
+    i64 began = h^.clock() if h^.clock != nil else 0
+    i64 since = h^.stats.allocs - h^.last_allocs
+    h^.since_major += since if since > 0 else 1
+    collect_now(h, !full)
+    if full:
+        h^.stats.majors += 1
+        h^.since_major = 0
+        h^.major_next = h^.stats.live if h^.stats.live > MAJOR_FLOOR else MAJOR_FLOOR
+    else:
+        h^.stats.minors += 1
+    h^.last_allocs = h^.stats.allocs
+    h^.budget = 0 if STRESS else TRIGGER * WEIGHT
+    h^.epoch = (h^.epoch + 1) & EPOCH_MASK
+    h^.stamp = h^.epoch << EPOCH_SHIFT
+    if h^.clock != nil:
+        i64 took = h^.clock() - began
+        h^.stats.pause_ns += took
+        if took > h^.stats.longest_ns: h^.stats.longest_ns = took
+    h^.collecting = false
+
+private bool traced(^Heap h, u32 o, bool minor):
+    u32 gc = header(h, o)^.gc
+    if (gc & GREEN) != 0:
+        return false
+    return !(minor && old(h, gc))
+
+// Takes away the counts that come from inside what `root` reaches.
+private void mark_gray(^Heap h, u32 root, bool minor):
+    ^Head rh = header(h, root)
+    rh^.gc = (rh^.gc & ~COLOR) | GRAY
+    push(&h^.work, root)
+    for h^.work.n > 0:
+        u32 o = pop(&h^.work)
+        push(&h^.visited, o)
+        i64 mark = h^.kids.n
+        children(h, o)
+        for h^.kids.n > mark:
+            u32 c = pop(&h^.kids)
+            if traced(h, c, minor):
+                ^Head ch = header(h, c)
+                ch^.rc -= 1
+                if (ch^.gc & COLOR) != GRAY:
+                    ch^.gc = (ch^.gc & ~COLOR) | GRAY
+                    push(&h^.work, c)
+
+// Gives them back to what an object still held from outside reaches.
+private void scan_black(^Heap h, u32 root, bool minor):
+    ^Head rh = header(h, root)
+    rh^.gc = rh^.gc & ~COLOR
+    push(&h^.black, root)
+    for h^.black.n > 0:
+        u32 o = pop(&h^.black)
+        i64 mark = h^.kids.n
+        children(h, o)
+        for h^.kids.n > mark:
+            u32 c = pop(&h^.kids)
+            if traced(h, c, minor):
+                ^Head ch = header(h, c)
+                ch^.rc += 1
+                if (ch^.gc & COLOR) != BLACK:
+                    ch^.gc = ch^.gc & ~COLOR
+                    push(&h^.black, c)
+
+private void candidate(^Heap h, u32 s, bool minor):
+    ^Head hd = header(h, s)
+    u32 color = hd^.gc & COLOR
+    if minor && color == GRAY:
+        // Reached from an earlier root and still a root: a minor collection is not exact.
+        hd^.gc = hd^.gc & ~BUFFERED
+        push(&h^.kept, s)
+    else if color == PURPLE && hd^.rc > 0:
+        if minor && old(h, hd^.gc):
+            push(&h^.elders, s)
+        else:
+            hd^.gc = hd^.gc & ~BUFFERED
+            if minor:
+                push(&h^.kept, s)
+            mark_gray(h, s, minor)
+    else:
+        hd^.gc = hd^.gc & ~BUFFERED
+        if color == BLACK && hd^.rc == 0:
+            free_object(h, s)
+
+private void collect_now(^Heap h, bool minor):
+    for i in 0..<h^.roots.n:
+        candidate(h, h^.roots.a[i], minor)
+    h^.roots.n = 0
+    if !minor:
+        for i in 0..<h^.elders.n:
+            candidate(h, h^.elders.a[i], minor)
+        h^.elders.n = 0
+    // A visited object with a count left is held from outside; what stays gray is garbage.
+    for i in 0..<h^.visited.n:
+        u32 o = h^.visited.a[i]
+        ^Head hd = header(h, o)
+        if (hd^.gc & COLOR) == GRAY && hd^.rc > 0:
+            scan_black(h, o, minor)
+    // A surviving root is listed again. This comes before the garbage's outward references are
+    // released, since that can free an old object and with it the last hold on a listed one.
+    for i in 0..<h^.kept.n:
+        u32 s = h^.kept.a[i]
+        ^Head hd = header(h, s)
+        if (hd^.gc & COLOR) != GRAY && (hd^.gc & BUFFERED) == 0:
+            hd^.gc = (hd^.gc & ~COLOR) | PURPLE | BUFFERED
+            if old(h, hd^.gc):
+                push(&h^.elders, s)
+            else:
+                push(&h^.roots, s)
+    h^.kept.n = 0
+    // Edges out of the garbage. One that trial deletion did not subtract is released, once every
+    // header here has been read. In a minor, a survivor it did subtract may now be held by old
+    // objects alone, in a cycle with them, so it is listed as if released.
+    for i in 0..<h^.visited.n:
+        u32 o = h^.visited.a[i]
+        if (header(h, o)^.gc & COLOR) == GRAY:
+            i64 mark = h^.kids.n
+            children(h, o)
+            for h^.kids.n > mark:
+                u32 c = pop(&h^.kids)
+                if !traced(h, c, minor):
+                    push(&h^.black, c)
+                else if minor && (header(h, c)^.gc & COLOR) != GRAY:
+                    possible_root(h, c)
+    for i in 0..<h^.visited.n:
+        u32 o = h^.visited.a[i]
+        ^Head hd = header(h, o)
+        if (hd^.gc & COLOR) == GRAY:
+            dispose(h, o)
+            h^.stats.cycle_freed += 1
+            if (hd^.gc & BUFFERED) != 0:
+                hd^.gc = hd^.gc & ~COLOR
+            else:
+                free_object(h, o)
+        else if (hd^.gc & BUFFERED) != 0:
+            // Listed and yet traced: an old candidate that a wrapped epoch made look young.
+            hd^.gc = hd^.gc | PURPLE
+    h^.visited.n = 0
+    for h^.black.n > 0:
+        release(h, pop(&h^.black))
+
+// Every cycle there is, and the lists emptied of the dead.
+void collect_all(^Heap h):
+    collect(h, true)
+    collect(h, true)

@@ -915,6 +915,7 @@ Object.defineProperty(globalThis, "__dados_failure", { value: __dados_failure, c
 function any_kind_text(kind) {
     if (typeof kind === "string") return kind;
     if (kind[0] === "class") return kind[2];
+    if (kind[0] === "()") return kind[1];
     if (kind[0] === "[]") return "[]" + any_kind_text(kind[1]);
     return "{" + any_kind_text(kind[1]) + ": " + any_kind_text(kind[2]) + "}";
 }
@@ -959,6 +960,15 @@ function any_as(v, kind) {
         case "string": return typeof v === "string" ? v : undefined;
     }
     if (kind[0] === "class") return v instanceof kind[1] ? v : undefined;
+    if (kind[0] === "()") {
+        if (!Array.isArray(v) || v.length !== kind[2].length) return undefined;
+        for (let i = 0; i < v.length; i++) {
+            const e = any_as(v[i], kind[2][i]);
+            if (e === undefined) any_mismatch(v, kind, "slot " + i + " is " + any_shown(v[i]));
+            if (e !== v[i]) v[i] = e;
+        }
+        return promise(v, kind);
+    }
     if (kind[0] === "[]") {
         if (!Array.isArray(v)) return undefined;
         for (let i = 0; i < v.length; i++) {
@@ -966,7 +976,7 @@ function any_as(v, kind) {
             if (e === undefined) any_mismatch(v, kind, "element " + i + " is " + any_shown(v[i]));
             if (e !== v[i]) v[i] = e;
         }
-        return v;
+        return promise(v, kind);
     }
     if (!(v instanceof Map)) return undefined;
     for (const [k, e] of v) {
@@ -975,13 +985,171 @@ function any_as(v, kind) {
         if (w === undefined) any_mismatch(v, kind, "the value at " + any_shown(k) + " is " + any_shown(e));
         if (w !== e) v.set(k, w);
     }
+    return promise(v, kind);
+}
+
+// What typed code was promised of an array, a map or a tuple that has also been an
+// `any`: a list of kinds on the value itself, which only a write through an `any`
+// (`__dados_kept`) looks at.
+const PROMISE = Symbol("promise");
+export const __dados_promise = PROMISE;
+
+function constrains(kind) {
+    if (kind[0] === "()") return kind[2].some((k) => k !== "any");
+    return kind[kind.length - 1] !== "any";
+}
+
+function promise(v, kind) {
+    if (!constrains(kind)) return v;
+    const had = v[PROMISE];
+    if (had === undefined) Object.defineProperty(v, PROMISE, { value: [kind], configurable: true });
+    else if (!had.includes(kind) && !had.also?.includes(kind)) {
+        const text = any_kind_text(kind);
+        // The same promise in other words is kept aside, to be known again at once.
+        if (!had.some((k) => any_kind_text(k) === text)) had.push(kind);
+        else if ((had.also ??= []).length < 8) had.also.push(kind);
+    }
     return v;
+}
+
+// What a class's fields, and its methods' answers, are held as by typed code: one
+// table behind the same symbol on the prototype, built at first use as a class it
+// names may not exist yet. A call site asks the one symbol.
+export function __dados_class(cls, kinds) {
+    let made;
+    Object.defineProperty(cls.prototype, PROMISE, { value: () => made ??= new Map(kinds()), configurable: true });
+}
+
+// An array, a map or a tuple handed to an `any` out of a place typed as `want`.
+// Every read of a loop comes here: a kind seen before is known by identity.
+function carry(v, want) {
+    // An instance answers the symbol with its class's table, and needs nothing.
+    if (want === undefined || typeof want === "string" || want[0] === "class") return;
+    const had = v[PROMISE];
+    if (had !== undefined && (had[0] === want || had.includes(want) || had.also?.includes(want))) return;
+    if (!(want[0] === "{}" ? v instanceof Map : Array.isArray(v))) return;
+    promise(v, want);
+}
+
+function element_kind(kind, i) {
+    return kind[0] === "[]" ? kind[1] : kind[0] === "{}" ? kind[2] : kind[2][i];
+}
+
+// `v`, read at `i` of `c` or answered by its method `i`, through an `any`.
+export function __dados_out(c, i, v) {
+    if (v === null || typeof v !== "object" || c === null || typeof c !== "object") return v;
+    const kinds = c[PROMISE];
+    if (kinds === undefined) return v;
+    if (typeof kinds === "function") {
+        carry(v, kinds().get(i));
+    // Of the methods, these answer an element.
+    } else if (typeof i === "number" || i === "get" || i === "at" || i === "pop" || i === "shift") {
+        for (let k = 0; k < kinds.length; k++) carry(v, element_kind(kinds[k], i));
+    }
+    return v;
+}
+
+export function __dados_read(c, i) {
+    const v = c[i];
+    return v === null || typeof v !== "object" ? v : __dados_out(c, i, v);
+}
+
+// `v`, about to be stored in `c` (in slot `i` of a tuple) by code that holds `c`
+// as holding an `any`: checked against what typed code was promised.
+export function __dados_kept(c, i, v) {
+    const kinds = c === null || typeof c !== "object" ? undefined : c[PROMISE];
+    if (kinds === undefined) return v;
+    if (typeof kinds === "function") return field_kept(c, kinds, i, v);
+    for (let k = 0; k < kinds.length; k++) {
+        const kind = kinds[k], want = element_kind(kind, i);
+        if (want === undefined) continue;
+        const out = any_as(v, want);
+        if (out === undefined) {
+            const text = any_kind_text(want);
+            throw __dados_fault("a " + any_kind_text(kind) + " cannot hold " + any_shown(v) + ", which is not " + any_article(text) + text);
+        }
+        v = out;
+    }
+    return v;
+}
+
+// `v`, about to be stored in field `i` of what may be a class instance.
+function field_kept(c, fields, i, v) {
+    const want = fields().get(i);
+    // A method's name holds its answer's kind, which a store does not answer to.
+    if (want === undefined || typeof c[i] === "function") return v;
+    const out = any_as(v, want);
+    if (out === undefined) {
+        const text = any_kind_text(want);
+        throw __dados_fault(c.$name() + "." + i + " cannot hold " + any_shown(v) + ", which is not " + any_article(text) + text);
+    }
+    return out;
+}
+
+// The arguments of a call through an `any` of a method that stores them.
+export function __dados_kept_args(c, method, args) {
+    if (c === null || typeof c !== "object" || !Array.isArray(c[PROMISE])) return args;
+    let from = 0, to = args.length;
+    if (method === "splice") from = 2;
+    else if (method === "fill") to = Math.min(to, 1);
+    else if (method === "set") {
+        if (!(c instanceof Map)) return args;
+        from = 1;
+    }
+    for (let i = from; i < to; i++) args[i] = __dados_kept(c, i, args[i]);
+    return args;
 }
 
 export function __dados_from_any(v, kind) {
     const out = any_as(v, kind);
     if (out === undefined) any_mismatch(v, kind);
     return out;
+}
+
+// A record is the list of its slots. One an `any` can reach has a prototype naming them,
+// one per list of names, which `slice` hands on; printing and `JSON` see the list alone.
+const records = new Map();
+
+function record_proto(names) {
+    const proto = Object.create(Array.prototype);
+    function make(n) {
+        return Object.setPrototypeOf(new Array(n), proto);
+    }
+    Object.defineProperty(proto, "constructor", { value: { [Symbol.species]: make }, configurable: true });
+    names.split(",").forEach((name, i) => {
+        // `slice` is how a record is copied.
+        if (name === "length" || name === "constructor" || name === "slice") return;
+        Object.defineProperty(proto, name, {
+            configurable: true,
+            get() { return __dados_read(this, i); },
+            set(v) { this[i] = __dados_kept(this, i, v); },
+        });
+    });
+    return proto;
+}
+
+export function __dados_rec(a, names) {
+    let proto = records.get(names);
+    if (proto === undefined) records.set(names, proto = record_proto(names));
+    return Object.setPrototypeOf(a, proto);
+}
+
+// `v` going into an `any`: every record it holds is given its names. `shape` is
+// ["()", names, [shape, ...]], ["[]", shape] or ["{}", shape], each then with its
+// promise, or 0 where there is nothing to do.
+export function __dados_box(v, shape) {
+    if (shape === 0) return v;
+    if (shape[0] === "[]") {
+        if (shape[1] !== 0) for (const e of v) __dados_box(e, shape[1]);
+    } else if (shape[0] === "{}") {
+        if (shape[1] !== 0) for (const e of v.values()) __dados_box(e, shape[1]);
+    } else {
+        for (let i = 0; i < v.length; i++) __dados_box(v[i], shape[2][i]);
+        if (shape[1] !== "") __dados_rec(v, shape[1]);
+    }
+    // `shape[3]`: what the value's type promises of it.
+    if (shape[3] !== undefined) promise(v, shape[3]);
+    return v;
 }
 
 // The slot names of the instance an `any` holds, for `for name, value in

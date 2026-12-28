@@ -1,5 +1,5 @@
-<!-- dadoc 1.0.0-rc.4 -->
-<!-- commit fa29e0260488 -->
+<!-- dadoc 1.0.0-rc.12 -->
+<!-- self-hosted (tools/dadoc) -->
 # core:linalg
 
 core:linalg — vector and matrix maths, written once, over generics.
@@ -65,7 +65,7 @@ function, because a tag is not in the C.
 
 ## Declarations
 
-58 declarations, 58 public.
+70 declarations, 70 public.
 
 * `$T dot([$N]T a, [N]T b) where T is scalar` — The dot product: the sum of the products of corresponding slots.
 * `[3]$T cross([3]T a, [3]T b) where T is scalar` — The cross product, which is **three-dimensional and nothing else** — GLSL's…
@@ -82,6 +82,18 @@ function, because a tag is not in the C.
 * `[$N]$T clamp([N]T v, [N]T lo, [N]T hi) where T is scalar` — Each slot of `v` clamped into `[lo, hi]` slot-wise — GLSL `clamp`. The bounds…
 * `[$N]$T abs([N]T v) where T is scalar` — The componentwise absolute value — GLSL `abs`.
 * `[$N]$T sign([N]T v) where T is scalar` — The componentwise sign, −1 / 0 / +1 — GLSL `sign`.
+* `[$N]$T step([N]T edge, [N]T x) where T is float` — `math.step` slot by slot: GLSL `step`.
+* `[$N]$T fract([N]T v) where T is float` — `math.fract` slot by slot: GLSL `fract`.
+* `[$N]$T mod([N]T x, [N]T y) where T is float` — `math.mod` slot by slot: GLSL `mod`.
+* `[$N]$T mix([N]T a, [N]T b, [N]T t) where T is float` — `lerp` with its own `t` for each slot: GLSL `mix` with a vector `t`.
+* `[$N]bool less([N]$T a, [N]T b) where T is scalar` — Which slots of `a` are below the same slot of `b`.
+* `[$N]bool less_equal([N]$T a, [N]T b) where T is scalar` — Which slots of `a` are at or below the same slot of `b`.
+* `[$N]bool greater([N]$T a, [N]T b) where T is scalar` — Which slots of `a` are above the same slot of `b`.
+* `[$N]bool greater_equal([N]$T a, [N]T b) where T is scalar` — Which slots of `a` are at or above the same slot of `b`.
+* `[$N]bool equal([N]$T a, [N]T b) where T is scalar` — Which slots of `a` are equal to the same slot of `b`.
+* `[$N]bool not_equal([N]$T a, [N]T b) where T is scalar` — Which slots of `a` are different from the same slot of `b`.
+* `bool any([$N]bool v)` — True when some slot is.
+* `bool all([$N]bool v)` — True when every slot is.
 * `[$N]$T normalize([N]T v) where T is float` — The unit vector in `v`'s direction, and the zero vector for a zero `v`.
 * `[$N]$T clamp_length([N]T v, T limit) where T is float` — `v` scaled to a length of at most `limit`.
 * `[$N]$T lerp([N]T a, [N]T b, T t) where T is float` — The linear interpolation from `a` to `b` at `t` — GLSL calls it `mix`.

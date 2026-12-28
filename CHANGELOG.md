@@ -10,6 +10,186 @@ is under **Breaking** (a removal is under **Removed**, and breaks a program that
 the old name or signature, the new one, and what to write instead. Diagnostic codes are the
 ones `dado explain` describes.
 
+## 1.0.0-rc.12.1 (2026-12-28)
+
+A point release: bug fixes, fewer false ownership alarms, and three experiments that are off unless asked for. This is the short version; the entries below say more.
+
+**Wrong results with no error, fixed**
+
+- Two packages with the same name shared their types, so one could take the other's field order.
+- `(i, a[i]) = (…)` could write outside the array. `m[k] = f()` and `xs[i] = f()` could write to freed memory when the call grew or replaced `m` or `xs`.
+- A release build could read a stale value through a pointer cast to another type.
+- `volatile` was dropped, and `x in y` evaluated `y` first.
+- Scripts: arguments read after a later one had run; two large negative ints compared backwards; an `int` that came to hold text through an `any`; `distinct` enums passed to Dado as 0; enums never given a value; a record in an `any` without its field names; a callback's write to a lent list lost.
+
+**Correct code that was refused or crashed the compiler, fixed**
+
+- `ERR0803` after freeing the only field of a `#new` struct, then the struct.
+- Aborts of `dadoc`: on some invalid programs, on a record that holds a list of its own type, on one file of a package that needs the others.
+- C that did not compile: for many values crossing between Dado and scripts, long package-level texts, `in` over a slice with `clang`.
+- A script can call generic Dado functions; such a call compiled and never ran.
+- `#script_stop` and `#script_pause` reach a script loop that was lowered to C, and endless recursion in one is an error, not a crash.
+
+**False ownership alarms gone**
+
+- A closer that calls another closer, frees one field, frees a package variable, frees everything before it fails, or starts with a `nil` check; a method called after `destroy`.
+- Memory fresh from `#new`, `#make` or a zeroed local counted as owning something.
+- An index loop that closes every element; `#delete(e.xs)` then `#delete(e)` on a `ref T` parameter; `if xs == nil && more:`; a new block stored in a handle.
+- Scratch memory that passes through a struct's field, and numbers copied out of an arena.
+- What is clean at `full` is clean at `check`.
+- **Still reported:** removing an element by shifting the rest down (swap it to the end instead, as `docs/language.md` shows), lending an arena for change while a block from it is in use, and literal text read back out of an arena.
+
+**Faster**
+
+- Indexing a `const` array no longer copies the whole array.
+- Lists and strings cross between Dado and scripts at their old cost, a regression since rc.10.
+- Maps with text keys, and `==` between slices of numbers or text.
+
+**Messages and tools**
+
+- Findings name the file by a path that can be opened, fields by their names, and only the fields a closer misses. Their help is code that compiles.
+- `--leaks` makes `dado test` and `dado run` fail on memory that was never freed.
+- `dado warnings --tests` says when the test files were not checked.
+
+**Check these when you upgrade**
+
+- Writing to a constant is an error (`ERR0606`).
+- `n ++ 1.0` takes `n`'s slot type, so `auto` may get another type than before.
+- A wrong type written through an `any` into a typed list or an object's field is a script error where it is written. Objects and typed lists reached through an `any` are slower for it; plain ones are not.
+- A Dado function that answers a script a list it also keeps must answer `#copy` of it.
+- Maps with text keys walk in another order. No order was ever promised.
+
+The Windows build of this release was not tested on Windows.
+
+### Added
+
+- **A script calls a generic Dado function** (`strings.contains`, `trim`, `find`, `split`, or your own over `[]$T`): the argument types pick the instance, natively and on the web. Text bound as characters is counted in the script's positions. In rc.12 such a call compiled, and the function never ran.
+- **Tests for a script's 29 math globals** (`tests/cases/script_math`), native and on the web. No behaviour changes.
+- **Several axes can be assigned**: `c.rgb = v`, `p.xy += d`, `c.rgb *= 2.0`, `try c.zx = f()`, wherever one axis can be: a local, a record's slot, an array or `#soa` element, through a pointer. The place and its index first, then the whole right side, then one store per axis in the order written: `c.xy = c.yx` swaps, and a failed assignment changes nothing. An axis is named once, a slot that owns what it holds (a `ref`, a map) is assigned on its own, and `&c.xy` stays refused. DadoScript writes several axes where it reads them.
+- **`core:math`: `f32` forms, `step`, `fract` and `mod`.** `radians_f32`, `degrees_f32`, `root_f32`, `sine_f32`, `cosine_f32`, `tangent_f32`, `arcsine_f32`, `arccosine_f32`, `arctangent_f32`, `angle_f32`, `raised_f32`, `e_to_f32`, `two_to_f32`, `ln_f32` and `log_2_f32` and `abs_f32` take and answer `f32`: the `f64` function rounded once. `step`, `fract` and `mod` are generic over `float`.
+- **`core:linalg`: per-slot functions and comparisons.** `step`, `fract`, `mod`, `mix` (a `t` per slot), `less`, `less_equal`, `greater`, `greater_equal`, `equal`, `not_equal` (each a `[N]bool`), `any` and `all`.
+
+### Changed
+
+- **`--pass=bounds.remove=on` leaves out each bounds check the compiler proves cannot fail**, native and web; off unless asked for. `for i in 0..<#len(xs): total += xs[i]` then indexes without a check. A check that can fail stays as it was, with the same message, position and stack trace. `dadoc --bounds-audit=<file>` keeps every check and lists each one with whether it was proved. See `docs/optimizer.md`.
+- **A map hashes a text key, or any slice of bools, integers or chars in its key, 8 bytes at a time** instead of element by element. Under one `DADO_HASH_SEED` such a map walks in a different order than before; no order was ever promised.
+- **`==` between slices of bools, integers or chars compares the bytes at once** (`memcmp`), strings included. Web and `#NONE` builds compare element by element, as before.
+- **A `ref []T` that a Dado function answers to a script is freed once the script has its copy**, as an answered `ref []char8` always was; it was never freed. A function that answers a list it also keeps must answer `#copy` of it.
+- **`dado agent` prints a shorter primer, and `dado agent <topic>` a lesson**: memory, ownership, views, tuples, strings, failure, packages, C, scripts, the web, the driver and DadoGL. It replaces the old guide.
+- **`(c.xy, n) = …` is refused**, with `ERR0606`. It compiled and stored nothing into `c`.
+- **Writing to a constant is refused** (`ERR0606`): `K[0] = 9` for a local `const`, and `GP.x = 1`, `GA[2] += 4` or `#copy(GA, …)` for a package one. A local constant was changed; a write to a package one changed a copy and was lost. Reading a constant, its address and a window of it are as they were.
+
+### Fixed
+
+- **Comparing two negative ints in a script** answered backwards when one was past 2^53 in magnitude and the other not: `-9214364837600034810 >= -9007199254732824` was true. A fault in QuickJS-ng 0.17.0 (`js_bigint_float64_cmp`), patch 0009 of the engine's series.
+- **The test `channel_full_stale_tail` no longer runs past its time limit on a busy machine**: its consumer yields when it finds its channel empty, and the run stops after 3 seconds, or sooner at its message count. The channel was not at fault and is unchanged.
+- **A script may call functions of one name from two packages** (`strings.count` and your own `count`): the module imported the name twice and did not load.
+- **A script's arguments are no longer read after a later one has run**, in a method that also calls Dado functions: `println(f(v, bump()))` printed the new `v`, not the old, when two later lines called other Dado functions.
+- **A script evaluates left to right when a later operand calls.** An earlier field, global or captured local was read after the call had changed it: in arguments with two calls, conditional and `&&` operands, literals, tuples, emits, constructors, receivers, bases and indexes. A store whose object, container or index the value's call changes now lands where it pointed before, and named arguments are read in the order written, not the parameters'.
+- **A script's `print` and `println` make their text after every argument has run**, as Dado does, on short and long lines alike: with `xs = [1, 2, 3]`, `println(xs, xs.pop())` shows `[1, 2]` and then `3`. Numbers, text and records print as they were at their turn; instances, arrays and maps as they are when it prints, also inside a record. `string(xs) + string(xs.pop())` converts each at its turn.
+- **A map keyed by a `distinct` float finds its keys at once.** The key was hashed as a whole number, so every value between 0 and 1 shared one hash and the map was searched one entry at a time, and negative keys were undefined in C. A float is hashed by its bits, `0.0` and `-0.0` alike. A NaN key equals nothing, as before.
+- **A number literal beside `++` takes the slot type of the other side**, as beside `+`: over `[3]f32 n`, `n ++ 1.0`, `n ++ 1` and `0.0 ++ n` are `[4]f32`; the literal stayed `f64` or `i32`. **This can change what a program means without a word: `auto q = n ++ 1.0` now has another type.** To keep the old one, write the literal's type: `n ++ f64(1.0)`, `n ++ i32(1)`. **A literal that does not fit the slots is now refused, where it used to make a mixed tuple**, as beside `+`: `1.5` beside `i32` slots (`ERR0504`), `300` beside `u8` (`LNT0505`; `--lenient` wraps it to `44`), `1e40` beside `f32` (`ERR0539`). Its type keeps the old meaning here too: `n ++ f64(1.5)`, `n ++ i32(300)`, `n ++ f64(1e40)`. Named constants, expressions, slots of several types and `[1, 2, 3] ++ 4` are unchanged.
+- **A type built from one function by position compiles**: `Table(add_k)`, where `Table` holds one function, and `Op(f)` over a function type or a `distinct` one. The compiler aborted with "index out of bounds"; `Table(f: add_k)` always worked.
+- **A call that answers nothing, written where a value goes, is an `ERR0504` that names it**: `fmt.println(quiet())`, an argument of a generic function, `[quiet()]`, and in a script `println(quiet())` and `string(quiet())`. The compiler aborted with "index out of bounds".
+- **`!` takes a `const bool`**: `!xs[0]` over a `[]const bool` was `ERR0607`.
+- **A type whose one slot is an array or a tuple is built by name**: `R(v: xs)` was `ERR0602`; `R(xs)` always worked.
+- **No false `ERR0803` after a call that puts a new block in its `ref` parameter and frees that one**: the caller's own block is untouched. A callee that frees what it was handed first, or hands it back, is still reported.
+- **`clip.difference` with one ring answers that ring, and with none answers nothing.** It returned without writing `out`, so an answer from before was read as this one's.
+- **`#FOO(1)`, an upper-case `#` name the compiler does not have, written as a call, is `ERR0417`**; it was an internal compiler error. A name that is a value (`#ARCH(1)`) says so.
+- **Two failures no longer called a compiler bug**: `dado test` names a C header that is not found, as `dado build` did, and both say when a function calls itself on every path.
+- **`dadoc -o prog` links a program of any number of units**: past 255 words the link command goes through a response file. It said "cannot run gcc".
+- **A program whose only crossing of its kind is a map or a union builds.** A script passing a map to a Dado function, with no slice, tuple or union crossing beside it, emitted C the C compiler refused, and so did a union crossing with no slice, tuple or map: the glue called `core:script` helpers that had not been linked.
+- **A program whose only enum crossing is an answer builds.** A Dado function answering an enum to a script, with no enum argument beside it, emitted C the C compiler refused, for the same reason.
+- **A script's callback that is handed a float or a bool builds** when nothing else in the program links `core:script`'s functions for them.
+- **A slice of `f64` or `f32` handed to a Dado function builds** when no map crosses beside it.
+- **Wide text inside a container handed to a script builds**: a slice or array of `[]const char16`, `[]const char32` or `cstring` given to a script's method or constructor, a tuple holding them or a map of them, where no other wide string crosses.
+- **`#script_stop` and `#script_pause` reach a script method that the compiler lowered to C.** A method over only `int`, `float` and `bool` whose loop or recursion did not end could not be stopped or paused: the stop waited for ever. A loop costs what it did; a method that calls itself runs slower than in rc.12, and still well ahead of the engine.
+- **Endless recursion in a script raises `Maximum call stack size exceeded`** in those methods too, one calling itself or several calling each other. It ended the program with a segmentation fault.
+- **A script program's C has no unused functions** for `clang` or `zig cc` to warn of under `-Wall`.
+- **`dadoc --help` says that `--release` does not choose the C compiler's optimisation**: `dadoc -o prog` makes its program at `-O0`; `dado build --release` is the optimised build.
+- **A release build reads what was written through a pointer cast to another type.** `dado` passes the C compiler `-fno-strict-aliasing`: without it `--release` could answer a value from before the write, where a dev build answered the new one. If you compile `dadoc`'s C yourself above `-O1`, pass it too. No cost was measured.
+- **A script's function that Dado calls can take UTF-16 and UTF-32 text**, a kept `(function, data)` pair's too; and one that answers a `bool` is read as answering one, where the call failed with "takes an int, and was given a bool".
+- **A script's answer may hold tuples, maps and runs inside**: a slice of tuples, `{string: []int}`, `{string: (int, string)}`. The C did not compile.
+- **A Dado function connected to a script's signal can take a slice, a tuple or a map** when no script calls it directly. The C did not compile.
+- **A record that holds a run or a map of its own type can be printed, keyed and compared**: `type P: (i32 hp, []P near)`. `dadoc` ran out of stack. Such a type is refused by name where a script would hand it over.
+- **A package-level text longer than 4,095 bytes builds**, as one inside a function did.
+- **A range in a `case`, or anywhere else a value goes, is `ERR0607`**: `case 1..<4:` was an internal compiler error. So was a `#` name written with arguments it does not take, `#is_pointer(i32)`: now `ERR0417` or `ERR0601`.
+- **No false `ERR0803` when a struct's only field is freed and then the struct**: `#delete(o^.xs)`, `#delete(o)`. It was refused at every ownership level, `off` included; a second field made it pass.
+- **No false `LNT0831` for arena memory moved out of a struct by a call**: under `using runtime.enter_temp()` or an arena's allocator, `strings.finish(&b)`, a JSON writer's `finish`, or a function of your own that takes a block out from behind its `^` parameter answers a block of the arena's, which nobody has to free.
+- **Two packages with the same name no longer share their types.** With `package shape` in two folders, each declaring a `Line`, one took the other's field order: wrong values and no error, or a message listing the other package's fields. The same held for their traits, unions, enums and script classes.
+- **An unclosed bracket is one error**, `ERR0104`: no parse errors follow from it, and an error at the end of a file is no longer shown at the start of the next one.
+- **No false `WRN0803` when a handle with one copy is given a new block**: after `ref []i32 was = cur`, `cur = #make(...)` leaves `was` its block; and a handle declared inside a loop is a new one on each pass.
+- **Text in a union that a script answers stays valid**: `union U: (i64, []const char8)` answered by a script's method gave Dado a view of text that had already been released. The member is now a copy on the allocator in force where the call is made.
+- **`(a, b) = f()` over a call whose type was refused is an ordinary error**: `dado check` stopped with "index out of bounds" on some invalid programs.
+- **A `#soa` value prints its elements**, as the array it lays out does; it printed `[]`.
+- **Indexing or walking a `const` array reads its one static copy**; each use built the whole array on the stack first. A million lookups in a table of 512 strings went from 112 ms to 2 ms with gcc, by the reporters' measure of the same form.
+- **In a script, an enum never given a value is its first member everywhere**: in a record, in a tuple or an array, in what `resize` adds and in a class field. It was the number 0, or `undefined`, and compared unequal to the first member.
+- **An enum inside a script's answer arrives as the enum**: `[]Colour`, `{string: Colour}`, a tuple holding one. It was typed `i64` and failed when it ran.
+- **`dado warnings --tests` says when the `@test` files were not checked**, which is while the package itself has findings.
+- **`--leaks` on `dado test` and `dado run`**: a test, or a program, that ends with memory it never freed fails, and says where the memory was made. Off unless asked for: without it a leak passes, as before.
+- **A diagnostic names its file from the directory `dado` was run in**: `lib/a/a.dado:5:20`, which can be opened, where it said `a/a.dado`. A file outside that directory is named as before.
+- **What is clean at `--ownership=full` is clean at `check`**, and at `--lint-leaks`: `LNT0831` there is kept only where the full analysis finds something in the same function too. A server clean at `full` had 186 findings at `check`. Its message names the field that owns the block, never a struct that `#delete` does not take.
+- **A script's text answer can be taken as a `cstring`**: `cstring x = s.name()` trapped at run time.
+- **An ownership finding's help is code that compiles**: it frees a struct by its `destroy()` or field by field, names nothing that has no name, and never walks a single value.
+- **A `--sanitize=thread` program that builds and cannot run is reported with its own error**, not as a missing runtime.
+- **A type that reaches only itself is refused without hanging the compiler**: `type A: ^A` followed by a use of one, or `distinct type D: D`.
+- **A slice or array a script passes to Dado is no longer written back unless Dado changed it** (a regression since rc.10): every call copied every element back, 40 times the cost for a read-only 1,024-element slice on the web, and raised on a frozen array the callee only read. A `[]const T` parameter is never written back. Scalar runs are also read in one step again, natively and on the web.
+- **A `[]T` that no function it reaches can write costs no more than a `[]const T`**: where the compiler proves it, the elements are neither summed nor copied back. Anything it cannot follow counts as a write.
+- **A long string crosses at the old cost natively** (a regression since rc.10): a 1 KiB argument took 1.6 µs where it had taken 24 ns, each byte decoded to look for a lone surrogate. ASCII text on its way to a script is no longer decoded either.
+- **A closing function is judged field by field.** `destroy` may call another closer of the same struct, a helper may free one field or a package variable before it is stored again, a function that fails may have freed everything first, a method that only reads may follow `destroy`, and a closer may begin with `if f == nil: return`. Each was a false `LNT0831`, `LNT0836` or `LNT0837`. A closer that misses a field is reported for that field alone: "`destroy()` does not free `c`".
+- **No false `LNT0838` for a number copied out of an arena's memory**, or for an answer that has no place for a view.
+- **`in` over a slice compiles with `clang`**, which refused the doubled parentheses under `-Werror`.
+- **On the web, Dado's call of a script's package function is its own wasm import again**, for a function that reads no VM's state: it went through the engine, about three times the cost.
+- **`dadoc` given one file of a package that needs the others reports its errors**; it stopped with "index out of bounds" in the ownership analysis.
+- **A script's callback, or a channel handler, that writes a lent array raises** as a method does: the write was dropped without a word, and the callback did not see what Dado had written.
+- **A trait written as an unnamed member of a type is refused by name**, with the `using` to write; `dadoc` aborted.
+- **`dado` rebuilds its own driver at most once per command**, and names a file the checkout is missing. With `ZIG_PIN` gone it rebuilt and restarted itself without end.
+- **A script that passes a `distinct` enum to Dado passes its member.** Every member arrived as 0, and a list of them copied back was zeroed.
+- **A list a script lends of wide text (`[]const char16`, `[]const char32`, `cstring`), or of anything holding it, is written back only where Dado changed it**: a frozen one Dado only read raised.
+- **A record in an `any` keeps its field names in a script**: `any a = p` then `a.name` answers the field, where it was `undefined`; and a record that a Dado function answers is read by its field names, `r.name`, where that was refused. Printing one is as before.
+- **A script's `min`, `max`, `pow` and `fma` give one answer, whether or not their arguments are constants**: JavaScript's, as the program runs. `dadoc` worked constants out by C's rules, so `max(-0.0, 0.0)` or a NaN could answer differently in one program. `fma(a, b, c)` in a script is `a * b + c`. Dado's own math is unchanged.
+- **Memory that holds nothing yet is not taken for an owner.** After `#new`, `#make` or a zeroed local, the first store into a field or an element overwrites nothing, a value whose every owner is empty can be copied twice, `#delete(e.xs)` then `#delete(e)` works on a `ref T` parameter, and `if xs == nil && more:` knows that `xs` is nil. Each was a false `LNT0832`, `LNT0836` or `LNT0837`.
+- **An `int` in a script never holds text**: when a `[]int` has also been an `any` or a `[]any`, a write of another type through that name is a script error, at the write. It succeeded, and the `int` read later held the text. The same for maps and records.
+- **`for i in 0..<#len(xs): #delete(xs[i].name)` closes every element, as `for &e in xs` does**, so `#delete(xs)` after it is no longer `LNT0837` at `full`.
+- **A tuple, an array or a function type that holds `^A` can be assigned, passed and returned as the same one holding `^B`**, where `A` and `B` have one layout. The check accepted it and the C compiler refused it.
+- **A value written through an `any` into an instance's field, or into a list inside it, is checked against the field's type**, as typed lists and maps already were: `any a = holder`, then `a.count = "text"`. What is read out of one through an `any` keeps its type too, and `a[next()] = 7` calls `next` once. An access to a plain object through an `any` costs what it did or less; one to an instance or a typed list costs more.
+- **Two half-written lines aborted the compiler** and are diagnostics now: a type's name assigned to through a package (`strings.Builder = 3`, as `pkg.Type name = value` reads with its name deleted), and a built-in's call missing its `(` (`#maxn[0], 0.0)`).
+- **Two false alarms at `full` are gone**: calling a script through its handle, where its class has a map or a list with a value, is no longer `LNT0832`, and a list of texts made in one arena is no longer `LNT0838` at the arena's own declaration.
+- **A group assignment writes the places it named**: `(i, a[i]) = (100000, 5.0)` stored through the new `i`, outside the array and unchecked. Every pointer, index and window on the way to a place is now taken before anything is stored. A plain `m[k] = f()` or `xs[i] = f()` whose call grows the map or replaces the list looks the place up again, and no longer writes to the old block.
+- **`x in y` evaluates `x` before `y`**, as every other operator does, in Dado and in scripts: `v in more(&room)` read `v` after the call.
+- **`volatile` reaches the C.** `volatile i32 x` and `^volatile i32` compiled to plain variables and pointers, so a release build could drop or merge the reads and writes. Every access to a volatile place is now volatile, the optimizer leaves it alone, and an index or divisor that is volatile is read once.
+- **An enum, or a `distinct` one, in a tuple, a list, a map or an array crosses to a script and back.** A method that took `(Suit s, int n)` ran and then failed with "takes an int, and was given a string", and what a script wrote into a lent map of enums was lost.
+- **A struct with one field, a script's handle, compiles**: `type Holder:` with only `A a` gave C that did not build.
+
+### Experimental: compiled DadoScript
+
+- **Experimental: DadoScript compiled to C, off by default.** `--engine=compiled` on `dadoc`, or `DADO_ENGINE=compiled` for `dado build`, `run` and `test`, builds a program's scripts into it with no QuickJS. A program that uses something not compiled yet runs on QuickJS as before, with one line saying what and where. With the switch unset nothing changes. See [`docs/compiled-scripts.md`](docs/compiled-scripts.md).
+
+### Experimental: DadoGL
+
+Off unless `--experimental-shader` is given, and may change or be removed in any release. The guide is `docs/dadogl.md`.
+
+- **Breaking: `core:shader`, for hand-written implementers of `Shader`.** The trait has a new method, `[]Bundle bundles(self)`: add it, answering an empty slice if there is nothing to list. `VertexAttribute` has a fifth member, `name`: add it to every hand-written value. New in the package: `UniformType`, `Uniform`, `Block`, `Texture`, `Kernel`, `Bundle`, `Embedded` and `bundle(shader, profile)`.
+- **DadoGL shaders in a program's build.** `dado build`, `run`, `test` and `check`, and `dadoc`, take `--experimental-shader[=<profiles>]`. With it, `#shader_load(Lit)` and `#shader_load(pkg.Lit)` compile `Lit.dadogl` for each profile (`essl300`, `glsl330`, `glsl410`, `glsl430`, `wgsl`, `msl`; by default `essl300` on the web, `glsl410` on macOS and `glsl330` elsewhere) and answer a `shader.Shader` holding one `shader.Bundle` a profile: each stage's text, its uniforms by GL name and offset, textures and vertex attributes. A `#shader_load` in a `when` arm the build does not take compiles nothing. A feature a profile lacks stops the build, naming the file and line. A `shaders.log` beside the built C lists shaders, profiles and refusals, holds no source text and is never sent. Without the flag `#shader_load` is refused, and the message names the flag. A program that must build both ways declares `@const bool DADOGL_ON = false`, which a build with the flag reads as `true`, and puts its shader code under `when DADOGL_ON:`. May change or be removed in any release.
+- **DadoGL uniforms.** A uniform may be a bare scalar, vector, matrix or array (`[10]Light lights`). In GL text a scalar, vector, matrix or `vec4` array keeps its own type and name; a struct or any other array is one `vec4` array (`ivec4` when it holds whole numbers or a mix, every bit kept, since sokol_gfx has no unsigned uniform) set with one call, and `shader.Block.packed` says which. It is read where the shader reads it, never copied whole: a vector never straddles two `vec4`s and a struct starts on one, `f32` and `[2]f32` arrays stay tight. `shader.lay(bundle, slot, from, to)` lays the host's bytes so (the adapters do; a renderer of its own calls it, or follows the reflection's `copies`). So a GL profile takes layouts WGSL and MSL refuse, such as `[3]f32` members. An adapter given no bundle says so and returns.
+- **Checked uniform names.** For a shader `Lit` a program loads, `Lit.lights` names a uniform or texture as a value (`shader.Name(V)`, `shader.TextureName`; `V` is the type a host hands over: a uniform's own, `[]const T` for a buffer the shader reads, `[]T` for one it may write, so a constant passed there is an error), and the adapters' `set(h, Lit.lights, value)` takes only a value of its type (`set_vec` also takes floats written in place, `[1.0, 2.0, 3.0]`): a wrong name or type is an error at that line, said in the shader's words. Names come from the shader's checked types, so array lengths may be constants and types may be imported; a struct must be declared in a `.dado` file, and a uniform without a name says why where it is asked for. A name of another shader, or a name the bundle does not have, sets nothing and says so once. A name the shader lacks is refused in its words; an axis letter (`Lit.x`) is no way into the names. What an adapter cannot carry (such as a `[3,3]f32` uniform) stops `load` with a message naming it.
+- **`core:math` in DadoGL.** The `_f32` forms, `down`, `up`, `toward_zero`, `fract` and `mod` work in a shader as the device's own functions; trigonometry, powers and logarithms are accurate to the device's bound, not to the CPU's last bit. In GL text `#pow` and `#atan2` now answer as the CPU does for a base at or below 0 and for two zeros, which GLSL leaves undefined. `#clz` and `#ctz` work, a written number converts to another type as a computed one does, and a local of a type a shader has no form for (a pointer, a string) is an error at its line, not a compiler abort.
+- **`raylib_shader` inside `begin` and `end`.** A `set`, `texture`, `set_table` or `update` that changes a value first draws what raylib has collected, so earlier draws keep the earlier value; an unchanged value draws nothing early. `raylib_shader.flushes()` counts them. raylib also draws its batch by itself every 8,192 rectangles: the shader keeps its textures and tables through that, and a texture or table given again afterwards, even the same one, leaves each draw reading its own, so no draw need be split for it.
+- **`raylib_shader.set` skips a value the shader already holds,** byte for byte, and uploads no table twice. Uniforms raylib writes itself (`mvp`, `colDiffuse` and the like) are always sent, as is everything once `raw` has handed the shader out.
+- **`[]const T` tables in DadoGL's graphics stages.** `vertex` and `fragment` read `[]const T` as compute kernels do: a storage buffer on `glsl430`, `wgsl` and `msl`, and on `glsl330`, `glsl410` and `essl300` an integer texture holding the same bytes, one `shader.Table` in the bundle's new member `tables`. Either adapter's `table(items)` makes a `Table(T)` once; `set_table(h, Lit.items, t)` gives it to any number of shaders (with `sokol_shader`, `bind_tables` then puts it in place), `update(t, items)` changes it for all of them, to any length, and `free_table(t)` frees it, which `--ownership=full` asks for once; at most 32 MiB. `sokol_shader.load` stops, naming the pool's size, where sokol_gfx has no shader left. raylib binds 4 textures and tables together beside `texture0`; in a `glsl430` shader without a kernel a table's buffer starts with its `u32` element count and the elements follow at byte 16 (reflection: `data_offset`). Once running, neither adapter allocates.
+- **A `.dadogl` file uses other files' functions and globals as its own.** A library (a file with no stage function) may declare uniforms, tables, textures, samplers and buffers, and a shader file may be used by another, `Lit.wave`, `Lit.vertex(v)`, `Lit.lights`, or `pkg.Lit.wave` from another package: its types, constants and functions, its stage functions called as ordinary ones; its stages and vertex streams stay its own, and `private` hides a member. Each shader that reaches a global gets its own copy of it, with its own binding (reflection and bundle name it `Lit.lights`, or `lighting.sun` from another package). In the program a library's global is its package's name, `lighting.sun`: `set` puts it on every shader that reaches it and answers `false`, saying nothing, on one that does not; `has(h, name)` asks. `shader.TextureName` of a made name now holds `package.Unit:name`; `shader.is_named` and `shader.is_texture` say what a bundle calls a name. In GL text another file's global `lighting.lights` is `lighting_lights`, or `dado_lib_lighting_lights` where the shader already declares that name; a name a library lacks is reported in its words. `raylib_shader` hands another file's `mvp`, `matModel`, `colDiffuse`, `texture0` and raylib's other names to raylib to fill, and refuses a shader that has two of one.
+- **Several results in DadoGL.** A function in a shader may answer a tuple whose types differ, `(f32 a, i32 n, [3]f32 v) f(i32 i)`, and be unpacked with `(f32 a, i32 n, [3]f32 v) = f(i)`; this is what GLSL's `out` parameters are written as. Such a tuple is the shader's own: a uniform or buffer of one is refused.
+- **Several fragment outputs in DadoGL.** `fragment` may answer a `type` whose members are up to 4 colours, `f32`, `i32` or `u32`, in order, and one `@depth f32`, the window depth from 0 to 1; one colour may be `[4]i32` or `[4]u32`. `@flat` keeps a float varying from being interpolated (integers never are); which vertex gives a `@flat` value differs between GL (the last) and WebGPU and Metal (the first).
+- **Reading textures in DadoGL.** `#texel(t, at, level)` reads one texel and `#texture_size(t, level)` a level's size; outside the level, or at a negative level, a texel reads 0. `#sample_level` and `#sample_grad` sample with a level or gradients, and `#dfdx` and `#dfdy` are a fragment's derivatives. New texture types `texture2_i32`, `texture2_u32` (fetched, not sampled) and `texture2_array` (a position is `[3]i32`, its layer last). `shader.Texture` has a new member `kind`.
+- **Several axes written in a shader** (`c.rgb = v`, `rows[k].yz += v`): an index out of range is checked as for one axis, so the write is dropped and the read is zero.
+- **`for x in` in a shader.** A uniform or local array, a vector's lanes and a buffer are walked with `for x in xs` and `for x, i in xs`; each element is read as it comes. Holding or walking a part of a buffer (`buf[a..<b]`) is refused. What a shader cannot do is now refused as `ERR1370`.
+- **Positions are invariant.** Every `@position` output is emitted `invariant` (GLSL, WGSL; MSL too, where it also needs the library compiled preserving invariance), so two shaders that compute a position by the same operations get the same bits.
+- **Shader adapters by handle.** `vendor:raylib/raylib_shader` and `vendor:sokol/sokol_shader` `load(#shader_load(Lit))` in one step and answer a `Handle`, a plain value the program passes to `set`, `texture`, `begin`, `free`; a zero or freed handle stops the program with a message. `raw(h)` gives the raylib or sokol shader, `refusal(shader)` asks before `load`.
+- **`example/sokol_shader`,** a field of columns drawn by a DadoGL shader on sokol_gfx: one helper shared with the program, one struct uniform, one texture, instances.
+- **`#clip_from_gl(p)` in DadoGL.** `p` is a clip position whose depth runs from `-w` to `w`, as OpenGL's matrices give it; the value is the position a `@position` member takes (depth `0` to `w`). On the GL profiles a vertex stage that returns it unchanged sets `gl_Position` to `p` bit for bit; WGSL and MSL compute `(p.z + p.w) * 0.5`. A matrix product in a shader is the target's own `m * v`, so depth also matches a plain GLSL shader computing `mvp * vec4(p, 1.0)`; a driver may fuse or reorder it, so a shader's product and the CPU's may differ in the last bits.
+- **`linalg` norms in DadoGL.** `linalg.length`, `distance`, `normalize`, `clamp_length`, `refract`, `look_at`, both perspectives and the quaternion functions work in a shader on `f32`: what the package works out in `f64` the shader works out in `f32`, with the target's own `sqrt`, sine and tangent, so the last bits are the GPU's. Outside the package, `math.root` of a widened `f32`, narrowed again, is the target's `sqrt`, and any other use of it is refused as before.
+- **`#front_facing` in DadoGL.** A `bool` in the fragment stage: whether the triangle is one the pipeline calls front. That is the host's winding setting, not the shader's: counter-clockwise in raylib, which culls the others unless told not to, and clockwise in sokol_gfx unless `face_winding` says.
+
 ## 1.0.0-rc.12 (2026-12-27)
 
 ### Added

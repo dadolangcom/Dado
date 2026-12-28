@@ -1,0 +1,595 @@
+// Lambdas and method values. A function value is a heap object whose class says which function it
+// runs and whose fields are what that function holds: cells for captured locals, `self`, or a
+// bound receiver. A captured local lives in its cell, fresh per turn where QuickJS's is (the rule
+// of `jfresh` in lower/js.dado). A call tests the class against each function of the signature.
+@ownership(full)
+package scriptlow
+
+import "language:check"
+import "language:index"
+import "language:ir"
+import "language:types"
+
+// ── what the functions hold ─────────────────────────────────────────────
+
+private void root_of(^ir.Fn f, u32 p, ^ref []u32 out):
+    if p == ir.NONE || ir.is_const(p) || (f^.root[p] & ir.ROOT_GLOBAL) != 0: return
+    for k in f^.plo[p]..<f^.phi[p]:
+        if f^.step[k] == ir.ST_INDEX: root_of(f, f^.step_val[k], out)
+    out^ = #append(out^, f^.root[p])
+
+// The slots op `i` names.
+void roots(^ir.Fn f, u32 i, ^ref []u32 out):
+    #truncate(out^, 0)
+    root_of(f, f^.dst[i], out)
+    [3]u32 abc = [f^.a[i], f^.b[i], f^.c[i]]
+    for k in 0..<3:
+        if ir.field_kind(f^.op[i], k) == 'p': root_of(f, abc[k], out)
+    if f^.op[i] != ir.O_SCOPE_END:
+        for x in ir.args(f, i):
+            root_of(f, x, out)
+
+private bool is_lambda(^ir.Fn f, u32 i):
+    return f^.op[i] == ir.O_BLOCK && f^.sub[i] == 1
+
+// The ops of function `fi`'s own body, in the IR that holds it.
+void body_range(^Lower lw, u32 fi, ^u32 lo, ^u32 hi):
+    ^Info x = &lw^.fns[fi]
+    if x^.lambda:
+        ^ir.Fn f = &lw^.w^.fns[x^.host]
+        lo^ = x^.head + 1
+        hi^ = x^.head + 1 + ir.span(f, x^.head)
+    else:
+        lo^ = 0
+        hi^ = ir.count(&lw^.w^.fns[fi])
+
+private bool has([]const u32 xs, u32 s):
+    for x in xs:
+        if x == s: return true
+    return false
+
+// What lambda `head` of `f` names that is not its own: slot 0 is `self`, held as it is.
+private ref []u32 captures(^ir.Fn f, u32 head):
+    ref []u32 out
+    ref []u32 rs
+    defer #delete(rs)
+    for q in head + 1..<head + 1 + ir.span(f, head):
+        roots(f, q, &rs)
+        for r in rs:
+            if (r < f^.b[head] || r >= f^.ty_of[head]) && !has(out, r): out = #append(out, r)
+    return out
+
+// ── the records ─────────────────────────────────────────────────────────
+
+// A class of the lowering's own: `tys` are its fields' script types, `string` standing for any
+// reference.
+private u32 record_class(^Lower lw, []u32 tys, bool cyclic):
+    ^check.World w = lw^.w
+    u32 ci = u32(#len(lw^.classes))
+    Class c
+    c.parent = check.NONE
+    c.fields_fn = -1
+    c.made = true
+    c.cyclic = cyclic
+    c.num = u32(#len(lw^.order))
+    c.end = c.num + 1
+    ref []u32 slots
+    ref []u32 names
+    u32 at = 0
+    for k in 0..<#len(tys):
+        u32 lt = low_ty(lw, tys[k])
+        u32 n = size_of(lw, tys[k])
+        u32 al = align_of(lw, tys[k])
+        at = (at + al - 1) / al * al
+        c.offs = #append(c.offs, at)
+        c.ftys = #append(c.ftys, tys[k])
+        at += n
+        slots = #append(slots, lt)
+        names = #append(names, w^.t.str(index.keep(#format("f", k))))
+    if #len(slots) == 0:
+        slots = #append(slots, u32(types.P_BOOL))
+        names = #append(names, w^.t.str("none"))
+        at = 1
+    c.rec = w^.t.named("dsc", index.keep(#format("K", ci)))
+    w^.t.define(c.rec, w^.t.tuple(slots[:]), names[:])
+    c.ptr = w^.t.ptr_of(c.rec)
+    c.size = (at + 7) / 8 * 8
+    #delete(slots)
+    #delete(names)
+    lw^.classes = #append(lw^.classes, c)
+    lw^.order = #append(lw^.order, ci)
+    return ci
+
+// The class of a cell holding a value of script type `ty`.
+u32 cell_class(^Lower lw, u32 ty):
+    // A record's cell is keyed by the script's type, whose references the collector must see.
+    u32 as_ = lw^.w^.sstr if is_ref(lw, ty) else ty if is_record(lw, ty) || is_any(lw, ty) else low_ty(lw, ty)
+    for ci in 0..<u32(#len(lw^.classes)):
+        if lw^.classes[ci].cell == as_: return ci
+    [1]u32 tys = [as_]
+    bool cyclic = is_ref(lw, ty) || is_any(lw, ty)
+    if is_record(lw, ty):
+        ref []u32 offs
+        ref []u32 leaves
+        ref_leaves(lw, ty, 0, &offs, &leaves)
+        for t in leaves:
+            if !is_string(lw, t): cyclic = true
+        #delete(offs)
+        #delete(leaves)
+    u32 ci = record_class(lw, tys[:], cyclic)
+    lw^.classes[ci].cell = as_
+    return ci
+
+// ── finding them ────────────────────────────────────────────────────────
+
+// A new, empty function of the world beside function `like`, with its `Info`.
+u32 add_fn(^Lower lw, u32 like, []const char8 name, u32 ty, Info x):
+    ^check.World w = lw^.w
+    u32 i = u32(#len(w^.fns))
+    check.Job j = w^.jobs[like]
+    w^.jobs = #append(w^.jobs, j)
+    ir.Fn g
+    g.pkg = w^.fns[like].pkg
+    g.name = w^.t.str(name)
+    g.file = w^.fns[like].file
+    g.item = w^.fns[like].item
+    g.dialect = ir.D_DADO
+    g.ty = ty
+    w^.fns = #append(w^.fns, g)
+    for #len(w^.live) > 0 && #len(w^.live) < #len(w^.fns):
+        w^.live = #append(w^.live, true)
+    lw^.fns = #append(lw^.fns, x)
+    return i
+
+// The function type the value of lambda `head` goes to, or NONE where nothing says.
+private u32 wanted_type(^Lower lw, u32 host, u32 head):
+    ^check.World w = lw^.w
+    ^ir.Fn f = &w^.fns[host]
+    u32 lt = f^.dst[head]
+    for i in head + 1 + ir.span(f, head)..<ir.count(f):
+        if f^.op[i] == ir.O_SET && f^.a[i] == lt: return f^.place_ty[f^.dst[i]]
+        if f^.op[i] == ir.O_RETURN && f^.a[i] == lt: return f^.ty_of[i]
+        if f^.op[i] != ir.O_CALL && f^.op[i] != ir.O_CALL_INDIRECT: continue
+        []u32 xs = ir.args(f, i)
+        for k in 0..<#len(xs):
+            if xs[k] != lt: continue
+            if f^.op[i] == ir.O_CALL:
+                i64 t = target(lw, host, f, i)
+                if t < 0 || k >= i64(w^.fns[t].params): return ir.NONE
+                return w^.fns[t].slot_ty[k]
+            u32 ft = w^.t.resolve(operand_ty(lw, f, f^.a[i]))
+            return w^.t.params(ft)[k] if check.s_fn(w, ft) else ir.NONE
+    return ir.NONE
+
+// The function type of lambda `head`: the one its value goes to, else its parameters' types and
+// what its own `return`s answer.
+private u32 lambda_type(^Lower lw, u32 host, u32 head):
+    u32 want = wanted_type(lw, host, head)
+    if want != ir.NONE && check.s_fn(lw^.w, want): return lw^.w^.t.resolve(want)
+    ^ir.Fn f = &lw^.w^.fns[host]
+    ref []u32 ps
+    for s in f^.b[head]..<f^.b[head] + f^.c[head]:
+        ps = #append(ps, f^.slot_ty[s])
+    u32 ret = u32(types.P_VOID)
+    u32 i = head + 1
+    for i < head + 1 + ir.span(f, head):
+        if is_lambda(f, i):
+            i += 1 + ir.span(f, i)
+            continue
+        if f^.op[i] == ir.O_RETURN && f^.a[i] != ir.NONE: ret = f^.ty_of[i]
+        i += 1
+    // An `async` lambda answers the task of what it returns.
+    if f^.facts[head] == 1: ret = check.sa_type(lw^.w, ret)
+    u32 t = lw^.w^.t.func(ret, types.F_NONE, ps[:])
+    #delete(ps)
+    return t
+
+private void add_lambda(^Lower lw, u32 host, u32 head, i64 nth):
+    ^check.World w = lw^.w
+    u32 ty = lambda_type(lw, host, head)
+    ^ir.Fn f = &w^.fns[host]
+    u32 lt = f^.dst[head]
+    f^.slot_ty[f^.root[lt]] = ty
+    f^.place_ty[lt] = ty
+    Info x
+    x.script = true
+    x.cls = lw^.fns[host].cls
+    x.decl = lw^.fns[host].decl
+    x.task = f^.facts[head] == 1
+    x.fails = !x.task
+    x.lambda = true
+    x.host = host
+    x.head = head
+    x.bound = check.NONE
+    x.fnty = ty
+    x.caps = captures(f, head)
+    ref []u32 tys
+    for s in x.caps:
+        u32 st = w^.fns[host].slot_ty[s]
+        if s != 0 && low_ty(lw, st) == ir.NONE:
+            refuse(lw, host, w^.fns[host].node[head], index.keep(#format("a lambda holding a local of type `", check.shown(w, st), "`")))
+            st = u32(types.P_INT)
+        tys = #append(tys, w^.sstr)
+        if s != 0: _ = cell_class(lw, st)
+    x.clo = record_class(lw, tys[:], true)
+    #delete(tys)
+    []const char8 name = index.keep(#format(w^.t.text(w^.fns[host].name), "__l", nth))
+    _ = add_fn(lw, host, name, ty, x)
+
+// The thunk that runs method `m` on the receiver its closure holds.
+private void add_bound(^Lower lw, u32 m):
+    ^check.World w = lw^.w
+    for i in 0..<#len(lw^.fns):
+        if lw^.fns[i].bound == m && lw^.fns[i].lambda: return
+    ^ir.Fn g = &w^.fns[m]
+    ref []u32 ps
+    for s in 1..<i64(g^.params):
+        ps = #append(ps, g^.slot_ty[s])
+    u32 ty = w^.t.func(call_ty(lw, m), types.F_NONE, ps[:])
+    #delete(ps)
+    Info x
+    x.script = true
+    x.cls = lw^.fns[m].cls
+    x.decl = lw^.fns[m].decl
+    x.fails = true
+    x.lambda = true
+    x.host = m
+    x.head = check.NONE
+    x.bound = m
+    x.fnty = ty
+    [1]u32 tys = [w^.sstr]
+    x.clo = record_class(lw, tys[:], true)
+    x.edges = #append(x.edges, m)
+    []const char8 name = index.keep(#format(w^.t.text(w^.fns[m].name), "__bound"))
+    _ = add_fn(lw, m, name, ty, x)
+
+// The methods `recv.name` read as a value may bind.
+private void bindable(^Lower lw, ^ir.Fn f, u32 i, ^ref []u32 ks, ^ref []u32 impls):
+    []u32 xs = ir.args(f, i)
+    if #len(xs) != 2 || !ir.is_const(xs[1]): return
+    u32 cls = class_of_ty(lw, operand_ty(lw, f, xs[0]))
+    if cls == check.NONE: return
+    u32 sym = lw^.w^.p.names.intern(lw^.w^.t.text(lw^.w^.k.a[xs[1] & ~ir.OPD_CONST]))
+    for c in 0..<u32(#len(lw^.classes)):
+        if lw^.classes[c].made || !descends(lw, c, cls): continue
+        i64 m = method_fn(lw, c, sym)
+        if m < 0: continue
+        ks^ = #append(ks^, c)
+        impls^ = #append(impls^, u32(m))
+
+private bool is_method_value(^ir.Fn f, u32 i):
+    return f^.op[i] == ir.O_INTRINSIC && f^.sub[i] == check.B_SPROP && f^.c[i] == 1
+
+// Makes a function and a class for every lambda and every method read as a value.
+void lambdas(^Lower lw):
+    i64 n = #len(lw^.fns)
+    for host in 0..<u32(n):
+        if !lw^.fns[host].script: continue
+        i64 nth = 0
+        for i in 0..<ir.count(&lw^.w^.fns[host]):
+            // Taken again each time: `add_fn` moves the functions.
+            if is_lambda(&lw^.w^.fns[host], i) && !deferred(&lw^.w^.fns[host], i):
+                add_lambda(lw, host, i, nth)
+                nth += 1
+            else if is_method_value(&lw^.w^.fns[host], i):
+                ref []u32 ks
+                ref []u32 impls
+                bindable(lw, &lw^.w^.fns[host], i, &ks, &impls)
+                for m in impls:
+                    add_bound(lw, m)
+                #delete(ks)
+                #delete(impls)
+
+// ── cells ───────────────────────────────────────────────────────────────
+
+// The loop whose turns each get a fresh cell for captured slot `s`, or NONE: the loop that holds
+// all of its uses. A lambda's own locals are never fresh, as in QuickJS's text.
+private u32 home_loop(^Lower lw, ^ir.Fn f, u32 s):
+    if s < f^.params: return ir.NONE
+    for i in 0..<ir.count(f):
+        if is_lambda(f, i) && s >= f^.b[i] && s < f^.ty_of[i]: return ir.NONE
+    i64 lo = -1
+    i64 hi = -1
+    ref []u32 rs
+    for k in 0..<ir.count(f):
+        roots(f, k, &rs)
+        if has(rs, s):
+            if lo < 0: lo = i64(k)
+            hi = i64(k)
+    #delete(rs)
+    u32 home = ir.NONE
+    for h in 0..<ir.count(f):
+        if f^.op[h] == ir.O_LOOP && i64(h) <= lo && hi < i64(h) + 1 + i64(ir.span(f, h)): home = h
+    // A walk's head names its own bindings, which are fresh with the rest.
+    if home != ir.NONE && lo == i64(home) && f^.sub[home] == 0: home = ir.NONE
+    return home
+
+private bool captured(^Lower lw, u32 host, u32 s):
+    for i in 0..<#len(lw^.fns):
+        if lw^.fns[i].lambda && lw^.fns[i].bound == check.NONE && lw^.fns[i].host == host && has(lw^.fns[i].caps, s): return true
+    return false
+
+private void new_cell(^Lower lw, ^Body b, u32 s):
+    u32 ci = cell_class(lw, b^.o^.slot_ty[s])
+    [3]u32 a = [b^.vm, int_k(lw, lw^.classes[ci].num), int_k(lw, lw^.classes[ci].size)]
+    u32 made = call(lw, b, "slow_new", lw^.rty, a[:])
+    set(b, ir.at(&b^.n, b^.box[s]), made)
+    if is_any(lw, b^.o^.slot_ty[s]):
+        u32 none = undefined_any(lw, b)
+        set(b, field(lw, b, ci, ir.at(&b^.n, b^.box[s]), 0), none)
+
+// Puts `v` in field `k` of the object `obj`, listing it if it may have been moved there.
+private void put_field(^Lower lw, ^Body b, u32 ci, u32 obj, u32 k, u32 v):
+    set(b, field(lw, b, ci, obj, k), v)
+    if is_ref(lw, lw^.classes[ci].ftys[k]):
+        [3]u32 a = [b^.vm, obj, int_k(lw, lw^.classes[ci].offs[k])]
+        _ = call(lw, b, "slow_moved", u32(types.P_VOID), a[:])
+
+// The value of the captured slot `s`, read from its cell.
+u32 cell_read(^Lower lw, ^Body b, u32 s):
+    u32 ci = cell_class(lw, b^.o^.slot_ty[s])
+    u32 place = field(lw, b, ci, ir.at(&b^.n, b^.box[s]), 0)
+    u32 t = temp(b, b^.n.place_ty[place])
+    set(b, t, place)
+    return t
+
+void cell_write(^Lower lw, ^Body b, u32 s, u32 v):
+    u32 ci = cell_class(lw, b^.o^.slot_ty[s])
+    put_field(lw, b, ci, ir.at(&b^.n, b^.box[s]), 0, v)
+
+bool boxed(^Body b, u32 s):
+    return i64(s) < #len(b^.box) && b^.box[s] != ir.NONE
+
+// Gives every captured local of the function written its cell: its own made now, or at the head
+// of each turn of its loop.
+void open_cells(^Lower lw, ^Body b, u32 host, u32 own_lo, u32 own_hi):
+    ^ir.Fn f = b^.o
+    for _ in 0..<#len(f^.slot_ty):
+        b^.box = #append(b^.box, ir.NONE)
+        b^.home = #append(b^.home, ir.NONE)
+    for s in 1..<u32(#len(f^.slot_ty)):
+        if s < own_lo || s >= own_hi || !captured(lw, host, s): continue
+        // A slot of a lambda nested in this body is that lambda's.
+        bool inner = false
+        for i in 0..<ir.count(f):
+            if !is_lambda(f, i) || f^.b[i] <= own_lo || s < f^.b[i] || s >= f^.ty_of[i]: continue
+            // A cleanup runs as written each time, so a cell of its own would be shared.
+            if deferred(f, i): refuse(lw, b^.fi, f^.node[i], "a lambda holding a local of a `defer`")
+            inner = true
+        if inner: continue
+        b^.box[s] = new_slot(b, lw^.rty, 0)
+        b^.home[s] = home_loop(lw, f, s)
+        if b^.home[s] != ir.NONE: continue
+        new_cell(lw, b, s)
+        // A parameter's value moves into its cell.
+        if s >= own_lo && b^.map[s] != ir.NONE && (b^.n.slot_flags[b^.map[s]] & ir.S_PARAM) != 0: cell_write(lw, b, s, ir.at(&b^.n, b^.map[s]))
+
+// At the head of loop `h`'s body.
+void turn_cells(^Lower lw, ^Body b, u32 h):
+    for s in 0..<u32(#len(b^.home)):
+        if b^.home[s] == h: new_cell(lw, b, s)
+
+// ── making one ──────────────────────────────────────────────────────────
+
+private u32 new_closure(^Lower lw, ^Body b, u32 fi):
+    u32 ci = lw^.fns[fi].clo
+    [3]u32 a = [b^.vm, int_k(lw, lw^.classes[ci].num), int_k(lw, lw^.classes[ci].size)]
+    u32 made = call(lw, b, "slow_new", lw^.rty, a[:])
+    u32 obj = temp(b, lw^.rty)
+    set(b, obj, made)
+    return obj
+
+// The lambda whose head is op `i` of the body being written.
+void make_lambda(^Lower lw, ^Body b, u32 i):
+    u32 host = lw^.fns[b^.fi].host if lw^.fns[b^.fi].lambda else b^.fi
+    for fi in 0..<u32(#len(lw^.fns)):
+        if !lw^.fns[fi].lambda || lw^.fns[fi].bound != check.NONE || lw^.fns[fi].host != host || lw^.fns[fi].head != i: continue
+        u32 obj = new_closure(lw, b, fi)
+        for k in 0..<u32(#len(lw^.fns[fi].caps)):
+            u32 s = lw^.fns[fi].caps[k]
+            u32 from = b^.map[0] if s == 0 else b^.box[s]
+            if from == ir.NONE:
+                refuse(lw, b^.fi, b^.node, "internal: a lambda's capture has no cell")
+                return
+            put_field(lw, b, lw^.fns[fi].clo, obj, k, ir.at(&b^.n, from))
+        write(lw, b, b^.o^.dst[i], obj)
+        return
+
+private u32 thunk_of(^Lower lw, u32 m):
+    for i in 0..<u32(#len(lw^.fns)):
+        if lw^.fns[i].lambda && lw^.fns[i].bound == m: return i
+    return 0
+
+// `recv.name` as a value: the method is the one the receiver's class has now.
+void method_value(^Lower lw, ^Body b, u32 i):
+    ^ir.Fn f = b^.o
+    ref []u32 ks
+    ref []u32 impls
+    defer #delete(ks)
+    defer #delete(impls)
+    bindable(lw, f, i, &ks, &impls)
+    if #len(ks) == 0:
+        refuse(lw, b^.fi, b^.node, "a property of an `Error` or a `Location`")
+        return
+    u32 recv = read(lw, b, ir.args(f, i)[0])
+    [2]u32 a = [b^.vm, recv]
+    u32 cid = call(lw, b, "slow_class", u32(types.P_I32), a[:])
+    u32 out = zeroed(lw, b, lw^.rty)
+    for n in 0..<#len(ks):
+        u32 is = bin(lw, b, ir.B_EQ, u32(types.P_BOOL), cid, int_k(lw, lw^.classes[ks[n]].num))
+        u32 h = open_if(b, is)
+        u32 fi = thunk_of(lw, impls[n])
+        u32 obj = new_closure(lw, b, fi)
+        put_field(lw, b, lw^.fns[fi].clo, obj, 0, recv)
+        set(b, out, obj)
+        ir.close(&b^.n, h)
+    write(lw, b, f^.dst[i], out)
+
+// ── calling one ─────────────────────────────────────────────────────────
+
+// Whether a value of lowered signature `a` can be called as one of type `b`.
+private bool same_shape(^Lower lw, u32 a, u32 b):
+    ^check.World w = lw^.w
+    u32 x = w^.t.resolve(a)
+    u32 y = w^.t.resolve(b)
+    if low_ty(lw, w^.t.a[x]) != low_ty(lw, w^.t.a[y]): return false
+    []u32 p = w^.t.params(x)
+    []u32 q = w^.t.params(y)
+    if #len(p) != #len(q): return false
+    for k in 0..<#len(p):
+        if low_ty(lw, p[k]) != low_ty(lw, q[k]): return false
+    return true
+
+private void try_each(^Lower lw, ^Body b, []const u32 fits, i64 k, u32 cid, []u32 args, u32 out, i64 between):
+    if k == #len(fits):
+        _ = call(lw, b, "slow_no_function", u32(types.P_VOID), nil)
+        return
+    u32 fi = fits[k]
+    u32 is = bin(lw, b, ir.B_EQ, u32(types.P_BOOL), cid, int_k(lw, lw^.classes[lw^.fns[fi].clo].num))
+    u32 h = open_if(b, is)
+    u32 r = invoke(lw, b, fi, args, between)
+    if out != ir.NONE: set(b, out, r)
+    ir.otherwise(&b^.n, h)
+    try_each(lw, b, fits, k + 1, cid, args, out, between)
+    ir.close(&b^.n, h)
+
+// Calls the function value `args[0]` of type `ty` with the rest of `args`. Answers the answer, or
+// ir.NONE.
+u32 apply_value(^Lower lw, ^Body b, u32 ty, []u32 args, i64 between = 0):
+    ref []u32 fits
+    defer #delete(fits)
+    ty = lw^.w^.t.resolve(ty)
+    for fi in 0..<u32(#len(lw^.fns)):
+        if lw^.fns[fi].lambda && same_shape(lw, lw^.fns[fi].fnty, ty): fits = #append(fits, fi)
+    if #len(fits) == 0:
+        refuse(lw, b^.fi, b^.node, "a call of a function value that no lambda or method here has the shape of")
+        return ir.NONE
+    u32 ret = low_ty(lw, lw^.w^.t.a[ty])
+    u32 out = ir.NONE
+    if ret != u32(types.P_VOID): out = zeroed(lw, b, ret)
+    [2]u32 a = [b^.vm, args[0]]
+    u32 cid = call(lw, b, "slow_class", u32(types.P_I32), a[:])
+    try_each(lw, b, fits, 0, cid, args, out, between)
+    return out
+
+// `f(args)` of a function value.
+void call_value(^Lower lw, ^Body b, u32 i):
+    ^ir.Fn f = b^.o
+    u32 ty = lw^.w^.t.resolve(operand_ty(lw, f, f^.a[i]))
+    if !check.s_fn(lw^.w, ty):
+        refuse(lw, b^.fi, b^.node, "a call of a value that is not a script function")
+        return
+    ref []u32 args
+    defer #delete(args)
+    args = #append(args, read(lw, b, f^.a[i]))
+    for x in ir.args(f, i):
+        args = #append(args, read(lw, b, x))
+    u32 out = apply_value(lw, b, ty, args[:])
+    if f^.dst[i] != ir.NONE && out != ir.NONE: write(lw, b, f^.dst[i], out)
+
+// ── the functions written ───────────────────────────────────────────────
+
+// The Dado function of lambda or bound method `fi`: `(vm, depth, closure, parameters…)`.
+ir.Fn lambda_function(^Lower lw, u32 fi):
+    ^check.World w = lw^.w
+    u32 host = lw^.fns[fi].host
+    u32 head = lw^.fns[fi].head
+    u32 bound = lw^.fns[fi].bound
+    u32 ty = w^.t.resolve(lw^.fns[fi].fnty)
+    ^ir.Fn o = &w^.fns[host]
+    Body b
+    b.pair = ir.NONE
+    defer b.free()
+    b.o = o
+    b.fi = fi
+    b.n.pkg = w^.fns[fi].pkg
+    b.n.name = c_name(lw, fi)
+    b.n.file = w^.fns[fi].file
+    b.n.item = w^.fns[fi].item
+    b.n.dialect = ir.D_DADO
+    b.visible = lw^.fns[fi].decl != check.NONE
+    b.node = o^.node[head if head != check.NONE else 0] if ir.count(o) > 0 else 0
+    ref []u32 params
+    defer #delete(params)
+    for _ in 0..<#len(o^.slot_ty):
+        b.map = #append(b.map, ir.NONE)
+    b.vm = ir.at(&b.n, new_slot(&b, lw^.vmty, ir.S_PARAM))
+    b.task = lw^.fns[fi].task
+    // A task's body takes no depth: it asks for the one it is running at.
+    if !b.task: b.depth = ir.at(&b.n, new_slot(&b, u32(types.P_I32), ir.S_PARAM))
+    u32 clo = ir.at(&b.n, new_slot(&b, lw^.rty, ir.S_PARAM))
+    params = #append(params, lw^.vmty)
+    if !b.task: params = #append(params, u32(types.P_I32))
+    params = #append(params, lw^.rty)
+    []u32 ps = w^.t.params(ty)
+    ref []u32 given
+    defer #delete(given)
+    for k in 0..<#len(ps):
+        u32 t = low_ty(lw, ps[k])
+        if t == ir.NONE:
+            refuse(lw, fi, b.node, index.keep(#format("a parameter of type `", check.shown(w, ps[k]), "`")))
+            t = u32(types.P_INT)
+        u32 s = new_slot(&b, t, ir.S_PARAM)
+        given = #append(given, s)
+        params = #append(params, t)
+    b.n.params = u32(#len(params))
+    u32 ret = low_ty(lw, w^.t.a[ty])
+    if ret == ir.NONE:
+        refuse(lw, fi, b.node, index.keep(#format("a lambda answering `", check.shown(w, w^.t.a[ty]), "`")))
+        ret = u32(types.P_VOID)
+    if b.task: ret = begin_task(lw, &b, check.sa_inner(w, w^.t.a[ty]))
+    if paired(ret) && !b.task: b.pair = pair_of(lw, ret)
+    b.n.flags = ir.H_FAILABLE if b.pair == ir.NONE && !b.task else 0
+    if b.pair != ir.NONE: b.n.ty = w^.t.func(b.pair, types.F_NONE, params[:])
+    else: b.n.ty = w^.t.func(ret, types.F_PLAIN, params[:])
+
+    // Every function value may recurse.
+    [2]u32 a = [b.vm, b.depth]
+    u32 deep = call(lw, &b, "slow_deep", u32(types.P_BOOL), a[:])
+    u32 h = open_if(&b, deep)
+    u32 code = call(lw, &b, "slow_overflow", u32(types.P_I32), a[:])
+    leave(lw, &b, code)
+    ir.close(&b.n, h)
+
+    if bound != check.NONE:
+        u32 self = temp(&b, lw^.rty)
+        set(&b, self, field(lw, &b, lw^.fns[fi].clo, clo, 0))
+        ref []u32 args
+        args = #append(args, self)
+        for s in given:
+            args = #append(args, ir.at(&b.n, s))
+        u32 r = call_script(lw, &b, bound, 0, args[:], nil)
+        #delete(args)
+        if b.pair != ir.NONE: answer_pair(&b, r, int_k(lw, 0))
+        else: _ = put(&b, ir.O_RETURN, 0, ret, ir.NONE, r)
+        return take(&b)
+
+    u32 first = o^.b[head]
+    u32 end = o^.ty_of[head]
+    for k in 0..<u32(#len(given)):
+        b.map[first + k] = given[k]
+    for s in first + u32(#len(given))..<end:
+        u32 t = low_ty(lw, o^.slot_ty[s])
+        if t == u32(types.P_VOID): continue
+        if t == ir.NONE:
+            []const char8 nm = check.shown(w, o^.slot_ty[s])
+            if o^.slot_ty[s] != u32(types.P_RAWPTR): refuse(lw, fi, o^.slot_node[s], index.keep(#format("a local of type `", nm, "`")))
+            continue
+        b.map[s] = new_slot(&b, t, o^.slot_flags[s] & ir.S_TEMP)
+
+    open_cells(lw, &b, host, first, end)
+    for k in 0..<u32(#len(lw^.fns[fi].caps)):
+        u32 s = lw^.fns[fi].caps[k]
+        u32 here = new_slot(&b, lw^.rty, 0)
+        set(&b, ir.at(&b.n, here), field(lw, &b, lw^.fns[fi].clo, clo, k))
+        if s == 0: b.map[0] = here
+        else: b.box[s] = here
+    snapshots(lw, &b, head + 1, head + 1 + ir.span(o, head))
+    range(lw, &b, head + 1, head + 1 + ir.span(o, head))
+    // One that falls off its end succeeds.
+    if b.task: task_done(lw, &b, ir.NONE)
+    else if ret == u32(types.P_VOID): _ = put(&b, ir.O_RETURN, 0, ret, ir.NONE, ir.NONE)
+    if #len(lw^.refused) == 0:
+        u32 bad = ir.verify(&b.n)
+        if bad != ir.NONE: refuse(lw, fi, b.node, index.keep(#format("internal: the lowered lambda does not verify at op ", bad)))
+    return take(&b)

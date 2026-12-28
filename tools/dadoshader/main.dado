@@ -1,0 +1,415 @@
+// dado shader: one `.dadogl` file to a PNG, on the CPU, with nothing to set up.
+//
+// The shader's functions are compiled to C by the ordinary lowering (`dadoc --shader-cpu=`), with a
+// driver generated here, and `softgpu/` beside this tool rasterizes. A build is kept by the hash of what went in,
+// so a second picture of the same shader runs the program at once.
+package main
+
+import "core:fmt"
+import "core:hash"
+import "core:json"
+import "core:os"
+import "core:os/fs"
+import "core:os/proc"
+import "core:strings"
+import "core:strings/parse"
+
+private const []const char8 USAGE = """
+usage: dado-shader FILE.dadogl [options]
+  -o PATH               the picture (default: the shader's name, .png)
+  --size WxH            default 480x360
+  --window              animate in a window of its own, redrawn when the file is saved
+    --no-top            do not keep the window above others (T toggles)
+    --paused            start paused (space toggles)
+    --accessory         macOS: no Dock icon or menu bar, if the window will not show over a
+                        full-screen editor without
+  --time SECONDS        default 1.5, so one source always gives one picture
+  --shape quad|cube|sphere   default sphere for a 3D shader with normals, else quad
+  --set NAME=V[,V...]   a uniform, by name or by the end of it (light.color, color)
+  --uniforms FILE.json  {"name": number or [numbers]}
+  --no-uniforms         ignore FILE.uniforms.json beside the shader
+  --frames N --fps F    N pictures, PATH_000.png onwards
+  --yaw RAD --pitch RAD the view of a shape
+  --instances N         default 9 when the shader has an instance stream
+  --draw N              vertices of a shader with no vertex stream
+  --texture NAME=FILE.rgba:WxH    rgba8 rows, row 0 first; default a checker
+  --data NAME=FILE      raw bytes of a stream, uniform or buffer, as reflection lays it out
+  --mips                give textures their smaller levels
+  --depth on|off        default: on for a cube or a sphere
+  --dispatch X,Y,Z      kernels: the groups; default enough to cover the longest buffer
+  --kernel NAME         kernels: one of several; default every one, in order
+  --elements N          kernels: the length of a buffer no --data gives, default 16
+  --store NAME=FILE     kernels: also write a buffer's bytes
+"""
+
+type Named:
+    []const char8 name
+    []const char8 value
+
+type Options:
+    []const char8 file
+    []const char8 out
+    i64 width
+    i64 height
+    f64 time
+    []const char8 shape
+    ref []Named sets
+    ref []Named textures
+    ref []Named datas
+    []const char8 uniforms
+    i64 frames
+    f64 fps
+    f64 yaw
+    f64 pitch
+    i64 instances
+    i64 draw
+    bool mips
+    i64 depth              // -1 the default, else 0 or 1
+    [3]i64 dispatch
+    []const char8 kernel
+    i64 elements
+    ref []Named stores
+    bool window
+    bool serve
+    bool no_top
+    bool paused
+    bool accessory
+    []const char8 capture
+    []const char8 output   // which colour output is shown, by name or number, or `depth`
+    f64 mouse_x
+    f64 mouse_y
+    bool quiet             // the window's server: nothing said for each frame
+    bool no_textures
+    bool no_uniforms
+    bool holding           // the window's server: `held` is all that is given
+    ref []Given held
+
+private bool fail([]const char8 why):
+    fmt.eprintln("dado shader: ", why)
+    return false
+
+private bool number([]const char8 text, ^f64 out):
+    try f64 v = parse.to_f64(text) else: return false
+    out^ = v
+    return true
+
+private bool integer([]const char8 text, ^i64 out):
+    try i64 v = parse.to_i64(text) else: return false
+    out^ = v
+    return true
+
+private bool named([]const char8 text, ^ref []Named out):
+    i64 eq = strings.index_of(text, '=')
+    if eq <= 0: return false
+    Named n
+    n.name = text[0..<eq]
+    n.value = text[eq + 1..<#len(text)]
+    out^ = #append(out^, n)
+    return true
+
+private bool options([][]const char8 args, ^Options o):
+    o.width = 480
+    o.height = 360
+    o.time = 1.5
+    o.frames = 1
+    o.fps = 30.0
+    o.yaw = 0.6
+    o.pitch = 0.45
+    o.instances = -1
+    o.draw = -1
+    o.depth = -1
+    o.elements = 16
+    o.mouse_x = 0.5
+    o.mouse_y = 0.5
+    i64 i = 1
+    for i < #len(args):
+        []const char8 a = args[i]
+        i += 1
+        if a == "--no-uniforms":
+            o.no_uniforms = true
+            continue
+        if a == "--mips":
+            o.mips = true
+            continue
+        if a == "--window" || a == "--serve" || a == "--no-top" || a == "--paused" || a == "--accessory":
+            if a == "--window": o.window = true
+            else if a == "--serve": o.serve = true
+            else if a == "--no-top": o.no_top = true
+            else if a == "--paused": o.paused = true
+            else: o.accessory = true
+            continue
+        if a == "-h" || a == "--help": return false
+        if !strings.starts_with(a, "-"):
+            if #len(o.file) > 0: return fail("one shader file at a time")
+            o.file = a
+            continue
+        if i >= #len(args): return fail(#format(a, " takes a value"))
+        []const char8 v = args[i]
+        i += 1
+        bool ok = true
+        if a == "-o": o.out = v
+        else if a == "--size":
+            i64 x = strings.index_of(v, 'x')
+            ok = x > 0 && integer(v[0..<x], &o.width) && integer(v[x + 1..<#len(v)], &o.height) && o.width > 0 && o.height > 0 && o.width <= 8192 && o.height <= 8192
+        else if a == "--time": ok = number(v, &o.time)
+        else if a == "--shape":
+            o.shape = v
+            ok = v == "quad" || v == "cube" || v == "sphere"
+        else if a == "--set": ok = named(v, &o.sets)
+        else if a == "--uniforms": o.uniforms = v
+        else if a == "--frames": ok = integer(v, &o.frames) && o.frames > 0 && o.frames <= 1000
+        else if a == "--fps": ok = number(v, &o.fps) && o.fps > 0.0
+        else if a == "--yaw": ok = number(v, &o.yaw)
+        else if a == "--pitch": ok = number(v, &o.pitch)
+        else if a == "--instances": ok = integer(v, &o.instances) && o.instances >= 0 && o.instances <= 4096
+        else if a == "--draw": ok = integer(v, &o.draw) && o.draw >= 0 && o.draw <= 3000000
+        else if a == "--texture": ok = named(v, &o.textures)
+        else if a == "--data": ok = named(v, &o.datas)
+        else if a == "--depth":
+            o.depth = 1 if v == "on" else 0
+            ok = v == "on" || v == "off"
+        else if a == "--dispatch":
+            ref [][]const char8 p = strings.split(v, ",")
+            o.dispatch = [1, 1, 1]
+            ok = #len(p) >= 1 && #len(p) <= 3
+            if ok:
+                for k in 0..<#len(p):
+                    ok = integer(p[k], &o.dispatch[k]) && o.dispatch[k] >= 0 && ok
+        else if a == "--kernel": o.kernel = v
+        else if a == "--output": o.output = v
+        else if a == "--capture": o.capture = v
+        else if a == "--store": ok = named(v, &o.stores)
+        else if a == "--elements": ok = integer(v, &o.elements) && o.elements >= 0 && o.elements <= 1048576
+        else: return fail(#format("unknown option ", a))
+        if !ok: return fail(#format("cannot read the value of ", a, ": ", v))
+    if #len(o.file) == 0: return false
+    if !strings.ends_with(o.file, ".dadogl"): return fail("the file is a .dadogl shader")
+    return true
+
+// --- running things -------------------------------------------------------------------
+
+// The exit status with what the program says thrown away: a linker that refuses is not news.
+private i32 quiet([][]const char8 argv):
+    ref [][]const char8 sh
+    const [4][]const char8 HEAD = ("sh", "-c", "exec \"$@\" >/dev/null 2>&1", "sh")
+    for a in HEAD:
+        sh = #append(sh, a)
+    for a in argv:
+        sh = #append(sh, a)
+    return status_of_silent(sh[:])
+
+private i32 status_of_silent([][]const char8 argv):
+    try proc.Ended e = proc.exec(argv) else: return 127
+    return 0 if proc.ok(e) else 1
+
+private i32 status_of([][]const char8 argv):
+    try proc.Ended e = proc.exec(argv) else:
+        fmt.eprintln("dado shader: cannot run ", argv[0])
+        return 127
+    return 0 if proc.ok(e) else 1
+
+private []const char8 env([]const char8 name, []const char8 otherwise):
+    try ref []char8 v = os.get_env(name) else: return otherwise
+    return keep(v[:])
+
+[]const char8 keep([]const char8 s):
+    ref []char8 t
+    for c in s:
+        t = #append(t, c)
+    return t[:]
+
+private []const char8 directory([]const char8 path):
+    i64 at = strings.last_index_of(path, '/')
+    return "." if at < 0 else path[0..<at]
+
+private []const char8 base_name([]const char8 path):
+    i64 at = strings.last_index_of(path, '/')
+    return path[at + 1..<#len(path)]
+
+private bool read_text([]const char8 path, ^[]const char8 out):
+    try ref []char8 t = fs.read_file(path) else: return false
+    out^ = t[:]
+    return true
+
+// --- the build ------------------------------------------------------------------------
+
+private type Tools:
+    []const char8 dadoc
+    []const char8 collections
+    []const char8 cc
+    []const char8 cache
+    []const char8 work
+
+private bool find_tools(^Tools t):
+    try []const char8 me = os.executable_path() else: return fail("cannot tell where this program is")
+    []const char8 here = directory(me)
+    t.dadoc = env("DADO_SHADER_DADOC", keep(#format(here, "/dadoc")))
+    t.collections = env("DADO_SHADER_COLLECTIONS", keep(#format(here, "/../collections")))
+    t.cc = env("CC", "cc")
+    t.cache = env("DADO_SHADER_CACHE", keep(#format(env("HOME", "/tmp"), "/.cache/dado-shader")))
+    t.work = keep(#format(env("TMPDIR", "/tmp"), "/dado-shader-", os.pid()))
+    try fs.make_dirs(t.work) else: return fail(#format("cannot make ", t.work))
+    try fs.make_dirs(t.cache) else: return fail(#format("cannot make ", t.cache))
+    return true
+
+// The first `package` line of the shader, whose package the driver joins.
+private []const char8 package_of([]const char8 text):
+    ref [][]const char8 lines = strings.split(text, "\n")
+    for l in lines:
+        if strings.starts_with(l, "package "): return keep(strings.trim(l[8..<#len(l)]))
+    return "shaders"
+
+private u64 hashed(u64 seed, []const char8 text):
+    return hash.xxh64_text(seed, text)
+
+// What makes a program: the driver, the shader's sources, and this tool's own library and compiler.
+private u64 build_key(^Tools t, []const char8 driver, ^json.Value root):
+    u64 h = hashed(1, driver)
+    try json.Value sources = root.get("sources") else: return h
+    for i in 0..<sources.len():
+        try json.Value s = sources.at(i) else: continue
+        try []const char8 path = s.text() else: continue
+        []const char8 text = ""
+        if read_text(path, &text): h = hashed(h, text)
+    return hash.combine64(h, runtime_key(t))
+
+// What every build shares: this tool's runtime and the compiler.
+private u64 runtime_key(^Tools t):
+    u64 h = hashed(2, t.cc)
+    const [4][]const char8 OURS = ("stage.dado", "raster.dado", "png.dado", "job.dado")
+    for f in OURS:
+        []const char8 text = ""
+        if read_text(keep(#format(t.collections, "/../tools/dadoshader/softgpu/", f)), &text): h = hashed(h, text)
+    try ref []u8 compiler = fs.read_bytes(t.dadoc) else: return h
+    return hash.xxh64(h, compiler[:])
+
+// A kernel may be called `main`, which the program's own entry also is: the CPU build reads a
+// copy of the sources in which it is not. The text the compiler's errors point at was checked first.
+private []const char8 renamed_sources(^Tools t, ^Options o, ^json.Value root):
+    []const char8 dir = keep(#format(t.work, "/src"))
+    try fs.make_dirs(dir) else: return o.file
+    []const char8 entry = keep(#format(dir, "/", base_name(o.file)))
+    try json.Value sources = root.get("sources") else: return o.file
+    for i in 0..<sources.len():
+        try json.Value s = sources.at(i) else: continue
+        try []const char8 path = s.text() else: continue
+        []const char8 text = ""
+        if !read_text(path, &text): continue
+        ref []char8 new_ = replaced(text, "void main(", keep(#format("void ", MAIN_KERNEL, "(")))
+        try fs.write_file(keep(#format(dir, "/", base_name(path))), new_[:]) else: return o.file
+    return entry
+
+private ref []char8 replaced([]const char8 text, []const char8 from, []const char8 to):
+    ref []char8 o
+    i64 i = 0
+    for i < #len(text):
+        if i + #len(from) <= #len(text) && text[i..<i + #len(from)] == from:
+            for c in to:
+                o = #append(o, c)
+            i += #len(from)
+        else:
+            o = #append(o, text[i])
+            i += 1
+    return o
+
+private bool build(^Tools t, ^Options o, []const char8 file, []const char8 driver, u64 key, ^[]const char8 prog):
+    prog^ = keep(#format(t.cache, "/", key))
+    if fs.exists(prog^): return true
+    []const char8 dir = keep(#format(t.work, "/driver"))
+    try fs.make_dirs(dir) else: return fail(#format("cannot make ", dir))
+    []const char8 drv = keep(#format(dir, "/softgpu_driver.dado"))
+    []const char8 c = keep(#format(t.work, "/prog.c"))
+    try fs.write_file(drv, driver) else: return fail("cannot write the driver")
+    [3][]const char8 a = [t.dadoc, keep(#format("--collections=", t.collections)), keep(#format("--shader-cpu=", drv))]
+    // The driver imports the rasterizer that stands beside this tool.
+    []const char8 beside = keep(#format("--import=dadoshader=", t.collections, "/../tools/dadoshader"))
+    ref [][]const char8 argv
+    for x in a:
+        argv = #append(argv, x)
+    argv = #append(argv, beside)
+    argv = #append(argv, "--warnings=count")
+    for x in target_flags():
+        argv = #append(argv, x)
+    argv = #append(argv, "-o")
+    argv = #append(argv, c)
+    argv = #append(argv, file)
+    if status_of(argv[:]) != 0: return fail("the CPU build of this shader failed")
+    []const char8 made = keep(#format(t.work, "/prog"))
+    if !split_build(t, c, made, runtime_key(t)):
+        if status_of(command(t.cc, ["-std=c11", "-O1", "-w", "-ffp-contract=off", "-o", made, c, "-lm"])) != 0: return fail("the C compiler refused the CPU build")
+    ref [][]const char8 mv
+    mv = #append(mv, "mv")
+    mv = #append(mv, made)
+    mv = #append(mv, prog^)
+    return status_of(mv[:]) == 0
+
+// The compiler builds for no system in particular unless told, and then `core:os` takes the Linux
+// arm on a Mac: every call of it says the target that `setup.sh` recorded.
+private [][]const char8 target_flags():
+    ref [][]const char8 flags
+    []const char8 target = env("DADO_SHADER_TARGET", "")
+    if #len(target) > 0: flags = #append(flags, keep(#format("--target=", target)))
+    return flags[:]
+
+private bool shader(^Options o):
+    Tools t
+    if !find_tools(&t): return false
+    []const char8 source = ""
+    if !read_text(o.file, &source): return fail(#format("cannot read ", o.file))
+    // The compiler's own reading first: its errors are the errors, and it says what there is to bind.
+    []const char8 stem = keep(#format(t.work, "/shader"))
+    ref [][]const char8 argv
+    argv = #append(argv, t.dadoc)
+    for a in target_flags():
+        argv = #append(argv, a)
+    argv = #append(argv, keep(#format("--collections=", t.collections)))
+    argv = #append(argv, "--experimental-shader=glsl430")
+    argv = #append(argv, "-o")
+    argv = #append(argv, stem)
+    argv = #append(argv, o.file)
+    if status_of(argv[:]) != 0: return false
+    []const char8 facts = ""
+    if !read_text(keep(#format(stem, ".json")), &facts): return fail("the compiler wrote no reflection")
+    try json.Document doc = json.parse_text(facts) else: return fail("cannot read the reflection")
+    json.Value root = doc.root()
+    Shader s
+    if !reflect(&root, &s): return fail("cannot read the reflection")
+    []const char8 driver = generate(&s, package_of(source))
+    u64 key = build_key(&t, driver, &root)
+    []const char8 prog = ""
+    []const char8 file = o.file
+    if s.main_kernel: file = renamed_sources(&t, o, &root)
+    if !build(&t, o, file, driver, key, &prog): return false
+    ref []u8 job
+    ref []Printed printed
+    if !scene(o, &s, source, t.work, &job, &printed): return false
+    []const char8 jobfile = keep(#format(t.work, "/job"))
+    try fs.write_bytes(jobfile, job[:]) else: return fail("cannot write the job")
+    ref [][]const char8 go_
+    go_ = #append(go_, prog)
+    go_ = #append(go_, jobfile)
+    if status_of(go_[:]) != 0: return fail("the shader's program stopped")
+    return report(&s, printed[:])
+
+private void clean():
+    []const char8 work = keep(#format(env("TMPDIR", "/tmp"), "/dado-shader-", os.pid()))
+    ref [][]const char8 argv
+    argv = #append(argv, "rm")
+    argv = #append(argv, "-rf")
+    argv = #append(argv, "--")
+    argv = #append(argv, work)
+    _ = status_of(argv[:])
+
+int main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    Options o
+    if !options(args, &o):
+        fmt.eprintln(USAGE)
+        return 2
+    if o.window:
+        int code = window(&o, args)
+        clean()
+        return code
+    bool ok = serve(&o) if o.serve else shader(&o)
+    if env("DADO_SHADER_KEEP", "") == "": clean()
+    return 0 if ok else 1

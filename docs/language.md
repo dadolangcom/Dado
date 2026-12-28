@@ -368,6 +368,35 @@ loss is stated instead of patched. **Signatures are an identity** — name,
 count, order, widths and parameter spellings all return unchanged — and a
 declaration is exactly where the round trip stops being one.
 
+### Writing several axes
+
+`x y z w` and `r g b a` are the axes of a shape, its positions 0 to 3,
+whatever its slots are called; `v.zx` reads a new tuple of two of them.
+Wherever one axis can be assigned, several can: `c.rgb = v` stores one
+value per axis in the order written, so `c.zx = (a, b)` puts `a` in `z`.
+
+```dado
+package doc_sample
+
+public [4]f32 brighten([4]f32 colour):
+    [4]f32 c = colour
+    c.rgb *= 1.5        // a single number on the right works
+    c.xy = c.yx         // a swap
+    return c
+```
+
+The place is worked out first, its index checked once, then the whole
+right side, then the stores: `n[f()].xyz = g()` runs `f` then `g`, an
+index fault or a failed `try` changes nothing, and `c.xy = c.yx` swaps.
+The rules of reading hold (one vocabulary, `ERR0516`; a view that
+contradicts the axes, `ERR0517`). Refused besides: an axis named twice
+(`c.xx = …`), a right side with another number of slots (`c.rgb = 0.5`),
+a constant or a value made where it is written, `&c.xy`, several axes as
+one place of `(c.xy, n) = …`, and an axis that owns what it holds (a
+`ref` or a map), which is assigned on its own. DadoScript writes several
+axes where it reads them, of a tuple with no declaration of its own; a
+Dado declaration's slots it reaches by name.
+
 ### A type is built from one value per slot
 
 A type of two slots or more is built by calling it with one value per
@@ -1026,6 +1055,22 @@ using runtime.enter_temp():
     i64 v = small[0]              // WRN0803: the call took it back
 ```
 
+**A block returned out of its own frame is mostly not followed.** It is
+warned of when a named local is returned while a pending `defer` destroys
+its arena, or closes its scratch frame and the mint says `using
+runtime.temp()`. It is not when the mint is written in the `return` itself,
+when the local was minted on the ambient of `using runtime.enter_temp():`,
+or when the frame is closed by a statement before the `return`:
+
+```
+ref []char8 shout([]const char8 up):
+    using runtime.enter_temp():
+        defer runtime.close_temp()
+        return #format(up, "!")   // not warned of, and the caller reads memory that is gone
+```
+
+Say `using #return` on such a result, and make it before the frame opens.
+
 What is not followed is said out loud. A handle whose allocator the
 compiler cannot name — `#default` or `#return` a caller chose, a parameter,
 a package variable, `core:app`'s own frames — is not checked, and neither is
@@ -1038,7 +1083,9 @@ close. A handle kept in a struct's field, a `rawptr` (the bytes
 opened or closed on only some paths are not followed either, and neither is
 a run handed by value and answered back: `small = build(small)`, for a
 `ref []i64 build(ref []i64 out)` that grows its parameter inside a frame it rolls
-back, is not warned of.
+back, is not warned of. Nor is a whole handle handed by value to a call
+after its frame ended, or a block whose allocator is `#make`'s last argument
+rather than `using`.
 
 ### `#truncate` shortens a run where it lives
 
@@ -1069,6 +1116,26 @@ public i32 pop(^ref []i32 stack):
     i32 value = stack^[top]
     #truncate(stack^, top)
     return value
+```
+
+**Removing an element that owns, and keeping the order.** A shift,
+`xs^[k] = xs^[k + 1]`, stores over an owner, so `@ownership(full)`
+refuses it (`LNT0835`, `LNT0836`, `LNT0837`) even after the removed
+element's blocks were freed. The accepted form swaps that element to
+the end one pair at a time, then frees it there and truncates.
+
+```dado
+public type Item:
+    ref []char8 name
+
+public void remove_at(^ref []Item xs, i64 i):
+    i64 last = #len(xs^) - 1
+    for k in i..<last:
+        Item held = xs^[k]
+        xs^[k] = xs^[k + 1]
+        xs^[k + 1] = held
+    #delete(xs^[last].name)
+    #truncate(xs^, last)
 ```
 
 ### A run grows where it is, and answers its handle
@@ -1370,6 +1437,17 @@ meet the same way: an explicit width on either arm is the value's type.
 slots are `float`, adapts to a shape of the same length whose slots are
 `f32`, each slot narrowing as a scalar would. A window or a reference
 never does: `[]int` is `[]i64`, and a `[]i32` is other storage.
+
+**A number literal beside `++` takes the slot type of the other side**,
+as it does beside `+`. `a ++ b` is the slots of `a` then those of `b`,
+in one tuple, so over a `[3]f32 n` both `n ++ 1.0` and `0 ++ n` are
+`[4]f32`, and `uv ++ 0 ++ 1` over a `[2]f32 uv` is one too. A literal
+that does not fit the slots is linted as beside `+`, and a fraction
+beside integers is `ERR0504`. Only a literal adapts, with or without a
+leading minus: a named constant or an expression keeps its own type, as
+do literals beside a side whose slots differ in type and literals on
+both sides (`[1, 2, 3] ++ 4`). Write the type to join a slot of another
+one: `n ++ f64(1.0)`. DadoScript has no `++`.
 
 A generic binding binds the data: `$T` bound from an `int` argument is
 `i64`. After `is` and in a `where`, `int` and `float` still name their
@@ -2433,7 +2511,16 @@ before what is inside the brackets. An assignment fixes its place
 before the value on the right runs, so a store into an element whose
 index a call on the right moves lands where the index pointed before
 the call; a compound assignment also reads the place there, so it adds
-to the value from before the call.
+to the value from before the call. A window or a `ref []T` the call
+replaces or grows is read where the store happens, and the index is
+checked against it again; a map's slot is looked up again, since the
+call may have moved the table.
+
+A group assignment evaluates its places, then its right side, and only
+then stores, so no store of the group changes where another lands:
+`(i, a[i]) = (j, x)` writes the `a[i]` of the old `i`, and
+`(p, p^.x) = (q, x)` writes through the old `p`. Where one name is
+written as two places, the later one in the list is what stays.
 
 The order is guaranteed for every write, and for every read a write
 could change. Where two operands of an operator can each only stop the
@@ -3521,37 +3608,32 @@ project's own overlay keeps its path in the project. `-o` names the
 program, as for any package.
 
 
-## Shaders: DadoGL, reserved
+## Shaders: DadoGL, experimental
 
-DadoGL is the shader language a later increment builds. Its spellings are
-reserved now, so a program and a graphics backend written today do not change
-when it lands.
+DadoGL is the shader dialect. It is experimental and opt-in, and may change in
+any release. The guide is [`dadogl.md`](dadogl.md).
 
-### DadoGL is reserved
+### What a build does with a shader
 
-**A `.dadogl` file is a DadoGL shader unit.** DadoGL is not built yet, so a
-package directory holding one is refused, `ERR0001`, naming the file: the
-compiler recognises the file by its name and reads nothing in it.
+**A `.dadogl` file is DadoGL.** One with vertex and fragment functions, or a
+compute kernel, is one shader; one with no stage function is a library for
+others. A build without `--experimental-shader` reads none of them.
 
-**`#shader_load(Lit)` will load one** — `Lit.dadogl` in this package, or
-`#shader_load(pkg.Lit)` for one in an imported package — and answer a
-`Shader`, the trait `core:shader` declares whole today: `to_string()` for
-the text formats (WGSL, GLSL, GLSL ES, HLSL, MSL), `to_bytes()` for the
-binary ones (SPIR-V, DXIL, metallib), `format()` saying which, and the
-reflection a backend lays out its pipeline from — `entry_points()` and
-their stages, `bindings()` by group and slot, and the vertex layout,
-`vertex_attributes()` and `vertex_buffers()`. Until DadoGL is built the call
-is refused `ERR0001`, after its argument is checked to name a unit.
+**`#shader_load(Lit)` compiles `Lit.dadogl`** in this package, or
+`#shader_load(pkg.Lit)` one in an imported package, and answers a `Shader`, the
+trait `core:shader` declares. It needs `--experimental-shader` on dado build,
+run, test or check; without it the call is refused, `ERR0001`, naming the
+flag. The flag alone builds essl300 for the web, glsl410 on macOS and
+glsl330 elsewhere; `--experimental-shader=glsl430,wgsl,msl` names profiles.
 
-**A backend can be written now.** It takes a `Shader` — as a template
-parameter, or a trait value held in a slot — and nothing about it changes
-when shaders arrive; a test hands it an implementer of its own.
+**A backend reads the `Shader`.** `vendor:raylib/raylib_shader` and
+`vendor:sokol/sokol_shader` run the GL text. For WGSL or Metal, take the text
+and the reflection and drive the API yourself.
 
-**`--shader=` picks the formats** a build compiles its shaders to, a list
-from the closed set — all eight written out,
-`--shader=wgsl,glsl,essl,hlsl,msl,spirv,dxil,metallib` — one bundle may carry several. A name outside the set is
-refused, naming the set; a build asking for any of them is told DadoGL is
-not built yet.
+**`--shader=` is not that flag.** It names formats from the closed set
+`wgsl,glsl,essl,hlsl,msl,spirv,dxil,metallib` and is still reserved: a name
+outside the set is refused, naming the set, and a build naming any is refused
+`ERR0001`, with `--experimental-shader` or without.
 
 
 ## DadoScript: one tree, two dialects
@@ -3626,6 +3708,14 @@ and `!=`; a value is made a string only by `string(x)`, so
 any number of those four types and write them with no separator. A fixed
 array, `[2]float`, is Dado's too: a value, with Dado's operators slot by
 slot (see *Fixed arrays*).
+
+Dado's compiler math functions are a script's bare names, `sin(x)` and `min(a, b)`, until a declaration of the same name shadows one. A script's math
+is JavaScript's, whether or not its arguments are constants: `min(0.0, -0.0)` is `-0.0` and
+`max(-0.0, 0.0)` is `0.0` in either order, a NaN argument makes `min` and `max` answer NaN,
+`pow(1.0, x)` of a NaN and `pow(±1.0, ±inf)` are NaN, `round` takes a half away from zero,
+and `fma(a, b, c)` is `a * b + c`, rounded twice. `sin`, `pow`, `exp`, `log` and the others
+JavaScript leaves to its engine are computed by that engine as the program runs, so their
+last bits may differ between engines.
 
 What DadoScript will have and the checker does not check yet is refused
 `ERR0001`, naming it. A script may import a Dado package, and calls its
@@ -4045,6 +4135,33 @@ its type is checked: `int(a) + 1`, not `a + 1`, and `if bool(a):`, not
 truthiness, so `bool(n)` of an `int` is refused, naming `n != 0`. `string(a)` and `print`
 write whatever it holds.
 
+**A record in an `any` keeps its field names**, alone or in a record, an
+array, a map or an instance: after `any a = p`, `a.name` reads the slot
+`p.name` does, and writes it in `a`'s own copy. A name it has no field of
+reads as a missing member of any object, `undefined`. `P q = a` takes it
+back, each slot checked. It prints as before, and to JavaScript it is the
+list of its slots. A field named `length`, `constructor` or `slice` is not
+reached by name through an `any`. A record a Dado function answers to a
+script has the Dado type's names, `r.name`.
+
+**An `any` cannot break a type.** An array, a map or a tuple that typed
+code holds — one taken out of an `any` as `[]int`, or a `[]int` put into
+one — keeps its types while an `any` or a `[]any` holds it too: a store,
+an append, an insert, a `fill`, a `resize` or a JavaScript `push`,
+`splice` or `set` through them that would give it something else raises a
+fault where it is written, `a []int cannot hold "text", which is not an
+int`. A `[]any` nothing typed holds takes anything.
+
+**An instance in an `any` keeps its fields' types**: `a.count = "text"`
+raises `S.Box.count cannot hold "text", which is not an int`. What is read
+through an `any` — an index, a field, `get`, `at`, `pop`, `shift`, or what a
+method of an instance answers — keeps the type its holder gives it, so
+`a.items.push(1)` raises where `items` is a `[]string`. Two writes are not
+checked: into a container that typed code added to an outer one and that is
+then read from a `[]any` itself (`outer[1].push("text")`), not through an
+`any`; and a tuple written into a `[]P` through an `any` is checked but
+takes no field names.
+
 **`globalThis` is an `any`**: the engine's global object, the door to
 what the host provides — `globalThis.Math.sqrt(2.0)`, converted where it
 is used, `float r = globalThis.Math.sqrt(2.0)`.
@@ -4458,6 +4575,24 @@ refused at the script's call (`ERR1206`): a script's failure carries a
 number and a message and not a Dado enum, so the script calls a `!T`
 function that calls it and fails with the code's number.
 
+**A script may call a generic function.** The types of the call's
+arguments bind it, and the call crosses into that instance as into any
+function: `int` binds `i64`, `float` `f64`, `string` a string, an array
+and a map the same of what they hold, and a record Dado answered that
+record. Where a binder is the element of a slice, as in `[]const $T`, and
+the argument is a script's `string`, it binds `char16`: a generic text
+function such as `strings.find` counts in the script's own positions,
+those of `s.index_of` and `s[i]`, while a function that takes a plain
+`[]const char8` counts in bytes. A binder no argument fixes (`ERR0504`),
+an `any` argument (`ERR1201`), and a generic over a count, a default, a
+pack, a trait or a function (`ERR1206`) are refused. A reload that asks
+for an instance the running program does not have is refused naming it,
+such as `mine.last$f64`.
+
+A `ref` answered, a new string or array, is the script's once the function
+returns: the glue copies it into the script and ends it, as `#delete`
+would, so answer a block the program keeps as `#copy` of it.
+
 The script passes its own values and the compiler converts them. A
 script's `int` is Dado's, so it adapts to the width it meets as a Dado
 `int` does: an int passed to a narrower integer wraps, as Dado's written
@@ -4712,7 +4847,8 @@ the declaration as it names a Dado function: `Dir` of its package,
 script's own enum member is the string of its name — or, when no member
 names it, as its number, so every value of the enum crosses and comes
 back as itself. A value two members name crosses as the one declared
-first. `Dir(5)` makes one of a number and `int(d)` reads one's number;
+first. A field, slot or local of one written without a value holds its
+first member. `Dir(5)` makes one of a number and `int(d)` reads one's number;
 two compare with `==`, one keys a map, and one prints as its member's name
 or its number. It is open, as Dado holds it, so a script's `switch` over
 one needs `else`, as Dado's does. Passing an `int` where the signature
@@ -4800,8 +4936,18 @@ allocator, at the width of the run that receives it: `ref []char16 s =
 held.name()` takes the units as they are, `ref []char32` the code points,
 and `ref []char8`, or a place that names no width — `auto`, an argument
 of `fmt.println` — UTF-8. An answer is never a view: one bound to
-`[]const char16` is a new `ref []char16` lent as it. A field and a
+`[]const char16` is a new `ref []char16` lent as it. A union's member has
+no `ref` to say so, so what a member of an answered union views — text, a
+slice, the text a map's values hold — is a new copy on the ambient
+allocator, and lasts as long as that allocator keeps it: nothing
+`#delete`s a view, so answer such unions under an arena where it matters. A field and a
 script's package function take a `[]const char8` only.
+
+An answer that owns memory is bound and then freed: a map, and a tuple's text
+and slices, with `#delete`; what a union's member views, and a `cstring`,
+with the arena or other allocator it was made on. `_ = s.table()` drops one
+unfreed, and `--ownership=closure` does not report that for a map, a tuple
+or a union.
 
 **A matrix and a `#soa` array are the arrays they are.** A matrix
 `[R,C]T` is the shape it tags, `[C][R]T` — its columns, each of its rows,

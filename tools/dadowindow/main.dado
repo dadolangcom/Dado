@@ -1,0 +1,501 @@
+// The window of `dado shader --window`: the shader's picture, and on Tab a panel of its uniforms
+// beside it. Everything about shaders is decided by the tool's `--serve`, which this asks for each
+// picture that differs.
+//
+//     dado-shader-view [options] -- COMMAND...    (started by `dado shader FILE.dadogl --window`)
+package main
+
+import "../dadoshader/softgpu"
+import "core:fmt"
+import "core:mem/arena"
+import "core:os"
+import "core:os/fs"
+import "core:strings"
+import "core:time"
+import "vendor:sokol/sokol_app"
+
+foreign "platform.h":
+    private bool vp_open(bool top, bool accessory, bool placed, i32 x, i32 y, i32 width, i32 height)
+    private void vp_ready()
+    private void vp_tick(i32 frames)
+    private void vp_above(bool on)
+    private void vp_resize(i32 w, i32 h, f32 dpi)
+    private void vp_closing()
+    private i32 vp_x()
+    private i32 vp_y()
+    private void vp_start(rawptr argv)
+    private void vp_send(rawptr p, i64 n)
+    private i64 vp_reply_size()
+    private bool vp_reply(rawptr p, i64 n)
+    private void vp_stop()
+    private i64 vp_stamp(rawptr watch)
+
+// The panel is no lower than this; the picture keeps its own size above the rest.
+private const i32 PANEL_HEIGHT = 340
+
+private type Window:
+    f64 time
+    f64 yaw
+    f64 pitch
+    f64 mouse_x
+    f64 mouse_y
+    i32 pic_w            // the picture, CSS px
+    i32 pic_h
+    bool top
+    bool paused
+    bool accessory
+    bool sized
+    bool placed
+    i32 x
+    i32 y
+    []const char8 capture
+    []const char8 watch
+    []const char8 cache
+    ref []u8 watch_z
+    bool dirty
+    bool dragging
+    i64 stamp
+    f64 since_check
+    i32 frames
+    // the window's size as last seen and as last asked for
+    i32 seen_w
+    i32 seen_h
+    i32 asked_w
+    i32 asked_h
+    // the panel's frame
+    bool page_ready
+    bool page_failed
+    u32 panel_fbo
+    u32 panel_rbo
+    i32 panel_w
+    i32 panel_h
+    bool present
+    f32 mx                // the pointer, CSS px of the window
+    f32 my
+    bool in_panel
+    time.Instant start
+    arena.Arena scratch   // what one answer or one picture takes
+    [2]arena.Arena fields
+    i64 which
+
+private Window W
+private Drawing D
+private Panel P
+private [][]const char8 SERVER
+
+private f64 now_ms():
+    return time.as_seconds_f64(time.elapsed(W.start)) * 1000.0
+
+private f32 dpi():
+    f32 d = sokol_app.sapp_dpi_scale()
+    return d if d > 0.0 else 1.0
+
+private i32 css(i32 device):
+    return i32(f32(device) / dpi() + 0.5)
+
+private i32 device(i32 size):
+    return i32(f32(size) * dpi() + 0.5)
+
+// --- the tool behind the window --------------------------------------------------------
+
+private void send([]const char8 text):
+    ref []u8 b = terminated(text)
+    vp_send(rawptr(&b[0]), #len(text))
+
+private void title([]const char8 state):
+    []const char8 name = W.watch[strings.last_index_of(W.watch, '/') + 1..<#len(W.watch)]
+    ref []u8 t = terminated(#format(name, " - " if #len(state) > 0 else "", state))
+    sokol_app.sapp_set_window_title(cstring(rawptr(&t[0])))
+
+// Whatever the panel has to say, then a request for a picture, and its answer. Everything an
+// answer is taken apart into is given back before the next one.
+private void ask(bool reload):
+    f64 before = now_ms()
+    ref []u8 p
+    ref []Record2 rs
+    bool ok = false
+    i64 n = 0
+    using arena.allocator(&W.scratch):
+        if #len(P.outbox) > 0:
+            send(P.outbox[:])
+        send(#format("frame ", W.time, " ", W.yaw, " ", W.pitch, " ", W.mouse_x, " ", W.mouse_y, " ", W.pic_w, " ", W.pic_h, " ", 1 if reload else 0, "\n"))
+        n = vp_reply_size()
+        if n > 0:
+            p = #make([]u8, n)
+            if vp_reply(rawptr(&p[0]), n) && records(p[:], &rs): ok = apply(&D, p[:], rs, reload)
+    if #len(P.outbox) > 0: #truncate(P.outbox, 0)
+    if n < 0:
+        fmt.eprintln("dado shader: the tool behind the window stopped")
+        sokol_app.sapp_quit()
+    if ok:
+        for r in rs:
+            if r.tag < 26: continue
+            []const u8 body = p[r.at..<r.at + r.len]
+            if r.tag == 26:
+                // The fields of the answer before stay whole while these are read.
+                W.which = 1 - W.which
+                arena.reset(&W.fields[W.which])
+                ref []Field next
+                []const char8 shape = ""
+                using arena.allocator(&W.fields[W.which]):
+                    next = read_fields(text_of(body))
+                    shape = shape_of(next)
+                take_fields(&P, next, shape)
+            else if r.tag == 27: set_note(&P, text_of(body))
+            else if r.tag == 28:
+                ref []u8 clip = terminated(text_of(body))
+                sokol_app.sapp_set_clipboard_string(cstring(rawptr(&clip[0])))
+    arena.reset(&W.scratch)
+    if P.open && !reload: log_line(#format("asked ", i64(now_ms() - before), " ms"))
+    if reload:
+        title("" if ok else "error, showing the last good picture (see the terminal)" if D.loaded else "error (see the terminal)")
+        if ok && W.frames > 0: fmt.eprintln("dado shader: reloaded")
+
+// --- the panel -------------------------------------------------------------------------
+
+private void show_page():
+    if !P.open || !W.page_ready: return
+    P.stale = false
+    f64 before = now_ms()
+    []const char8 html = page_html(&P.look, P.fields, P.note)
+    i32 h = css(sokol_app.sapp_height())
+    page_show(html, i32(PANEL_WIDTH), h, dpi())
+    page_step(now_ms())
+    log_line(#format("shown in ", i64(now_ms() - before), " ms"))
+    log_page()
+    // The pointer is still where it was.
+    if W.in_panel: page_move(W.mx - f32(W.pic_w), W.my, 0, now_ms())
+    W.present = true
+
+// For the tests: with DADO_PANEL_LOG set, where each thing on the page is, in window CSS px.
+private void log_box([]const char8 id, []const char8 what):
+    [4]f32 b
+    if page_box(id, &b): fmt.eprintln("panel: ", id, " ", i32(b[0]) + W.pic_w, " ", i32(b[1]), " ", i32(b[2]), " ", i32(b[3]), " ", what)
+
+private bool logging():
+    try ref []char8 wanted = os.get_env("DADO_PANEL_LOG") else: return false
+    return #len(wanted) > 0
+
+private void log_line([]const char8 text):
+    if logging(): fmt.eprintln("panel: ", text)
+
+private void log_page():
+    if !logging(): return
+    fmt.eprintln("panel: page ", W.pic_w, " ", W.pic_h)
+    for i in 0..<#len(P.fields):
+        Field f = P.fields[i]
+        log_box(#format("n", i), #format(f.name, " held=", f.held, " fed=", f.fed))
+        for k in 0..<f.n * (f.cols if f.cols > 0 else 1):
+            log_box(cell_id(i, k), #format(f.name, " ", value_text(&P.look, &f, k)))
+        log_box(#format("sw", i), f.name)
+    for g in 0..<#len(P.look.groups):
+        log_box(#format("g", g), P.look.groups[g])
+    for id in ["save", "copy", "scrub", "sv", "hue"]:
+        log_box(id, "")
+    log_line("end")
+
+private void resize_window(i32 w, i32 h):
+    W.asked_w = w
+    W.asked_h = h
+    vp_resize(w, h, dpi())
+
+private void toggle_panel():
+    if !W.page_ready && !W.page_failed:
+        W.page_ready = page_setup()
+        W.page_failed = !W.page_ready
+        if W.page_failed: fmt.eprintln("dado shader: the panel could not be set up")
+    if !W.page_ready: return
+    commit(&P)
+    P.open = !P.open
+    W.in_panel = false
+    if P.open:
+        resize_window(W.pic_w + i32(PANEL_WIDTH), #max(W.pic_h, PANEL_HEIGHT))
+        P.stale = true
+    else: resize_window(W.pic_w, W.pic_h)
+
+// A size the person (or the window manager) chose, not one asked for here, sets the picture's.
+private void follow_window():
+    i32 w = css(sokol_app.sapp_width())
+    i32 h = css(sokol_app.sapp_height())
+    if w == W.seen_w && h == W.seen_h: return
+    if w != W.asked_w || h != W.asked_h:
+        if w != W.seen_w: W.pic_w = #max(w - (i32(PANEL_WIDTH) if P.open else i32(0)), 1)
+        if h != W.seen_h: W.pic_h = #max(h, 1)
+        W.asked_w = w
+        W.asked_h = h
+        W.dirty = true
+    W.seen_w = w
+    W.seen_h = h
+    P.stale = P.stale || P.open
+    W.present = true
+
+private void panel_draw():
+    if P.stale: show_page()
+    i32 pw = device(i32(PANEL_WIDTH))
+    i32 ph = sokol_app.sapp_height()
+    page_gl_changed()
+    bool painted = page_paint(now_ms())
+    if pw != W.panel_w || ph != W.panel_h:
+        W.panel_w = pw
+        W.panel_h = ph
+        panel_frame(&W.panel_fbo, &W.panel_rbo, pw, ph)
+        W.present = true
+    if painted || W.present:
+        page_gl_changed()
+        page_present(W.panel_fbo, pw, ph)
+        W.present = false
+    copy_to_window(W.panel_fbo, pw, ph, device(W.pic_w), 0, pw, ph)
+
+// --- sokol_app -------------------------------------------------------------------------
+
+private void init():
+    drawing_setup(&D)
+    vp_ready()
+    W.seen_w = css(sokol_app.sapp_width())
+    W.seen_h = css(sokol_app.sapp_height())
+    W.asked_w = W.seen_w
+    W.asked_h = W.seen_h
+    W.pic_w = W.seen_w
+    W.pic_h = W.seen_h
+    W.start = time.instant()
+    W.stamp = vp_stamp(rawptr(&W.watch_z[0]))
+    ask(true)
+
+private void write_capture():
+    ref []u8 px = picture_bytes(&D)
+    try fs.write_bytes(W.capture, px[:]) else: fmt.eprintln("dado shader: cannot write ", W.capture)
+    fmt.eprintln("dado shader: captured ", D.width, "x", D.height)
+
+private void frame():
+    W.frames += 1
+    vp_tick(W.frames)
+    follow_window()
+    f64 dt = sokol_app.sapp_frame_duration()
+    if dt > 0.1: dt = 0.1
+    W.since_check += dt
+    bool asked = false
+    if W.since_check > 0.2:
+        W.since_check = 0.0
+        i64 now = vp_stamp(rawptr(&W.watch_z[0]))
+        if now != W.stamp:
+            W.stamp = now
+            ask(true)
+            asked = true
+    bool moving = D.loaded && D.animated && !W.paused
+    if moving: W.time += dt
+    if P.open: tick(&P, W.time)
+    if !asked && D.loaded && (moving || W.dirty || #len(P.outbox) > 0):
+        ask(false)
+        W.dirty = false
+    i32 fw = sokol_app.sapp_width()
+    i32 fh = sokol_app.sapp_height()
+    using arena.allocator(&W.scratch):
+        draw_picture(&D, W.pic_w, W.pic_h)
+    arena.reset(&W.scratch)
+    clear_window(fw, fh)
+    i32 dw = device(W.pic_w)
+    i32 dh = device(W.pic_h)
+    copy_to_window(D.frame, W.pic_w, W.pic_h, 0, fh - dh, dw, dh)
+    if P.open: panel_draw()
+    if #len(W.capture) > 0 && W.frames == 5:
+        write_capture()
+        sokol_app.sapp_request_quit()
+
+private void pause():
+    W.paused = !W.paused
+    title("paused" if W.paused else "")
+
+private void key(sokol_app.sapp_keycode k, bool shortcut, bool repeat):
+    if P.open && typing(&P):
+        // Space, T, Esc and the rest belong to the number being typed.
+        if k == sokol_app.sapp_keycode.SAPP_KEYCODE_ENTER || k == sokol_app.sapp_keycode.SAPP_KEYCODE_KP_ENTER: commit(&P)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_ESCAPE: typed_cancel(&P)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_BACKSPACE: typed_back(&P)
+        else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_TAB && !repeat: commit(&P)
+        return
+    if repeat: return
+    if k == sokol_app.sapp_keycode.SAPP_KEYCODE_TAB: toggle_panel()
+    else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_SPACE: pause()
+    else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_T:
+        W.top = !W.top
+        vp_above(W.top)
+        title("on top" if W.top else "not on top")
+    else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_O && !repeat:
+        []const char8 name = show_next(&D)
+        if #len(name) > 0: title(#format("showing ", name))
+    else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_ESCAPE: sokol_app.sapp_request_quit()
+    else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_S: P.outbox = #append(#append(#append(#append(#append(P.outbox, 's'), 'a'), 'v'), 'e'), '\n')
+    else if k == sokol_app.sapp_keycode.SAPP_KEYCODE_C: P.outbox = #append(#append(#append(#append(#append(P.outbox, 'c'), 'o'), 'p'), 'y'), '\n')
+
+private bool on_panel(f32 x):
+    return P.open && x >= f32(W.pic_w)
+
+private void event(^const sokol_app.sapp_event e):
+    sokol_app.sapp_event_type t = e^.type_
+    bool shift = (e^.modifiers & sokol_app.SAPP_MODIFIER_SHIFT) != 0
+    f32 x = e^.mouse_x / dpi()
+    f32 y = e^.mouse_y / dpi()
+    f32 left = x - f32(W.pic_w)
+    f64 now = now_ms()
+    if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_KEY_DOWN:
+        key(e^.key_code, (e^.modifiers & (sokol_app.SAPP_MODIFIER_CTRL | sokol_app.SAPP_MODIFIER_SUPER)) != 0, e^.key_repeat)
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_CHAR:
+        if P.open && e^.char_code < 128: typed_char(&P, char8(e^.char_code))
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_MOUSE_DOWN:
+        if e^.mouse_button != sokol_app.sapp_mousebutton.SAPP_MOUSEBUTTON_LEFT: return
+        W.mx = x
+        W.my = y
+        if on_panel(x):
+            if P.stale: show_page()
+            page_move(left, y, 0, now)
+            page_down(left, y, 0, now)
+            []const char8 under = page_under("data-a")
+            log_line(#format("press ", i32(x), " ", i32(y), " on `", under, "`"))
+            press(&P, under, left, y, now, &W.time, &W.paused)
+        else if x < f32(W.pic_w) && y < f32(W.pic_h):
+            commit(&P)
+            W.dragging = true
+        else: commit(&P)
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_MOUSE_UP:
+        W.dragging = false
+        if P.open && W.page_ready:
+            page_up(left, y, 0, now)
+            release(&P)
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_MOUSE_MOVE:
+        W.mx = x
+        W.my = y
+        if P.open && W.page_ready:
+            if on_panel(x):
+                W.in_panel = true
+                page_move(left, y, 0, now)
+            else if W.in_panel:
+                W.in_panel = false
+                page_leave(now)
+            drag(&P, left, y, shift, &W.time, &W.paused)
+        if W.dragging:
+            W.yaw += f64(e^.mouse_dx) * 0.01
+            W.pitch += f64(e^.mouse_dy) * 0.01
+            W.mouse_x = f64(e^.mouse_x) / f64(device(W.pic_w))
+            W.mouse_y = f64(e^.mouse_y) / f64(device(W.pic_h))
+            W.dirty = true
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_MOUSE_SCROLL:
+        if on_panel(x) && W.page_ready:
+            page_wheel(left, y, -e^.scroll_x * 40.0, -e^.scroll_y * 40.0, 0, now)
+            log_page()
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_RESIZED: W.dirty = true
+    else if t == sokol_app.sapp_event_type.SAPP_EVENTTYPE_QUIT_REQUESTED: closing()
+
+private void closing():
+    vp_closing()
+    if #len(W.capture) > 0: return
+    []const char8 place = #format(vp_x(), " ", vp_y(), " ", W.pic_w, " ", W.pic_h, "\n")
+    ref []u8 b = #make([]u8, #len(place))
+    for i in 0..<#len(place):
+        b[i] = u8(place[i])
+    try fs.write_bytes(#format(W.cache, "/window"), b[:]) else: return
+
+private void cleanup():
+    vp_stop()
+
+// Errors only: the rest is sokol talking to its author.
+private void logged(cstring tag, u32 level, u32 item, cstring message, u32 line, cstring file, rawptr user):
+    if level > 1: return
+    []const char8 what = strings.from_cstring(message)
+    fmt.eprintln("dado shader: ", strings.from_cstring(tag), ": ", what, " (item ", item, ", line ", line, ")")
+
+// --- starting --------------------------------------------------------------------------
+
+private void restore_place():
+    try ref []char8 text = fs.read_file(#format(W.cache, "/window")) else: return
+    ref [][]const char8 w = strings.split(strings.trim(text[:]), " ")
+    if #len(w) != 4: return
+    i32 width = i32(number_or(w[2], 0.0))
+    i32 height = i32(number_or(w[3], 0.0))
+    if width < 64 || height < 64 || width > 8192 || height > 8192: return
+    W.x = i32(number_or(w[0], 0.0))
+    W.y = i32(number_or(w[1], 0.0))
+    W.placed = true
+    if !W.sized:
+        W.pic_w = width
+        W.pic_h = height
+
+int main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    W.time = 1.5
+    W.yaw = 0.6
+    W.pitch = 0.45
+    W.scratch = arena.over(#heap)
+    W.fields[0] = arena.over(#heap)
+    W.fields[1] = arena.over(#heap)
+    P.temp = arena.over(#heap)
+    W.mouse_x = 0.5
+    W.mouse_y = 0.5
+    W.pic_w = 480
+    W.pic_h = 360
+    W.top = true
+    W.watch = "shader.dadogl"
+    W.cache = "/tmp"
+    P.look.editing = -1
+    P.look.picking = -1
+    P.look.span = 10.0
+    i64 i = 1
+    for i < #len(args) && args[i] != "--":
+        []const char8 a = args[i]
+        []const char8 v = args[i + 1] if i + 1 < #len(args) else ""
+        i += 1
+        if a == "--no-top": W.top = false
+        else if a == "--paused": W.paused = true
+        else if a == "--accessory": W.accessory = true
+        else if a == "--sized": W.sized = true
+        else:
+            i += 1
+            if a == "--time": W.time = number_or(v, W.time)
+            else if a == "--yaw": W.yaw = number_or(v, W.yaw)
+            else if a == "--pitch": W.pitch = number_or(v, W.pitch)
+            else if a == "--size":
+                ref [][]const char8 s = strings.split(v, "x")
+                if #len(s) == 2:
+                    W.pic_w = i32(number_or(s[0], 480.0))
+                    W.pic_h = i32(number_or(s[1], 360.0))
+            else if a == "--capture": W.capture = v
+            else if a == "--watch": W.watch = v
+            else if a == "--cache": W.cache = v
+    if i + 1 >= #len(args):
+        fmt.eprintln("usage: started by `dado shader FILE.dadogl --window`")
+        return 2
+    W.watch_z = terminated(W.watch)
+    P.look.clock = W.time
+    if W.time * 2.0 > P.look.span: P.look.span = W.time * 2.0
+    if #len(W.capture) == 0: restore_place()
+    if !vp_open(W.top, W.accessory, W.placed, W.x, W.y, W.pic_w, W.pic_h):
+        fmt.eprintln("dado shader: there is no display for a window here; run it without --window for a still (-o picture.png)")
+        return 1
+    // The command behind the window, as C takes it.
+    ref []rawptr command
+    ref [][]u8 held
+    for k in i + 1..<#len(args):
+        held = #append(held, terminated(args[k]))
+    for k in 0..<#len(held):
+        command = #append(command, rawptr(&held[k][0]))
+    rawptr none = nil
+    command = #append(command, none)
+    vp_start(rawptr(&command[0]))
+    sokol_app.sapp_desc d
+    d.init_cb = init
+    d.frame_cb = frame
+    d.event_cb = event
+    d.cleanup_cb = cleanup
+    d.width = W.pic_w
+    d.height = W.pic_h
+    d.window_title = "dado shader"
+    d.sample_count = 1
+    d.swap_interval = 1
+    d.high_dpi = true
+    d.depth_format = sokol_app.sapp_pixel_format.SAPP_PIXELFORMAT_NONE
+    d.enable_clipboard = true
+    d.clipboard_size = 65536
+    d.gl.major_version = 4
+    d.gl.minor_version = 1
+    d.logger.func = logged
+    sokol_app.sapp_run(&d)
+    return 0

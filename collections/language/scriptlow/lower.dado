@@ -1,0 +1,506 @@
+// DadoScript's D_SCRIPT functions rewritten as D_DADO ones over the runtime's heap, slice 1:
+// classes, fields, methods, `init`, `extends`, int, float, bool, string, printing and failures.
+@ownership(full)
+package scriptlow
+
+import "language:check"
+import "language:index"
+import "language:ir"
+import "language:syntax"
+import "language:types"
+import "core:strings"
+
+// A class as lowered: its number (preorder, so a class's subclasses follow it) and record.
+// A cast of an `any` to an array or map, kept until every box of the program is known.
+type Cast: (u32 fi, u32 node, bool array)
+// A class an `any` may meet, the number of the type it is spelt as, and its fields' names.
+type CellSpell: (u32 cls, u32 k, []const char8 names)
+// A record's cell class that entered an `any`.
+type CellRecord: (u32 cls, u32 ty)
+// A name asked of an `any`, by `.name` or not.
+type Asked: (u32 fi, u32 node, []const char8 name, bool member)
+
+type Class:
+    u32 num
+    u32 end          // one past the numbers of its subclasses
+    u32 parent       // a class index, or NONE
+    u32 rec          // the record type, and a pointer to it
+    u32 ptr
+    u32 size
+    i64 fields_fn    // the field initialisers' function, or -1
+    bool hier        // has a parent or a subclass
+    ref []u32 ftys   // script types, in slot order
+    ref []u32 offs
+    bool made        // the lowering's own: a closure or a cell
+    bool cyclic      // of such a one: can be on a cycle
+    u32 cell         // of a cell: the script type it holds, else 0
+
+    void free(^self):
+        #delete(self.ftys)
+        #delete(self.offs)
+
+// A script function.
+type Info:
+    bool script
+    u32 cls          // class index
+    u32 decl         // the method's, or NONE for the field initialisers
+    bool fails
+    bool task        // `async`: a call answers its task
+    ref []u32 edges
+    ref []u32 owned  // a task's: the slots its counted body releases
+    // A function value's: the function whose IR holds its body and where, the method a thunk
+    // runs, its type, its class, and the slots it holds.
+    bool lambda
+    u32 host
+    u32 head
+    u32 bound
+    u32 fnty
+    u32 clo
+    ref []u32 caps
+
+    void free(^self):
+        #delete(self.edges)
+        #delete(self.owned)
+        #delete(self.caps)
+
+type Lower:
+    ^check.World w
+    // What the boxes of `any` may hold, and the casts that depends on.
+    bool boxed_record
+    bool boxed_loose
+    ref []Cast casts
+    ref [][]const char8 spells
+    ref []CellSpell cell_spells
+    ref []CellRecord cell_records
+    ref []u32 shown  // the classes printed or read by name
+    ref []Asked asked
+    ref [][]const char8 unread  // field names an `any` cannot answer
+    u32 aty          // the type of an `any`, `SlowAny`
+    ref []Class classes
+    ref []u32 order  // class indices by number
+    ref []Info fns
+    ref []bool cycle // by function
+    {[]const char8: u32} shim
+    {u64: u32} stmt
+    ref [][]const char8 lits  // the string literals, by number
+    {[]const char8: u32} lit_ids
+    u32 rty          // the counted type, `SlowR`
+    u32 vmty         // `^SlowVm`
+    bool early       // frames record their places before they call
+    // Every refusal, the first of each statement.
+    ref [][]const char8 refused
+    ref [][]const char8 refused_at
+
+    void free(^self):
+        for &e in self.classes:
+            e^.free()
+        #delete(self.classes)
+        for &e in self.fns:
+            e^.free()
+        #delete(self.fns)
+        #delete(self.order)
+        #delete(self.casts)
+        #delete(self.spells)
+        #delete(self.cell_spells)
+        #delete(self.cell_records)
+        #delete(self.shown)
+        #delete(self.asked)
+        #delete(self.unread)
+        #delete(self.cycle)
+        #delete(self.shim)
+        #delete(self.stmt)
+        #delete(self.lits)
+        #delete(self.lit_ids)
+        #delete(self.refused)
+        #delete(self.refused_at)
+
+private []const char8 pkg_name(^check.World w, u32 d):
+    u32 n = w^.p.pkgs[w^.decls[d].pkg].name
+    return check.name_of(w, n) if n != check.NONE else "main"
+
+private []const char8 class_name(^Lower lw, u32 ci):
+    return check.name_of(lw^.w, lw^.w^.decls[lw^.w^.classes[ci].decl].name)
+
+// `pkg.Class.method`, as a trace names a function.
+[]const char8 full_name(^Lower lw, u32 ci, u32 m):
+    u32 d = lw^.w^.classes[ci].decl
+    []const char8 meth = check.name_of(lw^.w, lw^.w^.decls[m].name)
+    return index.keep(#format(pkg_name(lw^.w, d), ".", class_name(lw, ci), ".", meth))
+
+bool refused_any(^Lower lw):
+    return #len(lw^.refused) > 0
+
+// Keeps `what` unless something is already refused at `at`, a place or `what` itself.
+private void note(^Lower lw, []const char8 at, []const char8 what):
+    for x in lw^.refused_at:
+        if x == at: return
+    lw^.refused_at = #append(lw^.refused_at, at)
+    lw^.refused = #append(lw^.refused, what)
+
+void refuse(^Lower lw, u32 fi, u32 node, []const char8 what):
+    ^check.World w = lw^.w
+    ^ir.Fn f = &w^.fns[fi]
+    u32 sn = statement(lw, f^.file, node)
+    check.Where at = check.where(w, f^.file, f^.item, sn)
+    []const char8 who = ""
+    if i64(fi) < #len(lw^.fns) && lw^.fns[fi].script:
+        u32 ci = lw^.fns[fi].cls
+        u32 m = lw^.fns[fi].decl
+        if ci != check.NONE:
+            who = full_name(lw, ci, m) if m != check.NONE else index.keep(#format(class_name(lw, ci), "'s fields"))
+            who = index.keep(#format(" in ", who))
+    []const char8 place = index.keep(#format(w^.p.files[f^.file].path, ":", at.line, ":", at.col))
+    note(lw, place, index.keep(#format(place, who, ": ", what)))
+
+// ── statements ──────────────────────────────────────────────────────────
+
+// Which statement each node of a file belongs to, as `lower/js.dado` places a line.
+private void stmts(^Lower lw, u32 file, u32 n, u32 cur):
+    if n == check.NONE: return
+    ^syntax.Ast a = &lw^.w^.p.files[file].a
+    u8 g = a^.tag[n]
+    u32 s = cur
+    if g >= syntax.S_RETURN && g <= syntax.S_ASSERT && g != syntax.S_VIEW && g != syntax.S_BIND && g != syntax.S_CASE && g != syntax.S_TRY_ELSE && g != syntax.S_WHEN_ARM: s = n
+    if g == syntax.N_VAR: s = n
+    if cur != check.NONE && a^.tag[cur] == syntax.S_TRY && a^.a[cur] == n: s = cur
+    lw^.stmt[(u64(file) << 32) | u64(n)] = s
+    ref []u32 ks
+    a^.kids(n, &ks)
+    for k in ks:
+        stmts(lw, file, k, s)
+    #delete(ks)
+
+u32 statement(^Lower lw, u32 file, u32 n):
+    u64 key = (u64(file) << 32) | u64(n)
+    if !(key in lw^.stmt): return n
+    try u32 s = lw^.stmt[key] else: return n
+    return s if s != check.NONE else n
+
+// ── types ───────────────────────────────────────────────────────────────
+
+u32 class_of_ty(^Lower lw, u32 ty):
+    if ty == ir.NONE: return check.NONE
+    return check.s_class_of_ty(lw^.w, ty)
+
+// An enum is held as its name, so it is a string to what runs.
+bool is_string(^Lower lw, u32 ty):
+    return ty == lw^.w^.sstr || is_enum(lw, ty)
+
+bool is_int(u32 ty):
+    return ty == u32(types.P_INT) || ty == u32(types.P_I64) || ty == u32(types.P_I32)
+
+bool is_float(u32 ty):
+    return ty == u32(types.P_FLOAT) || ty == u32(types.P_F64)
+
+// Whether a value of script type `ty` is a counted reference: a `u32` in the heap.
+bool is_ref(^Lower lw, u32 ty):
+    return is_string(lw, ty) || is_task(lw, ty) || is_error(lw, ty) || is_location(lw, ty) || class_of_ty(lw, ty) != check.NONE || check.s_fn(lw^.w, ty) || is_container(lw, ty)
+
+// The lowered type of a script type, or NONE when none is compiled yet.
+u32 low_ty(^Lower lw, u32 ty):
+    if ty == ir.NONE: return ir.NONE
+    if ty == u32(types.P_VOID) || ty == u32(types.P_BOOL) || is_int(ty) || is_float(ty): return ty
+    // A value narrowed for a Dado parameter is a temp of that type.
+    if ty >= u32(types.P_I8) && ty <= u32(types.P_F32): return ty
+    if is_ref(lw, ty): return lw^.rty
+    if is_any(lw, ty): return lw^.aty
+    if is_record(lw, ty): return record_ty(lw, ty)
+    return ir.NONE
+
+u32 bytes_of(^Lower lw, u32 ty):
+    if ty == u32(types.P_BOOL): return 1
+    if is_ref(lw, ty) || ty == u32(types.P_I32): return 4
+    return 8
+
+// ── the shim ────────────────────────────────────────────────────────────
+
+// The function of the runtime shim the driver added, by its name.
+u32 shim(^Lower lw, []const char8 name):
+    if name in lw^.shim:
+        try u32 i = lw^.shim[name] else: return 0
+        return i
+    refuse_plain(lw, index.keep(#format("internal error: the compiled runtime has no `", name, "`")))
+    return 0
+
+void refuse_plain(^Lower lw, []const char8 what):
+    note(lw, what, what)
+
+private void index_shim(^Lower lw):
+    ^check.World w = lw^.w
+    // The runtime's package alone names what the lowering calls.
+    u32 rt = check.NONE
+    []const char8 at = index.compiled_dir(w^.p.root)
+    for p in 0..<u32(#len(w^.p.pkgs)):
+        if w^.p.pkgs[p].key == at: rt = p
+    for i in 0..<#len(w^.fns):
+        u32 d = w^.jobs[i].decl
+        if d == check.NONE || rt == check.NONE || w^.p.files[w^.fns[i].file].pkg != rt: continue
+        []const char8 nm = check.name_of(w, w^.decls[d].name)
+        if strings.starts_with(nm, "slow_") || strings.starts_with(nm, "rt_"):
+            lw^.shim[nm] = u32(i)
+
+// ── classes ─────────────────────────────────────────────────────────────
+
+private void number(^Lower lw, u32 ci, u32 depth):
+    if depth > 1000: return
+    lw^.classes[ci].num = u32(#len(lw^.order))
+    lw^.order = #append(lw^.order, ci)
+    for k in 0..<#len(lw^.classes):
+        if lw^.classes[k].parent == ci: number(lw, u32(k), depth + 1)
+    lw^.classes[ci].end = u32(#len(lw^.order))
+
+private void refuse_class(^Lower lw, u32 ci, []const char8 what):
+    ^check.World w = lw^.w
+    u32 d = w^.classes[ci].decl
+    u32 f = w^.decls[d].file
+    check.Where at = check.where(w, f, 0, w^.decls[d].node)
+    []const char8 s = index.keep(#format(w^.p.files[f].path, ":", at.line, ":", at.col, " in ", class_name(lw, ci), ": ", what))
+    note(lw, s, s)
+
+// The record and layout of class `ci`: fields at their natural alignment, parents first.
+private void record(^Lower lw, u32 ci):
+    ^check.World w = lw^.w
+    u32 d = w^.classes[ci].decl
+    u32 cty = w^.decls[d].ty
+    ref []u32 tys
+    ref []u32 slots
+    ref []u32 names
+    for t in w^.t.slots(w^.t.resolve(cty)):
+        tys = #append(tys, t)
+    u32 at = 0
+    for k in 0..<#len(tys):
+        u32 lt = low_ty(lw, tys[k])
+        if lt == ir.NONE:
+            refuse_class(lw, ci, index.keep(#format("a field of type `", check.shown(w, tys[k]), "`")))
+            lt = u32(types.P_INT)
+        bool rec_ = is_record(lw, tys[k]) && lt != u32(types.P_INT)
+        u32 n = size_of(lw, tys[k]) if rec_ else bytes_of(lw, tys[k])
+        u32 al = align_of(lw, tys[k]) if rec_ else n
+        at = (at + al - 1) / al * al
+        lw^.classes[ci].offs = #append(lw^.classes[ci].offs, at)
+        lw^.classes[ci].ftys = #append(lw^.classes[ci].ftys, tys[k])
+        at += n
+        slots = #append(slots, lt)
+        names = #append(names, w^.t.str(index.keep(#format("f", k))))
+    // A record of nothing is no C struct.
+    if #len(slots) == 0:
+        slots = #append(slots, u32(types.P_BOOL))
+        names = #append(names, w^.t.str("none"))
+        at = 1
+    u32 rec = w^.t.named("dsc", index.keep(#format("C", ci, "_", class_name(lw, ci))))
+    w^.t.define(rec, w^.t.tuple(slots[:]), names[:])
+    lw^.classes[ci].rec = rec
+    lw^.classes[ci].ptr = w^.t.ptr_of(rec)
+    lw^.classes[ci].size = (at + 7) / 8 * 8
+    #delete(tys)
+    #delete(slots)
+    #delete(names)
+
+private void classes(^Lower lw):
+    ^check.World w = lw^.w
+    for ci in 0..<u32(#len(w^.classes)):
+        Class c
+        c.parent = check.s_parent(w, ci)
+        c.fields_fn = -1
+        lw^.classes = #append(lw^.classes, c)
+    for ci in 0..<u32(#len(lw^.classes)):
+        u32 p = lw^.classes[ci].parent
+        if p != check.NONE:
+            lw^.classes[ci].hier = true
+            lw^.classes[p].hier = true
+    for ci in 0..<u32(#len(lw^.classes)):
+        if lw^.classes[ci].parent == check.NONE: number(lw, ci, 0)
+    for ci in 0..<u32(#len(w^.classes)):
+        ^check.SClass s = &w^.classes[ci]
+        if #len(s^.embs) > 0: refuse_class(lw, ci, "an embedded type")
+        if #len(s^.usings) > 0 || #len(s^.traits) > 0 || #len(s^.given) > 0: refuse_class(lw, ci, "a trait")
+        if #len(s^.signals) > 0: refuse_class(lw, ci, "a signal")
+        if #len(s^.jsb) > 0 || #len(s^.jsm) > 0: refuse_class(lw, ci, "JavaScript")
+        record(lw, ci)
+    // A class that extends `Script` or a JavaScript class has a parent this does not lower.
+    for ci in 0..<u32(#len(w^.classes)):
+        if w^.classes[ci].pnode != check.NONE && lw^.classes[ci].parent == check.NONE:
+            refuse_class(lw, ci, "`extends` of something that is not a class of this program")
+
+// Whether class `b` is `a` or descends from it.
+bool descends(^Lower lw, u32 b, u32 a):
+    return lw^.classes[b].num >= lw^.classes[a].num && lw^.classes[b].num < lw^.classes[a].end
+
+// ── the call graph ──────────────────────────────────────────────────────
+
+private void functions(^Lower lw):
+    ^check.World w = lw^.w
+    for i in 0..<#len(w^.fns):
+        Info x
+        x.decl = check.NONE
+        if w^.fns[i].dialect == ir.D_SCRIPT:
+            x.script = true
+            x.cls = check.NONE
+            u32 d = w^.jobs[i].decl
+            for ci in 0..<u32(#len(w^.classes)):
+                if d == w^.classes[ci].decl:
+                    x.cls = ci
+                    lw^.classes[ci].fields_fn = i
+                for m in w^.classes[ci].methods:
+                    if m == d:
+                        x.cls = ci
+                        x.decl = m
+                        x.task = declared_async(lw, m)
+                // A generic method's instance is a method of its class under the name calls use.
+                for m in w^.classes[ci].gens:
+                    if m == d:
+                        x.cls = ci
+                        x.decl = m
+                        x.task = declared_async(lw, m)
+                        w^.fns[i].name = w^.t.str(index.keep(#format(check.name_of(w, w^.decls[m].name), "$", i)))
+        lw^.fns = #append(lw^.fns, x)
+    for i in 0..<u32(#len(w^.fns)):
+        if lw^.fns[i].script && lw^.fns[i].cls == check.NONE:
+            lw^.fns[i].script = false
+            refuse(lw, i, 0, "a script function that is no class's method (a lambda or a trait's default)")
+
+// The script function a call in `f` names, or -1.
+i64 callee(^Lower lw, ^ir.Fn f, u32 r):
+    ^check.World w = lw^.w
+    for i in 0..<#len(w^.fns):
+        if w^.fns[i].name == f^.ref_name[r] && w^.fns[i].pkg == f^.ref_pkg[r]: return i
+    return -1
+
+// The method call `k` of script function `fi` names, or -1. `recv.m()` names `m` alone: the
+// receiver's class has it, or for `super.m()` the parent of the class that says so.
+i64 target(^Lower lw, u32 fi, ^ir.Fn f, u32 k):
+    i64 t = callee(lw, f, f^.a[k])
+    if t >= 0: return t
+    []u32 xs = ir.args(f, k)
+    if #len(xs) == 0: return -1
+    u32 ci = class_of_ty(lw, operand_ty(lw, f, xs[0]))
+    if f^.sub[k] == 1:
+        ci = lw^.classes[lw^.fns[fi].cls].parent
+    if ci == check.NONE: return -1
+    u32 sym = lw^.w^.p.names.intern(lw^.w^.t.text(f^.ref_name[f^.a[k]]))
+    return method_fn(lw, ci, sym)
+
+// A `super()` with no `init` anywhere above it, which runs nothing.
+bool empty_super(^Lower lw, ^ir.Fn f, u32 k):
+    return f^.sub[k] == 1 && lw^.w^.t.text(f^.ref_name[f^.a[k]]) == "init"
+
+// The method class `ci` runs for the name `sym`, as a function, or -1.
+i64 method_fn(^Lower lw, u32 ci, u32 sym):
+    u32 m = check.s_method_in(lw^.w, ci, sym)
+    if m == check.NONE: return -1
+    for i in 0..<#len(lw^.fns):
+        if lw^.fns[i].script && lw^.fns[i].decl == m: return i
+    return -1
+
+i64 init_fn(^Lower lw, u32 ci):
+    return method_fn(lw, ci, lw^.w^.p.names.intern("init"))
+
+private void edge(^Lower lw, u32 from, i64 to):
+    if to >= 0: lw^.fns[from].edges = #append(lw^.fns[from].edges, u32(to))
+
+// What constructing a `ci` may run.
+private void construct_edges(^Lower lw, u32 from, u32 ci):
+    u32 c = ci
+    for _ in 0..<1000:
+        if c == check.NONE: break
+        edge(lw, from, lw^.classes[c].fields_fn)
+        c = lw^.classes[c].parent
+    edge(lw, from, init_fn(lw, ci))
+
+private void edges_of(^Lower lw, u32 i):
+    ^check.World w = lw^.w
+    ^ir.Fn f = &w^.fns[i]
+    bool raises = false
+    u32 lo = 0
+    u32 hi = 0
+    body_range(lw, i, &lo, &hi)
+    if lw^.fns[i].lambda: f = &w^.fns[lw^.fns[i].host]
+    u32 next = lo
+    for next < hi:
+        u32 k = next
+        next += 1
+        u8 op = f^.op[k]
+        u8 sub = f^.sub[k]
+        // A lambda's body is its own function's; a `defer`'s runs here.
+        if op == ir.O_BLOCK && sub == 1 && !deferred(f, k):
+            next += ir.span(f, k)
+            continue
+        if op == ir.O_CALL_INDIRECT: raises = true
+        if op == ir.O_RETURN_FAIL: raises = true
+        if op == ir.O_INTRINSIC && (sub == check.B_SASSERT || may_fault(lw, f, k)): raises = true
+        if op == ir.O_BIN && (sub == ir.B_DIV || sub == ir.B_REM) && is_int(operand_ty(lw, f, f^.a[k])) && !nonzero(lw, f^.b[k]): raises = true
+        if op == ir.O_INTRINSIC && sub == check.B_SNEW:
+            u32 ci = class_of_ty(lw, f^.ty_of[k])
+            if ci != check.NONE: construct_edges(lw, i, ci)
+        if op == ir.O_CALL:
+            i64 t = target(lw, i, f, k)
+            if t < 0 && empty_super(lw, f, k): continue
+            if t < 0 || !lw^.fns[t].script || lw^.fns[t].decl == check.NONE:
+                refuse(lw, i, f^.node[k], "a call to something that is not a script method")
+                continue
+            if sub == 1:
+                edge(lw, i, t)
+                continue
+            u32 sym = w^.decls[lw^.fns[t].decl].name
+            u32 cls = lw^.fns[t].cls
+            []u32 xs = ir.args(f, k)
+            if #len(xs) > 0:
+                u32 recv = class_of_ty(lw, operand_ty(lw, f, xs[0]))
+                if recv != check.NONE: cls = recv
+            for c in 0..<u32(#len(lw^.classes)):
+                if descends(lw, c, cls): edge(lw, i, method_fn(lw, c, sym))
+    if lw^.fns[i].lambda: return
+    if w^.classes[lw^.fns[i].cls].init == lw^.fns[i].decl && lw^.fns[i].decl != check.NONE && lw^.fns[i].cls in w^.simplicit:
+        u32 p = lw^.classes[lw^.fns[i].cls].parent
+        if p != check.NONE: edge(lw, i, init_fn(lw, p))
+    lw^.fns[i].fails = raises
+
+private bool reaches(^Lower lw, u32 from, u32 to, ^ref []bool seen):
+    for e in lw^.fns[from].edges:
+        if e == to: return true
+        if seen^[e]: continue
+        seen^[e] = true
+        if reaches(lw, e, to, seen): return true
+    return false
+
+// Which functions lie on a cycle of calls, and which can fail: those that raise, lie on a cycle
+// (the depth limit) or call one that can.
+private void failing(^Lower lw):
+    i64 n = #len(lw^.fns)
+    for i in 0..<u32(n):
+        bool on = lw^.fns[i].lambda
+        if !on && lw^.fns[i].script:
+            ref []bool seen = #make([]bool, n)
+            on = reaches(lw, i, i, &seen)
+            #delete(seen)
+        lw^.cycle = #append(lw^.cycle, on)
+        if on: lw^.fns[i].fails = true
+        // A task's failure is its answer: no call of one comes back failed.
+        if lw^.fns[i].task: lw^.fns[i].fails = false
+    for true:
+        bool changed = false
+        for i in 0..<n:
+            if lw^.fns[i].fails || lw^.fns[i].task: continue
+            // A caller of an `async` function hands it a depth, so it carries one as if it failed.
+            for e in lw^.fns[i].edges:
+                if lw^.fns[e].fails || lw^.fns[e].task:
+                    lw^.fns[i].fails = true
+                    changed = true
+                    break
+        if !changed: break
+
+// The script type of operand `x`.
+u32 operand_ty(^Lower lw, ^ir.Fn f, u32 x):
+    if !ir.is_const(x): return f^.place_ty[x]
+    u32 k = x & ~ir.OPD_CONST
+    u8 kind = lw^.w^.k.kind[k]
+    if kind == types.C_FLOAT: return u32(types.P_FLOAT)
+    if kind == types.C_BOOL: return u32(types.P_BOOL)
+    if kind == types.C_STR: return lw^.w^.sstr
+    return u32(types.P_INT)
+
+// A constant integer that is not 0.
+bool nonzero(^Lower lw, u32 x):
+    if !ir.is_const(x): return false
+    u32 k = x & ~ir.OPD_CONST
+    return lw^.w^.k.kind[k] == types.C_INT && (lw^.w^.k.w0[k] != 0 || lw^.w^.k.w1[k] != 0)

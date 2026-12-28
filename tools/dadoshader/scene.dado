@@ -1,0 +1,733 @@
+// What a shader is drawn with when nothing says: the browser preview's choices (shapes, camera,
+// uniform values by name), as one job file for the compiled program.
+package main
+
+import "./softgpu"
+import "core:fmt"
+import "core:json"
+import "core:os/fs"
+import "core:strings"
+import "core:strings/parse"
+
+type Printed:
+    []const char8 name
+    []const char8 path
+    i64 res
+
+// --- the job file ---------------------------------------------------------------------
+
+private void record(^ref []u8 job, u32 tag, i64 index, []const u8 body):
+    softgpu.put_u32(job, #len(job^), tag)
+    softgpu.put_u32(job, #len(job^), u32(index))
+    softgpu.put_u32(job, #len(job^), u32(#len(body)))
+    for c in body:
+        job^ = #append(job^, c)
+
+private void record_words(^ref []u8 job, u32 tag, i64 index, []const u32 words):
+    ref []u8 b
+    for w in words:
+        softgpu.put_u32(&b, #len(b), w)
+    record(job, tag, index, b[:])
+
+private void record_text(^ref []u8 job, u32 tag, i64 index, []const char8 text):
+    ref []u8 b
+    for c in text:
+        b = #append(b, u8(c))
+    record(job, tag, index, b[:])
+
+private void zeros(^ref []u8 b, i64 n):
+    for #len(b^) < n:
+        b^ = #append(b^, u8(0))
+
+private void put_value(^ref []u8 b, i64 at, []const char8 scalar, f64 v):
+    if scalar == "f32": softgpu.put_u32(b, at, softgpu.bits_of_f32(f32(v)))
+    else if scalar == "i32": softgpu.put_u32(b, at, softgpu.bits_of_i32(i32(v)))
+    else if scalar == "bool": softgpu.put_u32(b, at, u32(1) if v != 0.0 else u32(0))
+    else: softgpu.put_u32(b, at, u32(v) if v > 0.0 else u32(0))
+
+// --- names ----------------------------------------------------------------------------
+
+private []const char8 lower(^[]const char8 s):
+    ref []char8 t = strings.to_lower(s^)
+    return t[:]
+
+private bool has(^[]const char8 s, []const []const char8 words):
+    for w in words:
+        if strings.contains(s^, w): return true
+    return false
+
+private bool one_of(^[]const char8 s, []const []const char8 words):
+    for w in words:
+        if s^ == w: return true
+    return false
+
+// A shader's own name for a value, without the underscores and `u_`, `a_`, `in_` before it.
+private []const char8 bare(^[]const char8 s):
+    []const char8 n = s^
+    if strings.starts_with(n, "u_") || strings.starts_with(n, "a_"): return n[2..<#len(n)]
+    if strings.starts_with(n, "in_"): return n[3..<#len(n)]
+    return n
+
+private []const char8 role([]const char8 name):
+    []const char8 given = name
+    []const char8 low = lower(&given)
+    []const char8 n = bare(&low)
+    if one_of(&n, ["pos", "position", "p", "xy", "xyz", "vertex"]): return "pos"
+    if one_of(&n, ["uv", "uv0", "texcoord", "tex", "st"]): return "uv"
+    if one_of(&n, ["normal", "nrm", "n"]): return "normal"
+    if has(&n, ["color", "colour"]) || one_of(&n, ["col", "rgb", "rgba", "tint"]): return "color"
+    if has(&n, ["offset", "center", "centre", "translat"]): return "offset"
+    if has(&n, ["size", "scale", "radius"]): return "size"
+    return ""
+
+// --- matrices, column-major -----------------------------------------------------------
+
+private [16]f64 times([16]f64 a, [16]f64 b):
+    [16]f64 o
+    for c in 0..<4:
+        for r in 0..<4:
+            f64 sum = 0.0
+            for k in 0..<4:
+                sum += a[k * 4 + r] * b[c * 4 + k]
+            o[c * 4 + r] = sum
+    return o
+
+private [16]f64 rotation(^Options o):
+    f64 cy = #cos(o.yaw)
+    f64 sy = #sin(o.yaw)
+    f64 cx = #cos(o.pitch)
+    f64 sx = #sin(o.pitch)
+    [16]f64 ry = [cy, 0.0, -sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0]
+    [16]f64 rx = [1.0, 0.0, 0.0, 0.0, 0.0, cx, sx, 0.0, 0.0, -sx, cx, 0.0, 0.0, 0.0, 0.0, 1.0]
+    return times(rx, ry)
+
+private const f64 DISTANCE = 3.6
+
+private [16]f64 camera():
+    return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -DISTANCE, 1.0]
+
+// OpenGL's projection, -w..w in depth, as a shader that says `#clip_from_gl` expects; a shader
+// that does not gets the same picture with 0..w from the depth column below.
+private [16]f64 projection(f64 aspect):
+    f64 near = 0.1
+    f64 far = 20.0
+    f64 f = 1.0 / #tan(0.28)
+    f64 fx = f / #max(aspect, 1.0)
+    f64 fy = f * #min(aspect, 1.0)
+    return [fx, 0.0, 0.0, 0.0, 0.0, fy, 0.0, 0.0, 0.0, 0.0, far / (near - far), -1.0, 0.0, 0.0, near * far / (near - far), 0.0]
+
+private [16]f64 matrix_for([]const char8 name, ^Options o, f64 aspect):
+    []const char8 given = name
+    []const char8 low = lower(&given)
+    []const char8 n = low[strings.last_index_of(low, '.') + 1..<#len(low)]
+    if has(&n, ["normal", "model", "world", "rot"]): return rotation(o)
+    bool p = strings.contains(n, "proj")
+    bool v = strings.contains(n, "view")
+    bool mvp = strings.contains(n, "mvp")
+    if p && v: return times(projection(aspect), camera())
+    if p && !mvp: return projection(aspect)
+    if v && !mvp: return camera()
+    return times(projection(aspect), times(camera(), rotation(o)))
+
+// --- uniforms -------------------------------------------------------------------------
+
+type Given:
+    []const char8 name
+    ref []f64 values
+    bool used
+    bool exact             // the whole name and nothing else: the window's and a saved file's
+    []const char8 scalar   // the window's only: the type the values were given to
+    i64 n
+    i64 cols
+
+private bool read_values([]const char8 text, ^ref []f64 out):
+    ref [][]const char8 parts = strings.split(text, ",")
+    for p in parts:
+        []const char8 t = strings.trim(p)
+        if t == "true": out^ = #append(out^, 1.0)
+        else if t == "false": out^ = #append(out^, 0.0)
+        else:
+            try f64 v = parse.to_f64(t) else: return false
+            out^ = #append(out^, v)
+    return true
+
+private bool json_values(json.Value v, ^ref []f64 out):
+    if v.kind() == json.Kind.Array:
+        for i in 0..<v.len():
+            try json.Value e = v.at(i) else: return false
+            if !json_values(e, out): return false
+        return true
+    if v.kind() == json.Kind.Bool:
+        try bool b = v.boolean() else: return false
+        out^ = #append(out^, 1.0 if b else 0.0)
+        return true
+    try f64 x = v.float() else: return false
+    out^ = #append(out^, x)
+    return true
+
+// `Lit.uniforms.json`, beside `Lit.dadogl`: what the window's S writes.
+[]const char8 saved_name([]const char8 file):
+    return keep(#format(file[0..<#len(file) - 7], ".uniforms.json"))
+
+private bool from_file([]const char8 path, bool exact, ^ref []Given out):
+    []const char8 text = ""
+    if !read_text(path, &text):
+        fmt.eprintln("dado shader: cannot read ", path)
+        return false
+    try json.Document doc = json.parse_text(text) else:
+        fmt.eprintln("dado shader: ", path, " is not JSON")
+        return false
+    json.Value root = doc.root()
+    for i in 0..<root.len():
+        try []const char8 name = root.key(i) else: return false
+        try json.Value v = root.at(i) else: return false
+        Given g
+        g.name = keep(name)
+        g.exact = exact
+        if !json_values(v, &g.values):
+            fmt.eprintln("dado shader: ", path, ": `", g.name, "` is not a number or a list of numbers")
+            return false
+        out^ = #append(out^, g)
+    return true
+
+// The saved file, then `--uniforms`, then `--set`: the last one said wins.
+bool givens(^Options o, ^ref []Given out):
+    []const char8 saved = saved_name(o.file)
+    if !o.no_uniforms && fs.exists(saved):
+        if !from_file(saved, true, out): return false
+        fmt.eprintln("dado shader: using ", saved, " (--no-uniforms ignores it)")
+    if #len(o.uniforms) > 0 && !from_file(o.uniforms, false, out): return false
+    for n in o.sets:
+        Given g
+        g.name = n.name
+        if !read_values(n.value, &g.values):
+            fmt.eprintln("dado shader: cannot read --set ", n.name, "=", n.value)
+            return false
+        out^ = #append(out^, g)
+    return true
+
+// The last one given wins. A name from the saved file that the shader no longer has is left alone.
+private i64 given_for(^ref []Given gs, []const char8 full):
+    i64 found = -1
+    for i in 0..<#len(gs^):
+        []const char8 n = gs^[i].name
+        if full == n || !gs^[i].exact && strings.ends_with(full, keep(#format(".", n))):
+            found = i
+            gs^[i].used = true
+    return found
+
+// Whether a uniform of this name is given the time.
+bool is_time([]const char8 full, i64 n):
+    []const char8 given = full
+    []const char8 low = lower(&given)
+    []const char8 tail = low[strings.last_index_of(low, '.') + 1..<#len(low)]
+    []const char8 last = bare(&tail)
+    return n == 1 && one_of(&last, ["time", "t", "seconds"])
+
+// The value a uniform starts with, from its name.
+private void starting([]const char8 full, ^Leaf l, ^Options o, f64 time, ref []f64 out):
+    []const char8 given = full
+    []const char8 n = lower(&given)
+    []const char8 plain = n
+    if #len(plain) > 0 && plain[#len(plain) - 1] == ']': plain = plain[0..<strings.last_index_of(plain, '[')]
+    []const char8 tail = plain[strings.last_index_of(plain, '.') + 1..<#len(plain)]
+    []const char8 last = bare(&tail)
+    bool scalar = l.n == 1
+    if scalar && one_of(&last, ["time", "t", "seconds"]):
+        out[0] = time if l.scalar == "f32" else #floor(time)
+        return
+    if !scalar && one_of(&last, ["resolution", "res", "viewport", "screen", "screensize"]):
+        const [4]i64 one = (0, 0, 1, 0)
+        for k in 0..<l.n:
+            out[k] = f64(o.width) if k == 0 else f64(o.height) if k == 1 else f64(one[k])
+        return
+    if !scalar && one_of(&last, ["mouse", "pointer", "cursor"]):
+        for k in 0..<l.n:
+            out[k] = o.mouse_x if k == 0 else o.mouse_y if k == 1 else 0.0
+        return
+    if strings.starts_with(last, "pad") || strings.starts_with(last, "_pad"): return
+    if l.n >= 3 && l.scalar == "f32" && (has(&last, ["color", "colour", "tint", "accent", "albedo", "ambient", "diffuse", "specular", "background", "foreground"]) || one_of(&last, ["rgb", "rgba"])):
+        [3]f64 c = [0.29, 0.62, 0.96]
+        if strings.contains(n, "ambient"): c = [0.08, 0.09, 0.14]
+        else if strings.contains(n, "background"): c = [0.05, 0.05, 0.09]
+        else if strings.contains(n, "specular"): c = [1.0, 1.0, 1.0]
+        else if has(&n, ["2", "second", "accent"]): c = [0.96, 0.52, 0.25]
+        for k in 0..<l.n:
+            out[k] = c[k] if k < 3 else 1.0
+        return
+    f64 v = 0.5 if l.scalar == "f32" else 1.0
+    if has(&n, ["shininess", "power", "exponent"]): v = 32.0
+    else if has(&n, ["dir", "normal", "offset"]) && !scalar: pass
+    else if has(&n, ["intensity", "strength", "brightness", "zoom", "speed", "scale", "alpha", "opacity", "exposure"]): v = 1.0
+    else if has(&n, ["count", "steps", "iter"]): v = 8.0
+    for k in 0..<l.n:
+        out[k] = v
+    if !scalar && strings.contains(n, "dir"):
+        const [4][]const char8 D = ("0.4", "0.6", "0.7", "0.0")
+        for k in 0..<#min(l.n, i64(4)):
+            out[k] = 0.4 if k == 0 else 0.6 if k == 1 else 0.7 if k == 2 else 0.0
+
+// The numbers a leaf has when nothing is given for it.
+ref []f64 fed([]const char8 full, ^Leaf l, ^Options o, f64 time):
+    ref []f64 v = #make([]f64, l.n * (l.cols if l.cols > 0 else 1))
+    if l.cols > 0:
+        [16]f64 m = matrix_for(full, o, f64(o.width) / f64(o.height))
+        for c in 0..<l.cols:
+            for row in 0..<l.n:
+                v[c * l.n + row] = m[c * 4 + row]
+    else: starting(full, l, o, time, v)
+    return v
+
+// Whether the tool itself keeps this one up to date: the camera and model, the clock, the
+// window's size and the pointer.
+bool is_fed([]const char8 full, ^Leaf l):
+    if l.cols > 0: return true
+    []const char8 given = full
+    []const char8 n = lower(&given)
+    []const char8 tail = n[strings.last_index_of(n, '.') + 1..<#len(n)]
+    []const char8 last = bare(&tail)
+    if is_time(full, l.n): return true
+    return l.n > 1 && one_of(&last, ["resolution", "res", "viewport", "screen", "screensize", "mouse", "pointer", "cursor"])
+
+private ref []u8 laid([]const u8 from, []const Copy copies):
+    i64 end = 0
+    for c in copies:
+        end = #max(end, c.to + (c.count - 1) * c.to_step + c.bytes)
+    ref []u8 to
+    zeros(&to, (end + 15) / 16 * 16)
+    for c in copies:
+        for k in 0..<c.count:
+            i64 src = c.from + k * c.from_step
+            i64 dst = c.to + k * c.to_step
+            for i in 0..<c.bytes:
+                if src + i < #len(from): to[dst + i] = from[src + i]
+    return to
+
+// One uniform's bytes at `time`.
+private ref []u8 uniform(^Res r, ^Options o, ^ref []Given gs, f64 time, ref []u8 raw):
+    ref []u8 b
+    zeros(&b, r.size)
+    for i in 0..<#len(raw):
+        if i < #len(b): b[i] = raw[i]
+    for li in 0..<#len(r.leaves):
+        Leaf l = r.leaves[li]
+        []const char8 full = keep(#format(r.name, l.path))
+        i64 g = given_for(gs, full)
+        i64 slots = l.n * (l.cols if l.cols > 0 else 1)
+        // Bytes given by `--data` stand, except where a name is set.
+        if #len(raw) > 0 && g < 0: continue
+        ref []f64 v
+        if g >= 0:
+            v = #make([]f64, slots)
+            i64 have = #len(gs^[g].values)
+            if have != slots && have != 1 && !o.quiet: fmt.eprintln("dado shader: `", full, "` has ", slots, " numbers, and ", have, " were given")
+            for k in 0..<slots:
+                v[k] = gs^[g].values[0] if have == 1 else gs^[g].values[k] if k < have else 0.0
+        else: v = fed(full, &l, o, time)
+        for c in 0..<(l.cols if l.cols > 0 else i64(1)):
+            for k in 0..<l.n:
+                i64 at = l.offset + (c * l.column_stride if l.cols > 0 else i64(0)) + 4 * k
+                put_value(&b, at, l.scalar, v[c * l.n + k])
+    return b
+
+// `--output` as the number the job carries.
+private bool output_of([]const char8 said, ^Shader s, ^u32 out):
+    out^ = 0
+    if #len(said) == 0: return true
+    if said == "depth":
+        out^ = softgpu.OUTPUT_DEPTH
+        return true
+    i64 count = #max(#len(s.outputs), i64(1))
+    for i in 0..<#len(s.outputs):
+        if s.outputs[i].name == said:
+            out^ = u32(i)
+            return true
+    i64 k = -1
+    if integer(said, &k) && k >= 0 && k < count:
+        out^ = u32(k)
+        return true
+    ref []char8 names
+    for v in s.outputs:
+        for c in v.name:
+            names = #append(names, c)
+        names = #append(names, ' ')
+    fmt.eprintln("dado shader: no output `", said, "`; there ", "is one" if count == 1 else "are ", "" if count == 1 else #format(count, ": ", names[:]), "and `depth`")
+    return false
+
+// --- meshes ---------------------------------------------------------------------------
+
+private type Vertex:
+    [3]f64 pos
+    [2]f64 uv
+    [3]f64 normal
+    [4]f64 color
+
+private Vertex vert([3]f64 pos, f64 u, f64 v, [3]f64 normal):
+    Vertex o
+    o.pos = pos
+    o.uv = [u, v]
+    o.normal = normal
+    o.color = [0.25 + 0.75 * u, 0.25 + 0.75 * (1.0 - v), 0.9 - 0.6 * u, 1.0]
+    return o
+
+// The corners of cell (i, j)'s two triangles, as (u, v) steps.
+private const [6][2]i64 CELL = [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]]
+
+private ref []Vertex mesh([]const char8 kind, f64 half):
+    ref []Vertex o
+    if kind == "sphere":
+        for j in 0..<i64(24):
+            for i in 0..<i64(40):
+                for k in 0..<6:
+                    f64 u = f64(i + CELL[k][0]) / 40.0
+                    f64 v = f64(j + CELL[k][1]) / 24.0
+                    f64 th = (u - 0.5) * 2.0 * 3.141592653589793
+                    f64 ph = v * 3.141592653589793
+                    [3]f64 n = [#sin(ph) * #sin(th), #cos(ph), #sin(ph) * #cos(th)]
+                    f64 r = half * 1.45
+                    o = #append(o, vert([n[0] * r, n[1] * r, n[2] * r], u, v, n))
+        return o
+    if kind == "cube":
+        const [6][9]f64 FACES = [[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0], [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]]
+        for f in 0..<6:
+            for k in 0..<6:
+                f64 u = f64(CELL[k][0])
+                f64 v = f64(CELL[k][1])
+                [3]f64 p
+                for a in 0..<3:
+                    p[a] = (FACES[f][a] + FACES[f][3 + a] * (2.0 * u - 1.0) + FACES[f][6 + a] * (1.0 - 2.0 * v)) * half
+                o = #append(o, vert(p, u, v, [FACES[f][0], FACES[f][1], FACES[f][2]]))
+        return o
+    for k in 0..<6:
+        f64 u = f64(CELL[k][0])
+        f64 v = f64(CELL[k][1])
+        o = #append(o, vert([(2.0 * u - 1.0) * half, (1.0 - 2.0 * v) * half, 0.0], u, v, [0.0, 0.0, 1.0]))
+    return o
+
+private [3]f64 turned([16]f64 r, [3]f64 p):
+    [3]f64 o
+    for a in 0..<3:
+        o[a] = r[a] * p[0] + r[4 + a] * p[1] + r[8 + a] * p[2]
+    return o
+
+// --- files the command line names -----------------------------------------------------
+
+private i64 named_at(ref []Named ns, []const char8 name):
+    for i in 0..<#len(ns):
+        if ns[i].name == name: return i
+    return -1
+
+private bool data_for(^Options o, []const char8 name, ^ref []u8 out):
+    i64 i = named_at(o.datas, name)
+    if i < 0: return true
+    try ref []u8 b = fs.read_bytes(o.datas[i].value) else:
+        fmt.eprintln("dado shader: cannot read ", o.datas[i].value)
+        return false
+    out^ = b
+    return true
+
+// `FILE.rgba:WxH`, with `xL` for the layers of an array, or the checker when the command line
+// names none: an array's four layers are the checker in four tints.
+private bool texture(^Options o, []const char8 name, i64 kind, ^ref []u8 out):
+    i64 i = named_at(o.textures, name)
+    bool array = kind == i64(softgpu.TEXTURE_ARRAY)
+    if i < 0:
+        i64 layers = 4 if array else 1
+        [4]u32 head = [64, 64, u32(layers), u32(kind)]
+        for k in 0..<4:
+            softgpu.put_u32(out, k * 4, head[k])
+        for z in 0..<layers:
+            for y in 0..<i64(64):
+                for x in 0..<i64(64):
+                    bool light = ((x / 8 + y / 8) & 1) == 0
+                    i64 r = 236 if light else 60 + x * 2
+                    i64 g = 236 if light else 80
+                    i64 b = 240 if light else 90 + y * 2
+                    if z == 1: r = r / 2
+                    if z == 2: g = g / 2
+                    if z == 3: b = b / 2
+                    softgpu.put_u32(out, 16 + ((z * 64 + y) * 64 + x) * 4, u32(r) | (u32(g) << 8) | (u32(b) << 16) | 0xff000000)
+        return true
+    []const char8 spec = o.textures[i].value
+    i64 colon = strings.last_index_of(spec, ':')
+    i64 w = 0
+    i64 h = 0
+    i64 layers = 1
+    if colon > 0:
+        ref [][]const char8 size = strings.split(spec[colon + 1..<#len(spec)], "x")
+        if #len(size) == (3 if array else 2):
+            _ = integer(size[0], &w) && integer(size[1], &h) && (!array || integer(size[2], &layers))
+    if w <= 0 || h <= 0 || layers <= 0 || w > 16384 || h > 16384 || layers > 2048:
+        fmt.eprintln("dado shader: --texture ", name, "=FILE.rgba:", "WxHxL" if array else "WxH", ", rgba8 rows")
+        return false
+    try ref []u8 px = fs.read_bytes(spec[0..<colon]) else:
+        fmt.eprintln("dado shader: cannot read ", spec[0..<colon])
+        return false
+    if #len(px) != w * h * layers * 4:
+        fmt.eprintln("dado shader: ", spec[0..<colon], " is ", #len(px), " bytes, not ", w * h * layers * 4)
+        return false
+    [4]u32 head = [u32(w), u32(h), u32(layers), u32(kind)]
+    for k in 0..<4:
+        softgpu.put_u32(out, k * 4, head[k])
+    for c in px:
+        out^ = #append(out^, c)
+    return true
+
+// The length of a `[N][k]f32` table in the source: what a shader with no stream most likely draws.
+private i64 table_length([]const char8 source):
+    i64 n = #len(source)
+    for i in 0..<n:
+        if source[i] != '[': continue
+        i64 j = i + 1
+        i64 count = 0
+        for j < n && source[j] >= '0' && source[j] <= '9':
+            count = count * 10 + i64(source[j]) - i64('0')
+            j += 1
+        if j == i + 1 || j + 2 >= n || source[j] != ']' || source[j + 1] != '[': continue
+        j += 2
+        for j < n && source[j] >= '0' && source[j] <= '9':
+            j += 1
+        if j + 4 <= n && source[j..<j + 4] == "]f32": return count
+    return 3
+
+private []const char8 frame_name(^Options o, i64 frame):
+    []const char8 out = o.out
+    if #len(out) == 0:
+        []const char8 b = base_name(o.file)
+        out = keep(#format(b[0..<#len(b) - 7], ".png"))
+    if o.frames <= 1: return out
+    i64 dot = strings.last_index_of(out, '.')
+    if dot <= strings.last_index_of(out, '/'): dot = #len(out)
+    []const char8 pad = "00" if frame < 10 else "0" if frame < 100 else ""
+    return keep(#format(out[0..<dot], "_", pad, frame, out[dot..<#len(out)]))
+
+// --- the whole job ---------------------------------------------------------------------
+
+private bool graphics(^Options o, ^Shader s, []const char8 source, ^ref []Given gs, ^ref []u8 job):
+    // Vertex data: a shape in the streams' terms, or a bare vertex count.
+    i64 vertex_stream = -1
+    i64 instance_stream = -1
+    for i in 0..<#len(s.streams):
+        if s.streams[i].instance: instance_stream = i
+        else: vertex_stream = i
+    bool solid = false
+    if vertex_stream >= 0:
+        for a in s.streams[vertex_stream].attributes:
+            if role(a.name) == "pos" && a.n >= 3 && a.scalar == "f32": solid = true
+    // A shader that takes a normal is lit, and a flat square facing the eye shows nothing of that.
+    bool lit = false
+    if vertex_stream >= 0:
+        for a in s.streams[vertex_stream].attributes:
+            if role(a.name) == "normal": lit = true
+    []const char8 kind = o.shape if #len(o.shape) > 0 else ("sphere" if solid && lit else "quad")
+    if !solid && kind != "quad":
+        if !o.quiet: fmt.eprintln("dado shader: this shader takes no 3D position, so it is drawn as a quad")
+        kind = "quad"
+    bool matrix = false
+    for r in s.resources:
+        for l in r.leaves:
+            if r.kind == "uniform" && l.cols > 0: matrix = true
+    f64 aspect = f64(o.width) / f64(o.height)
+    ref []Vertex verts
+    i64 count = o.draw if o.draw >= 0 else (table_length(source) if s.vertex_index else i64(3))
+    if vertex_stream >= 0:
+        verts = mesh(kind, (0.85 if matrix else 1.0) if kind == "quad" else 0.55)
+        if kind != "quad" && !matrix:
+            [16]f64 rot = rotation(o)
+            for i in 0..<#len(verts):
+                [3]f64 p = turned(rot, verts[i].pos)
+                verts[i].normal = turned(rot, verts[i].normal)
+                verts[i].pos = [p[0] / #max(aspect, 1.0), p[1] * #min(aspect, 1.0), 0.5 - p[2] * 0.4]
+        count = #len(verts)
+    i64 instances = o.instances if o.instances >= 0 else (i64(9) if instance_stream >= 0 else i64(1))
+    for slot in 0..<#len(s.streams):
+        Stream sm = s.streams[slot]
+        ref []u8 b
+        if !data_for(o, sm.name, &b): return false
+        if named_at(o.datas, sm.name) >= 0:
+            i64 n = #len(b) / sm.stride
+            if sm.instance && o.instances < 0: instances = n
+            if !sm.instance: count = o.draw if o.draw >= 0 else n
+            record(job, softgpu.J_STREAM, slot, b[:])
+            continue
+        i64 n = instances if sm.instance else #len(verts)
+        zeros(&b, n * sm.stride)
+        i64 side = 1
+        for side * side < n:
+            side += 1
+        bool named_pos = false
+        for a in sm.attributes:
+            if role(a.name) == "pos": named_pos = true
+        bool first = true
+        for a in sm.attributes:
+            []const char8 r = role(a.name)
+            if #len(r) == 0 && !named_pos && !sm.instance && first && a.scalar == "f32" && a.n >= 2: r = "pos"
+            if a.scalar == "f32" && a.n >= 2: first = false
+            for i in 0..<n:
+                [4]f64 v = [0.5, 0.5, 0.5, 0.5]
+                if a.scalar != "f32": v = [0.0, 0.0, 0.0, 0.0]
+                if !sm.instance:
+                    Vertex m = verts[i]
+                    if r == "pos": v = [m.pos[0], m.pos[1], m.pos[2], 1.0]
+                    else if r == "uv": v = [m.uv[0], m.uv[1], 0.0, 0.0]
+                    else if r == "normal": v = [m.normal[0], m.normal[1], m.normal[2], 0.0]
+                    else if r == "color": v = m.color
+                else:
+                    f64 step = 1.0 / f64(side)
+                    f64 gx = (f64(i % side) + 0.5) * step * 2.0 - 1.0
+                    f64 gy = 1.0 - (f64(i / side) + 0.5) * step * 2.0
+                    f64 hue = f64(i) / f64(n) * 6.283
+                    if r == "offset" || r == "pos": v = [gx - 0.6 * step, gy - 0.6 * step, 0.0, 1.0]
+                    else if r == "size": v = [1.2 * step, 1.2 * step, 1.2 * step, 1.2 * step]
+                    else if r == "color": v = [0.6 + 0.4 * #cos(hue), 0.6 + 0.4 * #cos(hue - 2.1), 0.6 + 0.4 * #cos(hue + 2.1), 1.0]
+                for k in 0..<a.n:
+                    put_value(&b, i * sm.stride + a.offset + 4 * k, a.scalar, v[k])
+        record(job, softgpu.J_STREAM, slot, b[:])
+    u32 flags = 0
+    // Vertices the caller gave are drawn as they come: in order, unless `--depth on`.
+    bool depth = vertex_stream >= 0 && kind != "quad" && named_at(o.datas, s.streams[vertex_stream].name) < 0
+    if o.depth >= 0: depth = o.depth == 1
+    // A shader that writes its depth is drawn with the test on.
+    if #len(s.depth_output) > 0 && o.depth != 0: flags |= softgpu.FLAG_DEPTH
+    if depth: flags |= softgpu.FLAG_DEPTH
+    if o.mips: flags |= softgpu.FLAG_MIPS
+    [2]u32 size = [u32(o.width), u32(o.height)]
+    record_words(job, softgpu.J_SIZE, 0, size[:])
+    [2]u32 f = [flags, 0xff000000]
+    record_words(job, softgpu.J_FLAGS, 0, f[:])
+    u32 shown = 0
+    if !output_of(o.output, s, &shown): return false
+    [1]u32 which = [shown]
+    record_words(job, softgpu.J_OUTPUT, 0, which[:])
+    [2]u32 d = [u32(count), u32(instances)]
+    record_words(job, softgpu.J_DRAW, 0, d[:])
+    return true
+
+// A compute buffer's values when nothing gives them.
+private void fill(^ref []u8 b, ^Res r, i64 n):
+    zeros(b, n * r.stride)
+    for i in 0..<n:
+        for j in 0..<#len(r.leaves):
+            Leaf l = r.leaves[j]
+            []const char8 given = l.path
+            []const char8 name = lower(&given)
+            i64 slots = l.n * (l.cols if l.cols > 0 else 1)
+            for k in 0..<slots:
+                f64 v = f64(i + j + k)
+                if l.scalar == "f32":
+                    if has(&name, ["vel", "speed"]): v = f64((i * 7 + k * 3) % 9 - 4) / 20.0
+                    else if strings.contains(name, "pos"): v = f64((i * 5 + k * 3) % 17 - 8) / 8.0
+                    else: v = f64(i + j + k) * 0.25
+                i64 at = l.offset + 4 * k if l.cols == 0 else l.offset + (k / l.n) * l.column_stride + 4 * (k % l.n)
+                put_value(b, i * r.stride + at, l.scalar, v)
+
+bool scene(^Options o, ^Shader s, []const char8 source, []const char8 work, ^ref []u8 job, ^ref []Printed printed):
+    ref []Given gs
+    if o.holding:
+        for g in o.held:
+            gs = #append(gs, g)
+    else if !givens(o, &gs): return false
+    bool compute = #len(s.kernels) > 0
+    if !compute:
+        if !graphics(o, s, source, &gs, job): return false
+    // Names the command line gives that the shader has not.
+    for n in o.datas:
+        if !known(s, n.name, false): return unknown("--data", n.name, "stream, uniform or buffer")
+    for n in o.textures:
+        if !known(s, n.name, true): return unknown("--texture", n.name, "texture")
+    i64 longest = 0
+    i64 elements = o.elements
+    for i in 0..<#len(s.resources):
+        Res r = s.resources[i]
+        if r.kind == "texture" && !o.no_textures:
+            ref []u8 b
+            if !texture(o, r.name, r.texture, &b): return false
+            record(job, softgpu.J_TEXTURE, i, b[:])
+        else if r.kind == "sampler":
+            [1]u32 bits = [(softgpu.LINEAR if r.linear else u32(0)) | (softgpu.REPEAT if r.repeat else u32(0))]
+            record_words(job, softgpu.J_SAMPLER, i, bits[:])
+        else if (r.kind == "read" || r.kind == "read_write") && r.stride > 0:
+            ref []u8 b
+            if !data_for(o, r.name, &b): return false
+            if named_at(o.datas, r.name) < 0: fill(&b, &r, elements)
+            longest = #max(longest, #len(b) / r.stride)
+            record(job, softgpu.J_DATA, i, b[:])
+    for frame in 0..<o.frames:
+        f64 time = o.time + f64(frame) / o.fps
+        for i in 0..<#len(s.resources):
+            Res r = s.resources[i]
+            if r.kind != "uniform": continue
+            ref []u8 raw
+            if !data_for(o, r.name, &raw): return false
+            ref []u8 b = uniform(&r, o, &gs, time, raw)
+            // The renderer here reads the host's layout, the window's GL the vec4 array's.
+            if o.serve && #len(r.copies) > 0: b = laid(b, r.copies[:])
+            record(job, softgpu.J_DATA, i, b[:])
+        if !compute && !o.quiet: record_text(job, softgpu.J_FRAME, 0, frame_name(o, frame))
+    for g in gs:
+        if !g.used && !g.exact:
+            fmt.eprintln("dado shader: no uniform is called `", g.name, "`; this shader has:")
+            for r in s.resources:
+                if r.kind != "uniform": continue
+                for l in r.leaves:
+                    fmt.eprintln("  ", r.name, l.path)
+            return false
+    if compute:
+        bool found = false
+        for k in 0..<#len(s.kernels):
+            Kernel kn = s.kernels[k]
+            if #len(o.kernel) > 0 && kn.name != o.kernel: continue
+            found = true
+            [6]u32 d
+            for a in 0..<3:
+                d[a] = u32(o.dispatch[a]) if o.dispatch[0] + o.dispatch[1] + o.dispatch[2] > 0 else u32(1)
+                d[3 + a] = u32(kn.size[a])
+            if o.dispatch[0] + o.dispatch[1] + o.dispatch[2] == 0 && kn.size[0] > 0: d[0] = u32((longest + kn.size[0] - 1) / kn.size[0])
+            record_words(job, softgpu.J_DISPATCH, k, d[:])
+        if !found:
+            fmt.eprintln("dado shader: no kernel is called `", o.kernel, "`")
+            return false
+        for i in 0..<#len(s.resources):
+            Res r = s.resources[i]
+            if r.kind != "read_write" || r.stride <= 0: continue
+            []const char8 path = keep(#format(work, "/out", i))
+            record_text(job, softgpu.J_STORE, i, path)
+            printed^ = #append(printed^, Printed(r.name, path, i))
+            for st in o.stores:
+                if st.name == r.name: record_text(job, softgpu.J_STORE, i, st.value)
+    else if !o.quiet: fmt.eprintln("dado shader: ", o.width, "x", o.height, " at time ", o.time, " -> ", frame_name(o, 0))
+    return true
+
+private bool known(^Shader s, []const char8 name, bool texture_):
+    for r in s.resources:
+        if r.name == name && (r.kind == "texture") == texture_ && r.kind != "sampler": return true
+    for t in s.streams:
+        if t.name == name && !texture_: return true
+    return false
+
+private bool unknown([]const char8 option, []const char8 name, []const char8 what):
+    fmt.eprintln("dado shader: ", option, " names `", name, "`, and this shader has no such ", what)
+    return false
+
+// A kernel's buffers, as text.
+bool report(^Shader s, []const Printed printed):
+    for p in printed:
+        Res r = s.resources[p.res]
+        try ref []u8 b = fs.read_bytes(p.path) else: return false
+        i64 n = #len(b) / r.stride
+        fmt.println(p.name, ": ", n, " elements")
+        for i in 0..<#min(n, i64(256)):
+            fmt.print("  [", i, "]")
+            for l in r.leaves:
+                if #len(l.path) > 0: fmt.print(" ", l.path, "=")
+                else: fmt.print(" ")
+                i64 slots = l.n * (l.cols if l.cols > 0 else 1)
+                for k in 0..<slots:
+                    i64 at = i * r.stride + (l.offset + 4 * k if l.cols == 0 else l.offset + (k / l.n) * l.column_stride + 4 * (k % l.n))
+                    if k > 0: fmt.print(",")
+                    if l.scalar == "f32": fmt.print(softgpu.f32_at(b[:], at))
+                    else if l.scalar == "i32": fmt.print(softgpu.i32_at(b[:], at))
+                    else: fmt.print(softgpu.u32_at(b[:], at))
+            fmt.println()
+        if n > 256: fmt.println("  ... ", n - 256, " more")
+    return true

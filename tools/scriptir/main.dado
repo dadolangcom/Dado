@@ -1,0 +1,128 @@
+// scriptir: check a test program, run the two passes over its IR, write one C file.
+//   scriptir <collections-root> <program-dir> <out.c> [naive|off]   (`off`: no passes, for size)
+@ownership(full)
+package main
+
+import "core:fmt"
+import "core:io"
+import "core:os"
+import "core:os/fs"
+import "language:analysis"
+import "language:check"
+import "language:diag"
+import "language:index"
+import "language:ir"
+import "language:lower"
+import "language:scriptir"
+
+// What a run loads lasts until the process exits.
+ref []index.Program programs
+ref []check.World worlds
+
+private bool report(^check.World w):
+    w^.p.diags.take(&w^.d)
+    w^.p.diags.settle()
+    if !w^.p.diags.has_errors(): return true
+    ref []char8 out
+    diag.machine(&out, &w^.p.diags, &w^.p.map)
+    fmt.eprintln(out)
+    #delete(out)
+    return false
+
+private u32 runtime_param(^check.World w, []const char8 name):
+    u32 i = scriptir.find_fn(w, name)
+    if i == ir.NONE || w^.fns[i].params == 0: return ir.NONE
+    return w^.fns[i].slot_ty[0]
+
+// The function `name` of the table's package `where_`, or NONE.
+private u32 runtime_fn(^check.World w, u8 where_, []const char8 name):
+    for i in 0..<u32(#len(w^.fns)):
+        if scriptir.package_of(w, i) == where_ && scriptir.source_name(w, i) == name: return i
+    return ir.NONE
+
+// A program on the real runtime names its counted types with `rt_counted` and `rt_counted_any`.
+private scriptir.Runtime real_runtime(^check.World w):
+    scriptir.Runtime rt = (runtime_param(w, "rt_counted"), runtime_fn(w, scriptir.HEAP, "retain"), runtime_fn(w, scriptir.HEAP, "release"), runtime_param(w, "rt_counted_any"), runtime_fn(w, scriptir.RT, "any_retain"), runtime_fn(w, scriptir.RT, "any_release"), runtime_fn(w, scriptir.HEAP, "moved"), ir.NONE)
+    if rt.retain != ir.NONE: rt.heap = w^.fns[rt.retain].slot_ty[0]
+    return rt
+
+// Every function of package main outside the runtime gets counting, then its tasks are split.
+private bool passes(^check.World w, bool naive):
+    scriptir.Runtime rt = real_runtime(w)
+    if rt.counted == ir.NONE:
+        rt = (runtime_param(w, "rt_retain"), scriptir.find_fn(w, "rt_retain"), scriptir.find_fn(w, "rt_release"), ir.NONE, ir.NONE, ir.NONE, ir.NONE, ir.NONE)
+    // The checker builds only what is referenced: a missing one would be silently never called.
+    if rt.heap != ir.NONE && (rt.moved == ir.NONE || rt.any != ir.NONE && (rt.any_retain == ir.NONE || rt.any_release == ir.NONE)):
+        fmt.eprintln("scriptir: the program references no heap.moved (or no any_retain and any_release)")
+        return false
+    u32 counted = rt.counted
+    if counted == ir.NONE || rt.retain == ir.NONE || rt.release == ir.NONE:
+        fmt.eprintln("scriptir: the program declares no counted type with a retain and a release")
+        return false
+    scriptir.Stats stats
+    i64 n = #len(w^.fns)
+    bool ok = true
+    i64 frames = 0
+    for i in 0..<n:
+        []const char8 name = scriptir.source_name(w, u32(i))
+        if w^.p.files[w^.fns[i].file].pkg != 0 || #len(name) == 0: continue
+        if #len(name) >= 3 && name[0..<3] == "rt_": continue
+        bool task = scriptir.is_async(w, &w^.fns[i], counted)
+        ref []u32 owned
+        []const char8 why = scriptir.count(w, u32(i), rt, naive, &stats, &owned)
+        if #len(why) == 0 && task && rt.heap != ir.NONE: why = "a task on the real runtime"
+        if #len(why) == 0 && task:
+            frames += 1
+            why = scriptir.split(w, u32(i), counted, owned[:], &stats)
+        #delete(owned)
+        if #len(why) > 0:
+            fmt.eprintln("scriptir: refused: `", name, "`: ", why)
+            ok = false
+    fmt.eprintln("scriptir: ops ", stats.ops_before, " -> ", stats.ops_after, ", retain sites ", stats.retains, ", release sites ", stats.releases, ", tasks ", frames)
+    return ok
+
+private bool put([]const char8 path, []const char8 header, []lower.CUnit units):
+    try fs.write_file(path, header) else: return false
+    for u in units:
+        try fs.append_file(path, u.text[:]) else: return false
+    return true
+
+private i32 compile([]const char8 root, []const char8 dir, []const char8 out, []const char8 mode):
+    programs = #append(programs, index.load(dir, root))
+    if #len(index.g_load_err) > 0:
+        fmt.eprintln("scriptir: ", index.g_load_err)
+        return 2
+    worlds = #append(worlds, check.world(&programs[0], "LINUX", "X86_64", "LITTLE"))
+    ^check.World w = &worlds[0]
+    if check.dialects(w):
+        fmt.eprintln("scriptir: a script file is not a test program")
+        return 2
+    check.program(w)
+    check.defines_after(w)
+    analysis.fail_codes(w)
+    w^.d.phase = diag.PH_ANALYSIS
+    analysis.own(w)
+    analysis.raises(w)
+    if !report(w): return 1
+    analysis.prune(w)
+    for k in 0..<#len(w^.live):
+        w^.live[k] = true
+    if mode != "off" && !passes(w, mode == "naive"): return 1
+    ref []char8 header
+    ref []lower.CUnit units
+    lower.program(w, &header, &units)
+    bool fine = #len(lower.g_ice) == 0 && put(out, header[:], units[:])
+    if !fine: fmt.eprintln("scriptir: no C written ", lower.g_ice)
+    for &u in units:
+        #delete(u^.text)
+    #delete(units)
+    #delete(header)
+    return 0 if fine else 1
+
+i32 main(i32 argc, ^rawptr argv):
+    [][]const char8 args = os.args(argc, argv)
+    if #len(args) < 4:
+        fmt.eprintln("usage: scriptir <collections-root> <program-dir> <out.c> [naive|off]")
+        return 2
+    []const char8 mode = args[4] if #len(args) > 4 else ""
+    return compile(args[1], args[2], args[3], mode)

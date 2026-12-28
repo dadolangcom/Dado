@@ -1,0 +1,973 @@
+// Ported to Dado from LLVM llvmorg-23.1.8, llvm/lib/Transforms/Scalar/ConstraintElimination.cpp.
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// Modified by the Dado authors: rewritten in Dado for language:ir.
+
+// Deletes a bounds check only where the facts in force prove it cannot fail: passed checks,
+// branches, types, and loop invariants verified at every write (`addInfoForInductions`). Only
+// locals `find_off` follows have values; each write makes a new one, so facts never go stale.
+@ownership(full)
+package opt
+
+import "language:ir"
+import "language:types"
+
+// One check asked about: where, what kind, and whether it is proved.
+type Row:
+    u32  func,
+    u32  node,
+    u8   sub,
+    bool proved,
+
+private const u8 K_LOWER = 0 // `i >= bound`
+private const u8 K_UPPER = 1 // `i <= bound`, the value on entry
+private const u8 K_UNTIL = 2 // `i <= bound`, what the loop compares it with for equality
+
+private type Inv:
+    u32  slot,
+    u8   kind,
+    Term bound,
+    u64  key,
+    u32  prev, // the invariant of the same slot before
+
+private type Was:
+    u32  slot,
+    Term old,
+
+private type Named:
+    u32  node,
+    u8   kind, // 0 a field's value, 1 a length
+    u32  place,
+    Term term,
+    u32  prev,
+
+// The value a memory place (`kind` 2) or its length (3) has in memory version `mem`.
+private type Cell:
+    u8   kind,
+    u32  mem,
+    i64  lo,   // its path, in `sigs`
+    i64  n,
+    Term term,
+    u32  prev,
+
+private type Guard:
+    u32  op,
+    u32  end,
+    u32  els,      // where an IF's else starts, or NONE
+    Mark facts,
+    i64  slots,    // the undo marks
+    i64  log,
+    i64  invs,
+    bool scoped,
+    bool other,    // in the else
+    bool left,     // the then arm leaves past the IF
+    bool left_too,
+    bool has_cond,
+    Term cond,
+    u32  mem,      // the memory version on entry
+    i64  writes,   // the writes counted by then
+
+private type Seen:
+    Term a,
+    Term b,
+
+type Proof:
+    Graph       g,
+    ref []bool  off,
+    ref []Term  cur,   // by slot: the value it holds
+    ref []Was   undo,
+    ref []u32   log,   // slots written, for the join at a head's end
+    ref []u32   stamp, // by slot
+    ref []u8    want,  // by slot: the invariants a loop asks for
+    ref []u32   inv,   // by slot: its last invariant, or NONE
+    ref []Inv   invs,
+    ref []Named named,
+    ref []Guard  heads,
+    ref []bool  aimed, // by op: a head some BREAK or CONTINUE names
+    ref []u32   drop,  // checks proved
+    ref []Row   rows,
+    {u64: u32}  names,
+    u32         marks,
+    bool        failed, // an invariant did not hold
+    ref []Cell  cells,
+    ref []i64   sigs,
+    {u64: u32}  cells_at,
+    bool        memory, // places behind a pointer hold one value between writes
+    u32         mem,    // the version in force
+    u32         mems,   // the last version used
+    i64         writes,
+    ^Scratch    scratch,
+    ref []u32   touched, // `close_heads`: the slots an arm wrote, and what they held
+    ref []Term  last,
+
+    void free(^self):
+        self.g.free()
+        #delete(self.off)
+        #delete(self.cur)
+        #delete(self.undo)
+        #delete(self.log)
+        #delete(self.stamp)
+        #delete(self.want)
+        #delete(self.inv)
+        #delete(self.invs)
+        #delete(self.named)
+        #delete(self.heads)
+        #delete(self.aimed)
+        #delete(self.drop)
+        #delete(self.rows)
+        #delete(self.names)
+        #delete(self.cells)
+        #delete(self.sigs)
+        #delete(self.cells_at)
+        #delete(self.touched)
+        #delete(self.last)
+
+    // Empty, keeping the room it has.
+    void reset(^self):
+        #truncate(self.g.nodes, 0)
+        #truncate(self.g.edges, 0)
+        #truncate(self.g.tights, 0)
+        #truncate(self.g.defs, 0)
+        #truncate(self.off, 0)
+        #truncate(self.cur, 0)
+        #truncate(self.undo, 0)
+        #truncate(self.log, 0)
+        #truncate(self.stamp, 0)
+        #truncate(self.want, 0)
+        #truncate(self.inv, 0)
+        #truncate(self.invs, 0)
+        #truncate(self.named, 0)
+        #truncate(self.heads, 0)
+        #truncate(self.aimed, 0)
+        #truncate(self.drop, 0)
+        #truncate(self.rows, 0)
+        #truncate(self.cells, 0)
+        #truncate(self.sigs, 0)
+        #delete(self.names)
+        {u64: u32} names
+        self.names = names
+        #delete(self.cells_at)
+        {u64: u32} cells_at
+        self.cells_at = cells_at
+        self.marks = 0
+        self.failed = false
+        self.memory = false
+        self.mem = 0
+        self.mems = 0
+        self.writes = 0
+        self.scratch = nil
+
+// The value bits and sign of an integer or bool type; 255 bits for any other.
+private void kind_of(^types.Types t, ^Proof w, u32 ty, ^u8 bits, ^bool sgn):
+    bits^ = 255
+    sgn^ = true
+    u8 p = scalar_of(t, w.scratch, ty)
+    if p == types.PRIMS: return
+    u8 kind = types.PRIM[p].kind
+    if kind == types.K_BOOL:
+        bits^ = 1
+        sgn^ = false
+    else if kind == types.K_SINT:
+        bits^ = u8(types.PRIM[p].bits) - 1
+    else if kind == types.K_UINT:
+        bits^ = u8(types.PRIM[p].bits)
+        sgn^ = false
+
+private bool number_type(^types.Types t, u32 ty):
+    u8 p = scalar(t, ty)
+    return p != types.PRIMS && (types.PRIM[p].kind == types.K_SINT || types.PRIM[p].kind == types.K_UINT)
+
+private Term new_value(^types.Types t, ^Proof w, u32 ty):
+    u8 bits = 0
+    bool sgn = false
+    kind_of(t, w, ty, &bits, &sgn)
+    return Term(fresh(&w.g, bits, sgn), 0)
+
+// Whether `ty` is a slice or a `ref []T`, whose length is in the value itself.
+private bool headed(^types.Types t, u32 ty):
+    u32 r = shape_of(t, ty)
+    if r == types.NONE: return false
+    if t.tag[r] == types.T_SLICE: return true
+    if t.tag[r] != types.T_REF: return false
+    u32 s = shape_of(t, t.a[r])
+    return s != types.NONE && t.tag[s] == types.T_SLICE
+
+// The followed slot at the root of `x`, or NONE.
+private u32 root_of(^ir.Fn f, ^Proof w, u32 x):
+    if x == NONE || ir.is_const(x) || (f.root[x] & ir.ROOT_GLOBAL) != 0 || w.off[f.root[x]]: return NONE
+    return f.root[x]
+
+private bool fields_only(^ir.Fn f, u32 x):
+    for j in f.plo[x]..<f.phi[x]:
+        if f.step[j] != ir.ST_FIELD: return false
+
+    return true
+
+private u64 name_key(^ir.Fn f, u32 node, u8 kind, u32 p):
+    u64 key = u64(node) * 2 + u64(kind)
+    for j in f.plo[p]..<f.phi[p]:
+        key = key * 1000003 + u64(f.step_val[j]) + 1
+
+    return key
+
+private bool same_path(^ir.Fn f, u32 p, u32 q):
+    if f.phi[p] - f.plo[p] != f.phi[q] - f.plo[q]: return false
+    for j in 0..<f.phi[p] - f.plo[p]:
+        if f.step_val[f.plo[p] + j] != f.step_val[f.plo[q] + j]: return false
+
+    return true
+
+private u32 named_at(^ir.Fn f, ^Proof w, u32 node, u8 kind, u32 p):
+    u64 key = name_key(f, node, kind, p)
+    if !(key in w.names): return NONE
+    try u32 at = w.names[key] else: return NONE
+    u32 n = at
+    for n != NONE:
+        Named e = w.named[n]
+        if e.node == node && e.kind == kind && same_path(f, e.place, p): return n
+        n = e.prev
+
+    return NONE
+
+private void name(^ir.Fn f, ^Proof w, u32 node, u8 kind, u32 p, Term term):
+    u64 key = name_key(f, node, kind, p)
+    u32 prev = NONE
+    if key in w.names:
+        try u32 at = w.names[key] else: return
+        prev = at
+
+    w.names[key] = u32(#len(w.named))
+    w.named = #append(w.named, Named(node, kind, p, term, prev))
+
+private void push3(^Proof w, i64 a, i64 b, i64 c):
+    w.sigs = #append(w.sigs, a)
+    w.sigs = #append(w.sigs, b)
+    w.sigs = #append(w.sigs, c)
+
+// Appends the name of place `x` to `sigs`: its root's value, then each step. False: no name.
+private bool path_of(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 x):
+    u32 root = f.root[x]
+    bool global = (root & ir.ROOT_GLOBAL) != 0
+    if !global && w.off[root]: return false
+    u32 ty = f.glob_ty[root & ~ir.ROOT_GLOBAL] if global else f.slot_ty[root]
+    if global: push3(w, -1, i64(root), 0)
+    else: push3(w, i64(w.cur[root].n), w.cur[root].off, 0)
+
+    for j in f.plo[x]..<f.phi[x]:
+        u8 st = f.step[j]
+        u32 v = f.step_val[j]
+        u32 r = unwrapped(t, ty)
+        if r == NONE: return false
+        u8 g = t.tag[r]
+        if st == ir.ST_FIELD:
+            if g != types.T_TUPLE && (g != types.T_UNION || t.b[r] == 0): return false
+            []u32 e = t.list(r)
+            if i64(v) >= #len(e): return false
+            ty = e[v]
+            push3(w, i64(st), i64(v), 0)
+        else if st == ir.ST_DEREF:
+            if g != types.T_PTR && g != types.T_REF: return false
+            ty = t.a[r]
+            push3(w, i64(st), 0, 0)
+        else:
+            // The index must be a value known by name.
+            Term at
+            if v != NONE && ir.is_const(v): at = term_of(f, t, k, w, v)
+            else:
+                u32 s = whole(f, w, v)
+                if s == NONE: return false
+                at = w.cur[s]
+
+            u32 elem = types.NONE
+            i64 count = 0
+            if g == types.T_SLICE || g == types.T_PTR: ty = t.a[r]
+            else if g == types.T_REF:
+                u32 run = unwrapped(t, t.a[r])
+                if run == NONE || t.tag[run] != types.T_SLICE: return false
+                ty = t.a[run]
+            else if t.uniform(r, &elem, &count): ty = elem
+            else: return false
+
+            push3(w, i64(st), i64(at.n), at.off)
+
+    return unwrapped(t, ty) != NONE && unwrapped(t, f.place_ty[x]) != NONE
+
+// The one value of memory place `x` (`kind` 2), or of its length (3), until the next write.
+private bool stored(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 x, u8 kind, ^Term out):
+    if !w.memory || x == NONE || ir.is_const(x): return false
+    i64 lo = #len(w.sigs)
+    if !path_of(f, t, k, w, x):
+        #truncate(w.sigs, lo)
+        return false
+
+    i64 n = #len(w.sigs) - lo
+    u64 key = u64(w.mem) * 2 + u64(kind)
+    for i in lo..<lo + n:
+        key = key * 1000003 + u64(w.sigs[i]) + 1
+
+    u32 prev = NONE
+    if key in w.cells_at:
+        try u32 at = w.cells_at[key] else: return false
+        prev = at
+
+    u32 c = prev
+    for c != NONE:
+        Cell e = w.cells[c]
+        if e.kind == kind && e.mem == w.mem && e.n == n:
+            bool same = true
+            for i in 0..<n:
+                if w.sigs[e.lo + i] != w.sigs[lo + i]: same = false
+
+            if same:
+                out^ = e.term
+                #truncate(w.sigs, lo)
+                return true
+
+        c = e.prev
+
+    out^ = Term(fresh(&w.g, 63, true), 0) if kind == 3 else new_value(t, w, f.place_ty[x])
+    w.cells_at[key] = u32(#len(w.cells))
+    w.cells = #append(w.cells, Cell(kind, w.mem, lo, n, out^, prev))
+    return true
+
+// A memory version no place has been read in.
+private void new_memory(^Proof w):
+    w.mems += 1
+    w.mem = w.mems
+
+// The value of operand `x` as it is now.
+private Term term_of(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 x):
+    if x == NONE: return Term(fresh(&w.g, 255, true), 0)
+    if ir.is_const(x):
+        u32 c = x & ~ir.OPD_CONST
+        if k.kind[c] == types.C_BOOL: return Term(0, 1 if k.a[c] != 0 else 0)
+        if k.kind[c] == types.C_INT:
+            u64 lo = k.w0[c]
+            u64 hi = k.w1[c]
+            bool negative = hi == 0xFFFFFFFFFFFFFFFF && i64(lo) < 0
+            if (hi == 0 && lo <= 0x7FFFFFFFFFFFFFFF || negative) && small_const(i64(lo)): return Term(0, i64(lo))
+
+        return Term(fresh(&w.g, 255, true), 0)
+
+    u32 r = root_of(f, w, x)
+    if r == NONE || !fields_only(f, x):
+        Term m
+        return m if stored(f, t, k, w, x, 2, &m) else new_value(t, w, f.place_ty[x])
+
+    if f.plo[x] == f.phi[x]: return w.cur[r]
+    u32 node = w.cur[r].n
+    u32 at = named_at(f, w, node, 0, x)
+    if at != NONE: return w.named[at].term
+    Term v = new_value(t, w, f.place_ty[x])
+    name(f, w, node, 0, x, v)
+    return v
+
+// The length of the run at place `x`, where it is the value's own.
+private bool length_of(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 x, ^Term out):
+    if x == NONE || ir.is_const(x) || !headed(t, f.place_ty[x]): return false
+    u32 r = root_of(f, w, x)
+    if r == NONE || !fields_only(f, x): return stored(f, t, k, w, x, 3, out)
+    u32 node = w.cur[r].n
+    u32 at = named_at(f, w, node, 1, x)
+    if at != NONE:
+        out^ = w.named[at].term
+        return true
+
+    out^ = Term(fresh(&w.g, 63, true), 0)
+    name(f, w, node, 1, x, out^)
+    return true
+
+// Adds what invariant `v` says of `x`.
+private void hold(^Proof w, Inv v, Term x):
+    if v.kind == K_LOWER: add(&w.g, v.bound, x, 0, T_LOOP)
+    else: add(&w.g, x, v.bound, 0, T_LOOP)
+
+private void assign(^Proof w, u32 s, Term v):
+    w.undo = #append(w.undo, Was(s, w.cur[s]))
+    w.cur[s] = v
+    u32 i = w.inv[s]
+    for i != NONE:
+        hold(w, w.invs[i], v)
+        i = w.invs[i].prev
+
+// An op writes `v` to slot `s`: the slot's invariants must hold of it.
+private void store(^Proof w, u32 s, Term v, ^{u64: bool} broken):
+    u32 i = w.inv[s]
+    for i != NONE:
+        Inv x = w.invs[i]
+        u8 tag = 0
+        bool ok = le(&w.g, x.bound, v, 0, &tag) if x.kind == K_LOWER else le(&w.g, v, x.bound, 0, &tag)
+        if !ok:
+            broken^[x.key] = true
+            w.failed = true
+
+        i = x.prev
+
+    if #len(w.heads) > 0: w.log = #append(w.log, s)
+    assign(w, s, v)
+
+// A value nothing is known of, where paths meet.
+private void join(^ir.Fn f, ^types.Types t, ^Proof w, u32 s):
+    assign(w, s, new_value(t, w, f.slot_ty[s]))
+
+private void restore_to(^Proof w, Guard h):
+    for #len(w.undo) > h.slots:
+        Was u = w.undo[#len(w.undo) - 1]
+        w.cur[u.slot] = u.old
+        #truncate(w.undo, #len(w.undo) - 1)
+
+    forget(&w.g, h.facts)
+
+// Appends the slots op `i` writes other than by its whole `dst`.
+private void other_writes(^ir.Fn f, ^types.Types t, ^Proof w, u32 i, ^ref []u32 out):
+    u8 o = f.op[i]
+    u32 d = f.dst[i]
+    u32 r = root_of(f, w, d)
+    if r != NONE && f.plo[d] != f.phi[d] && !through_pointer(f, t, d): out^ = #append(out^, r)
+    if o == ir.O_CALL || o == ir.O_CALL_INDIRECT:
+        u32 c = root_of(f, w, f.c[i])
+        if c != NONE && !through_pointer(f, t, f.c[i]): out^ = #append(out^, c)
+
+    // A C function may be a macro that assigns its argument.
+    if o == ir.O_CALL && (f.ref_flags[f.a[i]] & ir.R_FOREIGN) != 0:
+        for x in ir.args(f, i):
+            u32 a = root_of(f, w, x)
+            if a != NONE: out^ = #append(out^, a)
+
+private u32 whole(^ir.Fn f, ^Proof w, u32 x):
+    u32 s = slot_of(f, x)
+    return NONE if s == NONE || w.off[s] else s
+
+// Appends each slot written in ops `lo..<hi` once.
+private void written(^ir.Fn f, ^types.Types t, ^Proof w, u32 lo, u32 hi, ^ref []u32 out):
+    ref []u32 one
+    for i in lo..<hi:
+        u32 d = whole(f, w, f.dst[i])
+        if d != NONE: one = #append(one, d)
+        other_writes(f, t, w, i, &one)
+
+    w.marks += 1
+    for s in one:
+        if w.stamp[s] == w.marks: continue
+        w.stamp[s] = w.marks
+        out^ = #append(out^, s)
+
+    #delete(one)
+
+// The constant step of `s = s + k` at op `i` (negative for `-`), or 0.
+private i64 step_of(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 i, u32 s):
+    if f.op[i] != ir.O_BIN || f.sub[i] != ir.B_ADD && f.sub[i] != ir.B_SUB: return 0
+    u32 x = f.b[i]
+    if whole(f, w, f.a[i]) != s:
+        if f.sub[i] == ir.B_SUB || whole(f, w, f.b[i]) != s: return 0
+        x = f.a[i]
+
+    if x == NONE || !ir.is_const(x): return 0
+    Term v = term_of(f, t, k, w, x)
+    if v.n != 0: return 0
+    return v.off if f.sub[i] == ir.B_ADD else -v.off
+
+private void invariant(^Proof w, u32 loop, u32 s, u8 kind, Term bound, ^{u64: bool} broken):
+    u64 key = (u64(loop) << 32) | (u64(s) << 2) | u64(kind)
+    if key in broken^: return
+    w.invs = #append(w.invs, Inv(s, kind, bound, key, w.inv[s]))
+    w.inv[s] = u32(#len(w.invs) - 1)
+
+// The invariants to assume of the loop at `i`, from how its body steps and compares.
+private void candidates(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 i, []u32 slots, ^{u64: bool} broken):
+    u32 end = i + 1 + ir.span(f, i)
+    for s in slots:
+        w.want[s] = 0
+
+    u32 marks = w.marks
+    ref []Seen until // slot in `a.n`, the other operand's value in `b`
+    for j in i + 1..<end:
+        u32 d = whole(f, w, f.dst[j])
+        if d != NONE && w.stamp[d] == marks:
+            i64 by = step_of(f, t, k, w, j, d)
+            if by > 0: w.want[d] = w.want[d] | 1
+            else if by < 0: w.want[d] = w.want[d] | 2
+
+        if f.op[j] != ir.O_BIN || f.sub[j] != ir.B_EQ && f.sub[j] != ir.B_NE || compared(f, t, k, j) == types.PRIMS: continue
+        [2]u32 xy = [f.a[j], f.b[j]]
+        for side in 0..<2:
+            u32 s = whole(f, w, xy[side])
+            u32 y = xy[1 - side]
+            if s == NONE || w.stamp[s] != marks || y == NONE: continue
+            u32 r = whole(f, w, y)
+            if !ir.is_const(y) && (r == NONE || w.stamp[r] == marks): continue
+            until = #append(until, Seen(Term(s, 0), term_of(f, t, k, w, y)))
+
+    for s in slots:
+        if !number_type(t, f.slot_ty[s]): continue
+        Term entry = w.cur[s]
+        if (w.want[s] & 1) != 0: invariant(w, i, s, K_LOWER, entry, broken)
+        if (w.want[s] & 2) != 0: invariant(w, i, s, K_UPPER, entry, broken)
+
+    for u in until:
+        u32 s = u.a.n
+        u8 tag = 0
+        if (w.want[s] & 4) == 0 && number_type(t, f.slot_ty[s]) && le(&w.g, w.cur[s], u.b, 0, &tag):
+            w.want[s] = w.want[s] | 4
+            invariant(w, i, s, K_UNTIL, u.b, broken)
+
+    #delete(until)
+
+private u8 negated(u8 op):
+    if op == ir.B_EQ: return ir.B_NE
+    if op == ir.B_NE: return ir.B_EQ
+    if op == ir.B_LT: return ir.B_GE
+    if op == ir.B_GE: return ir.B_LT
+    if op == ir.B_LE: return ir.B_GT
+    return ir.B_LE
+
+// Adds what follows from the value `c` being `truth`.
+private void assume(^Proof w, Term c, bool truth, i64 deep):
+    if c.n == 0 || c.off != 0 || deep > 8: return
+    Def d = def_of(&w.g, c.n)
+    if d.kind == D_NOT:
+        assume(w, d.a, !truth, deep + 1)
+    else if d.kind == D_AND && truth || d.kind == D_OR && !truth:
+        assume(w, d.a, truth, deep + 1)
+        assume(w, d.b, truth, deep + 1)
+    else if d.kind == D_CMP:
+        u8 op = d.op if truth else negated(d.op)
+        if op == ir.B_LT: add(&w.g, d.a, d.b, -1, T_BRANCH)
+        else if op == ir.B_LE: add(&w.g, d.a, d.b, 0, T_BRANCH)
+        else if op == ir.B_GT: add(&w.g, d.b, d.a, -1, T_BRANCH)
+        else if op == ir.B_GE: add(&w.g, d.b, d.a, 0, T_BRANCH)
+        else if op == ir.B_EQ:
+            add(&w.g, d.a, d.b, 0, T_BRANCH)
+            add(&w.g, d.b, d.a, 0, T_BRANCH)
+        else:
+            // Unequal tightens a bound already known.
+            u8 tag = T_BRANCH
+            if le(&w.g, d.a, d.b, 0, &tag): add(&w.g, d.a, d.b, -1, tag)
+            u8 back = T_BRANCH
+            if le(&w.g, d.b, d.a, 0, &back): add(&w.g, d.b, d.a, -1, back)
+
+// A value of `x` fits a type of `bits` and `sgn`, so a conversion or a copy keeps it.
+private bool keeps_value(^Proof w, Term x, u8 bits, bool sgn):
+    u8 tag = 0
+    return bits != 255 && fits_above(&w.g, x, 0, bits, &tag) && fits_below(&w.g, x, 0, bits, sgn, &tag)
+
+// What a store of operand `x` into a slot of `ty` holds.
+private Term copied(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 x, u32 ty):
+    if x == NONE: return new_value(t, w, ty)
+    u8 bits = 0
+    bool sgn = false
+    kind_of(t, w, ty, &bits, &sgn)
+    if bits != 255:
+        // A value of the slot's own prim is stored unchanged.
+        if !ir.is_const(x) && scalar(t, f.place_ty[x]) == scalar(t, ty): return term_of(f, t, k, w, x)
+        Term v = term_of(f, t, k, w, x)
+        return v if keeps_value(w, v, bits, sgn) else new_value(t, w, ty)
+
+    if ir.is_const(x) || !same_type(t, f.place_ty[x], ty): return new_value(t, w, ty)
+    return term_of(f, t, k, w, x)
+
+private bool nonneg(^Proof w, Term x, ^u8 tag):
+    return le(&w.g, Term(0, 0), x, 0, tag)
+
+// The value of `a sub b` in type `ty`.
+private Term arithmetic(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 i):
+    u32 ty = f.ty_of[i]
+    u8 s = f.sub[i]
+    u8 bits = 0
+    bool sgn = false
+    kind_of(t, w, ty, &bits, &sgn)
+    Term a = term_of(f, t, k, w, f.a[i])
+    Term b = term_of(f, t, k, w, f.b[i])
+    if s >= ir.B_EQ:
+        Term c = Term(fresh(&w.g, 1, false), 0)
+        if compared(f, t, k, i) != types.PRIMS: define_(&w.g, c.n, Def(D_CMP, s, a, b))
+        return c
+
+    if bits == 255 || !number_type(t, ty): return new_value(t, w, ty)
+    u8 tag = 0
+    if s == ir.B_ADD || s == ir.B_SUB:
+        Term x = a
+        Term y = b
+        if s == ir.B_ADD && x.n == 0:
+            x = b
+            y = a
+
+        if y.n != 0: return new_value(t, w, ty)
+        i64 by = y.off if s == ir.B_ADD else -y.off
+        bool ok = fits_above(&w.g, x, by, bits, &tag) if by >= 0 else fits_below(&w.g, x, -by, bits, sgn, &tag)
+        Term sum = Term(x.n, x.off + by)
+        return sum if ok && small_const(sum.off) else new_value(t, w, ty)
+
+    Term r = new_value(t, w, ty)
+    Term zero = Term(0, 0)
+    if s == ir.B_AND:
+        [2]Term ab = [a, b]
+        for side in 0..<2:
+            if nonneg(w, ab[side], &tag):
+                add(&w.g, zero, r, 0, T_VALUE)
+                add(&w.g, r, ab[side], 0, T_VALUE)
+
+        define_(&w.g, r.n, Def(D_MASK, 0, a, b))
+    else if s == ir.B_REM:
+        if b.n == 0 && b.off > 0:
+            add(&w.g, r, zero, b.off - 1, T_VALUE)
+            add(&w.g, zero, r, b.off - 1, T_VALUE)
+            if nonneg(w, a, &tag):
+                add(&w.g, zero, r, 0, T_VALUE)
+                add(&w.g, r, a, 0, T_VALUE)
+        else if nonneg(w, a, &tag) && le(&w.g, Term(0, 1), b, 0, &tag):
+            add(&w.g, zero, r, 0, T_VALUE)
+            add(&w.g, r, b, -1, T_VALUE)
+            add(&w.g, r, a, 0, T_VALUE)
+
+        define_(&w.g, r.n, Def(D_MASK, 0, a, b))
+    else if s == ir.B_SHR && nonneg(w, a, &tag):
+        add(&w.g, zero, r, 0, T_VALUE)
+        add(&w.g, r, a, 0, T_VALUE)
+
+    return r
+
+// The integer prim both sides of the compare at `i` are, or `types.PRIMS`.
+private u8 compared(^ir.Fn f, ^types.Types t, ^types.Consts k, u32 i):
+    u32 x = f.a[i]
+    if x != NONE && ir.is_const(x): x = f.b[i]
+    if x == NONE || ir.is_const(x) || !number_type(t, f.place_ty[x]): return types.PRIMS
+    u8 p = scalar(t, f.place_ty[x])
+    if !operand_of(f, t, k, f.a[i], p) || !operand_of(f, t, k, f.b[i], p): return types.PRIMS
+    return p
+
+// Whether operand `x` is a value of prim `p` itself, so a compare in `p` reads it unchanged.
+private bool operand_of(^ir.Fn f, ^types.Types t, ^types.Consts k, u32 x, u8 p):
+    if x == NONE: return false
+    if ir.is_const(x):
+        u64 v = 0
+        return const_of(k, x, p, &v)
+
+    return scalar(t, f.place_ty[x]) == p
+
+// What op `i` leaves in the whole slot `d`, read before anything is written.
+private Term result(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 i, u32 d):
+    u8 o = f.op[i]
+    u8 s = f.sub[i]
+    u32 ty = f.slot_ty[d]
+    if o == ir.O_SET: return copied(f, t, k, w, f.a[i], ty)
+    if o == ir.O_BIN:
+        if !same_type(t, ty, f.ty_of[i]) && scalar(t, ty) != (types.P_BOOL if s >= ir.B_EQ else scalar(t, f.ty_of[i])): return new_value(t, w, ty)
+        return arithmetic(f, t, k, w, i)
+
+    if o == ir.O_CONV && (s == ir.CV_WIDEN || s == ir.CV_WRAP) && f.a[i] != NONE && number_type(t, ty) && same_type(t, ty, f.ty_of[i]):
+        u32 a = f.a[i]
+        if ir.is_const(a) || number_type(t, f.place_ty[a]): return copied(f, t, k, w, a, ty)
+
+    Term v = new_value(t, w, ty)
+    if o == ir.O_UN && s == ir.U_NOT && scalar(t, ty) == types.P_BOOL && f.a[i] != NONE:
+        Term a = term_of(f, t, k, w, f.a[i])
+        define_(&w.g, v.n, Def(D_NOT, 0, a, a))
+    else if o == ir.O_CONV && (s == ir.CV_LEND || s == ir.CV_RETAG) && f.a[i] != NONE && headed(t, ty):
+        Term n
+        if !ir.is_const(f.a[i]) && length_of(f, t, k, w, f.a[i], &n): name(f, w, v.n, 1, ir.at(f, d), n)
+    else if o == ir.O_INTRINSIC && s == B_LEN && number_type(t, ty):
+        []u32 xs = ir.args(f, i)
+        Term n
+        u8 bits = 0
+        bool sgn = false
+        kind_of(t, w, ty, &bits, &sgn)
+        if #len(xs) == 1 && xs[0] != NONE && !ir.is_const(xs[0]) && length_of(f, t, k, w, xs[0], &n):
+            // A length has 63 value bits.
+            if bits >= 63 || keeps_value(w, n, bits, sgn): return n
+    else if o == ir.O_VIEW && headed(t, ty) && f.alo[i] == f.ahi[i]:
+        // `x[..<c]` has length `c`, and `x[..]` the run's.
+        u32 from = f.b[i]
+        bool start = from == NONE
+        if !start && ir.is_const(from):
+            Term z = term_of(f, t, k, w, from)
+            start = z.n == 0 && z.off == 0
+
+        Term n
+        if start && f.c[i] != NONE && indexable(f, t, f.c[i]):
+            n = term_of(f, t, k, w, f.c[i])
+            name(f, w, v.n, 1, ir.at(f, d), n)
+        else if start && f.c[i] == NONE && f.a[i] != NONE && !ir.is_const(f.a[i]) && length_of(f, t, k, w, f.a[i], &n):
+            name(f, w, v.n, 1, ir.at(f, d), n)
+
+    return v
+
+
+// Whether the index of the check at `i` is an integer C's `int64_t` holds in full.
+private bool indexable(^ir.Fn f, ^types.Types t, u32 x):
+    if x == NONE: return false
+    if ir.is_const(x): return true
+    u8 p = scalar(t, f.place_ty[x])
+    return p != types.PRIMS && number_type(t, f.place_ty[x]) && types.PRIM[p].bits <= 64
+
+// Asks about a bounds check that only traps. One with a `dst` carries on, so it is neither
+// taken out nor a fact: its `dst` is a write like any other.
+private bool asked(^ir.Fn f, u32 i):
+    u8 s = f.sub[i]
+    return f.op[i] == ir.O_CHECK && (s == ir.CK_BOUNDS || s == ir.CK_EDGE) && f.dst[i] == NONE
+
+private void check_(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 func, u32 i):
+    u8 s = f.sub[i]
+    u32 x = f.a[i]
+    if !indexable(f, t, x) || f.b[i] == NONE:
+        w.rows = #append(w.rows, Row(func, f.node[i], s, false))
+        return
+
+    Term a = term_of(f, t, k, w, x)
+    Term b = term_of(f, t, k, w, f.b[i])
+    Term zero = Term(0, 0)
+    i64 by = -1 if s == ir.CK_BOUNDS else 0
+    u8 tag = 0
+    bool proved = le(&w.g, zero, a, 0, &tag) && le(&w.g, a, b, by, &tag)
+    w.rows = #append(w.rows, Row(func, f.node[i], s, proved))
+    if proved: w.drop = #append(w.drop, i)
+    // Past a check, passed or proved, it holds.
+    add(&w.g, zero, a, 0, T_CHECK)
+    add(&w.g, a, b, by, T_CHECK)
+
+private bool leaves(u8 o):
+    return o == ir.O_RETURN || o == ir.O_RETURN_FAIL || o == ir.O_BREAK || o == ir.O_CONTINUE || o == ir.O_QUIT
+
+// Ends every head that ends at or before op `i`, and starts an else that begins there.
+private void close_heads(^ir.Fn f, ^types.Types t, ^Proof w, u32 i):
+    for #len(w.heads) > 0:
+        i64 top = #len(w.heads) - 1
+        Guard h = w.heads[top]
+        if h.els != NONE && !h.other && i >= h.els && h.els < h.end:
+            restore_to(w, h)
+            // The other arm starts in the memory from before the IF.
+            w.mem = h.mem
+            w.heads[top].other = true
+            if h.has_cond: assume(w, h.cond, false, 0)
+            continue
+
+        if i < h.end: return
+        // After a head that wrote, a version never seen; else the one from before it.
+        if h.scoped:
+            if w.writes > h.writes: new_memory(w)
+            else: w.mem = h.mem
+
+        bool is_if = f.op[h.op] == ir.O_IF
+        bool one_way = is_if && h.has_cond && h.left != h.left_too && !w.aimed[h.op]
+        if h.scoped:
+            // `t = t && e` and `t = t || e`: what the arm left in `t`, to say what `t` means.
+            bool chain = is_if && f.c[h.op] == 0 && h.has_cond && !h.left && !w.aimed[h.op]
+            #truncate(w.touched, 0)
+            w.marks += 1
+            for j in h.log..<#len(w.log):
+                u32 s = w.log[j]
+                if w.stamp[s] == w.marks: continue
+                w.stamp[s] = w.marks
+                w.touched = #append(w.touched, s)
+
+            #truncate(w.last, 0)
+            for s in w.touched:
+                w.last = #append(w.last, w.cur[s])
+
+            restore_to(w, h)
+            if f.op[h.op] == ir.O_LOOP:
+                for #len(w.invs) > h.invs:
+                    Inv v = w.invs[#len(w.invs) - 1]
+                    w.inv[v.slot] = v.prev
+                    #truncate(w.invs, #len(w.invs) - 1)
+
+            #truncate(w.log, h.log)
+            for j in 0..<#len(w.touched):
+                u32 s = w.touched[j]
+                Term p = w.cur[s]
+                Term x = w.last[j]
+                join(f, t, w, s)
+                if #len(w.heads) > 1: w.log = #append(w.log, s)
+                if !chain || scalar(t, f.slot_ty[s]) != types.P_BOOL: continue
+                Def c = def_of(&w.g, h.cond.n)
+                if p.n == h.cond.n && p.off == h.cond.off: define_(&w.g, w.cur[s].n, Def(D_AND, 0, p, x))
+                else if h.cond.off == 0 && c.kind == D_NOT && c.a.n == p.n && c.a.off == p.off: define_(&w.g, w.cur[s].n, Def(D_OR, 0, p, x))
+
+        #truncate(w.heads, top)
+        // Past an arm that leaves, the condition is what the other arm had.
+        if one_way: assume(w, h.cond, !h.left, 0)
+
+private void open_head(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 i, ^{u64: bool} broken, bool inductive):
+    u32 end = i + 1 + ir.span(f, i)
+    u8 o = f.op[i]
+    Guard h = Guard(i, end, NONE, mark(&w.g), #len(w.undo), #len(w.log), #len(w.invs), o != ir.O_BLOCK || w.aimed[i], false, false, false, false, Term(0, 0), w.mem, w.writes)
+    if o == ir.O_IF:
+        h.els = i + 1 + f.b[i]
+        h.cond = term_of(f, t, k, w, f.a[i])
+        h.has_cond = h.cond.n != 0
+        w.heads = #append(w.heads, h)
+        if h.has_cond: assume(w, h.cond, true, 0)
+        return
+
+    w.heads = #append(w.heads, h)
+    if o != ir.O_LOOP: return
+    // A loop that writes anywhere starts in a new version, its back edge's too.
+    for j in i + 1..<end:
+        if !writes_memory(f, w.off[:], j): continue
+        new_memory(w)
+        break
+
+    ref []u32 slots
+    written(f, t, w, i + 1, end, &slots)
+    if inductive: candidates(f, t, k, w, i, slots[:], broken)
+    // Whatever the body writes is unknown where it starts again, but for the invariants.
+    for s in slots:
+        join(f, t, w, s)
+
+    #delete(slots)
+
+private void one_walk(^ir.Fn f, ^types.Types t, ^types.Consts k, ^Proof w, u32 func, ^{u64: bool} broken, bool inductive):
+    u32 n = ir.count(f)
+    start(&w.g)
+    for s in 0..<u32(#len(f.slot_ty)):
+        w.cur = #append(w.cur, new_value(t, w, f.slot_ty[s]))
+        w.stamp = #append(w.stamp, 0)
+        w.want = #append(w.want, 0)
+        w.inv = #append(w.inv, NONE)
+
+    ref []u32 extra
+    for i in 0..<n:
+        close_heads(f, t, w, i)
+        u8 o = f.op[i]
+        if o == ir.O_IF || o == ir.O_LOOP || o == ir.O_BLOCK:
+            open_head(f, t, k, w, i, broken, inductive)
+            continue
+
+        if asked(f, i): check_(f, t, k, w, func, i)
+
+        u32 d = whole(f, w, f.dst[i])
+        Term v
+        if d != NONE: v = result(f, t, k, w, i, d)
+        #truncate(extra, 0)
+        other_writes(f, t, w, i, &extra)
+        for s in extra:
+            store(w, s, new_value(t, w, f.slot_ty[s]), broken)
+
+        if d != NONE: store(w, d, v, broken)
+        if writes_memory(f, w.off[:], i):
+            new_memory(w)
+            w.writes += 1
+
+        if !leaves(o): continue
+        // Which arm of which IF this leaves; a plain block around it changes nothing.
+        i64 at = #len(w.heads) - 1
+        for at >= 0 && !w.heads[at].scoped:
+            at -= 1
+
+        if at < 0: continue
+        Guard h = w.heads[at]
+        bool jump = o == ir.O_BREAK || o == ir.O_CONTINUE
+        bool past = !jump || #len(w.heads) - 1 - i64(f.a[i]) < at
+        if h.els != NONE && past:
+            if i < h.els: w.heads[at].left = true
+            else: w.heads[at].left_too = true
+
+    close_heads(f, t, w, n)
+    #delete(extra)
+
+// The heads jumps name; false for a body this pass does not read.
+private bool readable(^ir.Fn f, ^ref []bool aimed):
+    if f.dialect != ir.D_DADO || (f.flags & ir.H_BROKEN) != 0: return false
+    u32 n = ir.count(f)
+    bool moves = false
+    bool checks = false
+    for i in 0..<n:
+        u8 o = f.op[i]
+        aimed^ = #append(aimed^, false)
+        // A block or loop with a `sub` is a script's form, or C's own.
+        if o == ir.O_C_INLINE || (o == ir.O_BLOCK || o == ir.O_LOOP) && f.sub[i] != 0: return false
+        if o == ir.O_MOVE: moves = true
+        if asked(f, i): checks = true
+
+    if !checks: return false
+    // A dev build's stale witness is noted by where a move stands: leave such a body as it is.
+    if moves:
+        for x in f.slot_flags:
+            if (x & ir.S_WATCH) != 0: return false
+
+    ref []u32 heads
+    bool ok = true
+    for i in 0..<n:
+        for #len(heads) > 0 && heads[#len(heads) - 1] + 1 + ir.span(f, heads[#len(heads) - 1]) <= i:
+            #truncate(heads, #len(heads) - 1)
+
+        u8 o = f.op[i]
+        if o == ir.O_BREAK || o == ir.O_CONTINUE:
+            u32 to = heads[#len(heads) - 1 - i64(f.a[i])]
+            aimed^[to] = true
+            // Only a loop's `continue` is known to go back to its top.
+            if o == ir.O_CONTINUE && f.op[to] != ir.O_LOOP && f.op[to] != ir.O_BLOCK: ok = false
+
+        if o == ir.O_IF || o == ir.O_LOOP || o == ir.O_BLOCK: heads = #append(heads, i)
+
+    #delete(heads)
+    return ok
+
+// Proves the checks of one function: the ops proved go in `drop`, every check seen in `rows`.
+private void solve(^ir.Fn f, ^types.Types t, ^types.Consts k, u32 func, bool memory, ^Scratch sc, ^ref []u32 drop, ^ref []Row rows):
+    {u64: bool} broken
+    // With memory versions, `&p^.x` leaves `p` itself followed.
+    Scratch local
+    defer local.free()
+    ^Scratch s = sc if sc != nil else &local
+    ^Work base = &s.work
+    base.reset()
+    base.own_only = memory
+    find_off(f, t, base)
+    ^Proof w = &s.proof
+    for round in 0..<5:
+        w.reset()
+        w.memory = memory
+        w.scratch = sc
+        if !readable(f, &w.aimed): break
+
+        for x in base.off:
+            w.off = #append(w.off, x)
+
+        // The last round assumes no invariant, so nothing in it can have failed.
+        one_walk(f, t, k, w, func, &broken, round < 4)
+        bool again = w.failed
+        if !again:
+            for x in w.drop:
+                drop^ = #append(drop^, x)
+
+            for r in w.rows:
+                rows^ = #append(rows^, r)
+
+        if !again: break
+
+    #delete(broken)
+
+// Takes the proved checks of `f` out. A watched view's check also traps a stale read, so that
+// part stays.
+private void remove_(^ir.Fn f, []u32 drop, ^Work w):
+    w.reset()
+    for _ in 0..<ir.count(f):
+        w.keep = #append(w.keep, true)
+
+    for i in drop:
+        bool watched = false
+        []u32 xs = ir.args(f, i)
+        if #len(xs) > 0 && !ir.is_const(xs[0]) && (f.root[xs[0]] & ir.ROOT_GLOBAL) == 0: watched = (f.slot_flags[f.root[xs[0]]] & ir.S_WATCH) != 0
+        if watched:
+            f.sub[i] = ir.CK_STALE
+            f.a[i] = NONE
+            f.b[i] = NONE
+        else:
+            w.keep[i] = false
+
+    compact(f, w)
+
+// Removes the proved checks of one function, or with `audit` only reports them in `rows`.
+// Answers how many are proved.
+i64 prove(^ir.Fn f, ^types.Types t, ^types.Consts k, u32 func, bool audit, ^ref []Row rows, bool memory = true, ^Scratch sc = nil):
+    ref []u32 drop
+    solve(f, t, k, func, memory, sc, &drop, rows)
+    i64 n = #len(drop)
+    if n > 0 && !audit:
+        Work local
+        remove_(f, drop[:], &sc.work if sc != nil else &local)
+        local.free()
+    #delete(drop)
+    return n

@@ -287,3 +287,4 @@ Every code `dadoc` reports. Each is stable within a major version; its page says
 | [ERR1361](ERR1361.md) | error | a signal connected to a receiver that answers a value |
 | [ERR1362](ERR1362.md) | error | a signal read, assigned, passed or called bare |
 | [ERR1363](ERR1363.md) | error | a Dado method connected with a pointer that is not the `^T` its `^self` takes |
+| [ERR1370](ERR1370.md) | error | something a shader cannot do, or cannot do yet |

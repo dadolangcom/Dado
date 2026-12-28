@@ -1,0 +1,406 @@
+// Strings: UTF-16 code units as JavaScript has them, lone surrogates included, inline after a
+// 16-byte head. A string is changed only by `append`, and only when the caller's is its one
+// reference, so it is otherwise immutable. The empty and one-unit strings below 256 are shared.
+@ownership(full)
+package runtime
+
+import "core:script/runtime/heap"
+import "core:fmt"
+
+private type Str:
+    u32 len
+    u32 cap
+    u32 hash
+    u32 spare
+
+private const u32 STR_HEAD = 16
+// `spare` of a string that JSON writes as it stands. An append in place clears it.
+private const u32 PLAIN = 1
+const i64 STR_MAX = 0x3fff0000
+
+private ^Str str_at(^heap.Heap h, u32 s):
+    return ^Str(heap.body(h, s))
+
+// The address of unit 0. Valid while the string is held.
+rawptr str_units(^heap.Heap h, u32 s):
+    return h^.base + s + (heap.HEADER + STR_HEAD)
+
+i64 str_len(^heap.Heap h, u32 s):
+    return i64(str_at(h, s)^.len)
+
+[]u16 str_view(^heap.Heap h, u32 s):
+    ^u16 p = ^u16(str_units(h, s))
+    return p[0..<i64(str_at(h, s)^.len)]
+
+// `s[i]`.
+!u16 str_unit(^heap.Heap h, u32 s, i64 i):
+    if u64(i) >= u64(str_at(h, s)^.len):
+        fail RANGE
+    return str_view(h, s)[i]
+
+// A string of `len` units, not yet written, with room for at least `cap`.
+private !u32 str_alloc(^heap.Heap h, i64 len, i64 cap):
+    if cap > STR_MAX:
+        fail RANGE
+    try u32 s = heap.alloc_partial(h, T_STR, STR_HEAD + u32(cap) * 2, STR_HEAD)
+    ^Str p = str_at(h, s)
+    p^.len = u32(len)
+    p^.cap = (heap.capacity(h, s) - STR_HEAD) / 2
+    return s
+
+private u32 shared(^heap.Heap h, u32 s):
+    heap.retain(h, s)
+    return s
+
+u32 str_empty(^heap.Heap h):
+    return shared(h, h^.user[U_EMPTY])
+
+// The one-unit string.
+!u32 str_from_unit(^heap.Heap h, u16 c):
+    if c < 256:
+        u32 table = h^.user[U_UNITS]
+        u32 had = arr_get_ref(h, table, i64(c))
+        if had != 0:
+            return shared(h, had)
+        try u32 made = str_alloc(h, 1, 1)
+        str_view(h, made)[0] = c
+        arr_set_ref_at(h, table, i64(c), made)
+        return shared(h, made)
+    try u32 s = str_alloc(h, 1, 1)
+    str_view(h, s)[0] = c
+    return s
+
+// A new string holding `units`, which must not lie in the heap's own memory that could move.
+!u32 str_from_units(^heap.Heap h, []const u16 units):
+    i64 n = #len(units)
+    if n == 0:
+        return str_empty(h)
+    if n == 1:
+        try u32 one = str_from_unit(h, units[0])
+        return one
+    try u32 s = str_alloc(h, n, n)
+    _ = #copy_into(str_view(h, s), units)
+    return s
+
+// From UTF-8 text, as WHATWG's decoder reads it: each invalid or cut-short sequence is one
+// U+FFFD, and the byte that cut it is read again.
+!u32 str_utf8(^heap.Heap h, []const char8 text):
+    ref []u16 out = #make([]u16, 0)
+    defer #delete(out)
+    utf8_units(&out, text)
+    try u32 s = str_from_units(h, out[:])
+    return s
+
+private void utf8_units(^ref []u16 out, []const char8 text):
+    i64 n = #len(text)
+    i64 i = 0
+    for i < n:
+        u32 b = u32(u8(text[i]))
+        i += 1
+        if b < 0x80:
+            out^ = #append(out^, u16(b))
+            continue
+        u32 cp = 0
+        i64 need = 0
+        // The range of the next byte: narrower after a lead that could start an overlong
+        // form, a surrogate or a point past the last.
+        u32 low = 0x80
+        u32 high = 0xbf
+        if b >= 0xc2 && b <= 0xdf:
+            need = 1
+            cp = b & 31
+        else if b >= 0xe0 && b <= 0xef:
+            need = 2
+            cp = b & 15
+            if b == 0xe0:
+                low = 0xa0
+            if b == 0xed:
+                high = 0x9f
+        else if b >= 0xf0 && b <= 0xf4:
+            need = 3
+            cp = b & 7
+            if b == 0xf0:
+                low = 0x90
+            if b == 0xf4:
+                high = 0x8f
+        else:
+            out^ = #append(out^, u16(0xfffd))
+            continue
+        for k in 0..<need:
+            u32 c = u32(u8(text[i])) if i < n else u32(0)
+            if c < low || c > high:
+                cp = 0xfffd
+                break
+            low = 0x80
+            high = 0xbf
+            cp = (cp << 6) | (c & 63)
+            i += 1
+        if cp >= 0x10000:
+            cp -= 0x10000
+            out^ = #append(out^, u16(0xd800 + (cp >> 10)))
+            out^ = #append(out^, u16(0xdc00 + (cp & 1023)))
+        else:
+            out^ = #append(out^, u16(cp))
+
+// UTF-8 of `u` from unit `at^` on, as far as whole code points fit in `to`, which holds at
+// least four bytes: a lone surrogate is U+FFFD, as a JavaScript host writes text out. Answers the
+// bytes written and leaves `at^` at the first unit not taken.
+i64 str_utf8_chunk([]const u16 u, ^i64 at, []char8 to):
+    i64 n = #len(u)
+    i64 room = #len(to)
+    i64 i = at^
+    i64 k = 0
+    for i < n && k < room:
+        // Most text is ASCII: a run of it goes over in one loop with one test.
+        i64 end = i + (n - i if n - i < room - k else room - k)
+        i64 from = i
+        // Sixteen at a time, which the C compiler does in one vector register.
+        for end - i >= 16:
+            []const u16 run = u[i..<i + 16]
+            u16 any = 0
+            for j in 0..<16:
+                any |= run[j]
+            if any >= 0x80:
+                break
+            []char8 into = to[k..<k + 16]
+            for j in 0..<16:
+                into[j] = char8(run[j])
+            k += 16
+            i += 16
+        for i < end && u[i] < 0x80:
+            to[k] = char8(u[i])
+            k += 1
+            i += 1
+        if i > from:
+            continue
+        if k + 4 > room:
+            break
+        u32 c = u32(u[i])
+        i += 1
+        if c >= 0xd800 && c < 0xe000:
+            if c < 0xdc00 && i < n && u[i] >= 0xdc00 && u[i] < 0xe000:
+                c = 0x10000 + ((c - 0xd800) << 10) + (u32(u[i]) - 0xdc00)
+                i += 1
+            else:
+                c = 0xfffd
+        if c < 0x800:
+            to[k] = char8(0xc0 | (c >> 6))
+            k += 1
+        else:
+            if c < 0x10000:
+                to[k] = char8(0xe0 | (c >> 12))
+                k += 1
+            else:
+                to[k] = char8(0xf0 | (c >> 18))
+                to[k + 1] = char8(0x80 | ((c >> 12) & 63))
+                k += 2
+            to[k] = char8(0x80 | ((c >> 6) & 63))
+            k += 1
+        to[k] = char8(0x80 | (c & 63))
+        k += 1
+    at^ = i
+    return k
+
+// The whole of string `s` in UTF-8, after what `out` holds.
+void str_to_utf8(^heap.Heap h, u32 s, ^ref []char8 out):
+    []u16 u = str_view(h, s)
+    i64 n = #len(u)
+    // Room for a byte a unit at once, at least doubling, so that appends to `out` stay linear.
+    i64 need = #len(out^) + n
+    if need > #cap(out^):
+        out^ = #reserve(out^, need if need > 2 * #cap(out^) else 2 * #cap(out^))
+    [1024]char8 buf
+    i64 at = 0
+    for at < n:
+        i64 k = str_utf8_chunk(u, &at, buf[:])
+        out^ = #append(out^, ..buf[0..<k])
+
+void str_print(^heap.Heap h, u32 s):
+    ref []char8 out = #make([]char8, 0)
+    defer #delete(out)
+    str_to_utf8(h, s, &out)
+    []const char8 text = out
+    fmt.println(text)
+
+// `s.charCodeAt(i)` for an index the program says is inside.
+!i64 str_code(^heap.Heap h, u32 s, i64 i):
+    if i < 0 || i >= str_len(h, s):
+        fail RANGE
+    return i64(str_view(h, s)[i])
+
+// `s[i]`.
+!u32 str_char_at(^heap.Heap h, u32 s, i64 i):
+    try i64 c = str_code(h, s, i)
+    try u32 r = str_from_unit(h, u16(c))
+    return r
+
+// ── code points ─────────────────────────────────────────────────────────
+
+// The code point that begins at unit `i`, and how many units it takes. A lone surrogate is one.
+private (i32 point, i64 width) point_at([]u16 u, i64 i):
+    i32 c = i32(u[i])
+    if c >= 0xd800 && c < 0xdc00 && i + 1 < #len(u):
+        i32 d = i32(u[i + 1])
+        if d >= 0xdc00 && d < 0xe000:
+            return (0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00), 2)
+    return (c, 1)
+
+// `for c in s`: the code point at `at^`, which moves past it, or -1 at the end.
+i32 str_next_point(^heap.Heap h, u32 s, ^i64 at):
+    []u16 u = str_view(h, s)
+    if at^ >= #len(u):
+        return -1
+    (i32 point, i64 width) = point_at(u, at^)
+    at^ += width
+    return point
+
+// The number of code points.
+i64 str_count(^heap.Heap h, u32 s):
+    []u16 u = str_view(h, s)
+    i64 n = #len(u)
+    i64 count = n
+    for i in 1..<n:
+        if u[i] >= 0xdc00 && u[i] < 0xe000 && u[i - 1] >= 0xd800 && u[i - 1] < 0xdc00:
+            count -= 1
+    return count
+
+// The code point at unit `i`: a pair's when `i` is its first, else the unit's own.
+!i64 str_code_point_at(^heap.Heap h, u32 s, i64 i):
+    []u16 u = str_view(h, s)
+    if u64(i) >= u64(#len(u)):
+        fail RANGE
+    (i32 point, _) = point_at(u, i)
+    return i64(point)
+
+private void copy_units(^heap.Heap h, u32 to, i64 at, u32 from, i64 lo, i64 n):
+    heap.copy_bytes(h, to + (heap.HEADER + STR_HEAD) + u32(at) * 2, from + (heap.HEADER + STR_HEAD) + u32(lo) * 2, u32(n) * 2)
+
+// `a + b`, both borrowed.
+!u32 str_concat(^heap.Heap h, u32 a, u32 b):
+    i64 na = str_len(h, a)
+    i64 nb = str_len(h, b)
+    if nb == 0:
+        return shared(h, a)
+    if na == 0:
+        return shared(h, b)
+    try u32 s = str_alloc(h, na + nb, na + nb)
+    copy_units(h, s, 0, a, 0, na)
+    copy_units(h, s, na, b, 0, nb)
+    return s
+
+// `a += b`: consumes `a`, borrows `b`, and writes into `a` when this is its one reference. A
+// failure leaves `a` the caller's.
+!u32 str_append(^heap.Heap h, u32 a, u32 b):
+    ^Str p = str_at(h, a)
+    i64 na = i64(p^.len)
+    i64 nb = str_len(h, b)
+    bool alone = heap.header(h, a)^.rc == 1 && a != b
+    if alone && na + nb <= i64(p^.cap):
+        copy_units(h, a, na, b, 0, nb)
+        p^.len = u32(na + nb)
+        p^.hash = 0
+        p^.spare = 0
+        return a
+    try u32 s = append_new(h, a, b, alone)
+    return s
+
+private @symbol(noinline) !u32 append_new(^heap.Heap h, u32 a, u32 b, bool alone):
+    i64 na = str_len(h, a)
+    i64 nb = str_len(h, b)
+    i64 cap = na + nb
+    if alone && cap < STR_MAX / 2:
+        cap = cap * 2
+    try u32 s = str_alloc(h, na + nb, cap)
+    copy_units(h, s, 0, a, 0, na)
+    copy_units(h, s, na, b, 0, nb)
+    heap.release(h, a)
+    return s
+
+// Units `[lo, hi)`, both already inside the string.
+private !u32 sub(^heap.Heap h, u32 s, i64 lo, i64 hi):
+    i64 n = hi - lo
+    if n <= 0:
+        return str_empty(h)
+    if n == str_len(h, s):
+        return shared(h, s)
+    if n == 1:
+        try u32 one = str_from_unit(h, str_view(h, s)[lo])
+        return one
+    try u32 r = str_alloc(h, n, n)
+    copy_units(h, r, 0, s, lo, n)
+    return r
+
+private i64 clamp_index(i64 i, i64 n):
+    if i < 0:
+        return 0 if n + i < 0 else n + i
+    return n if i > n else i
+
+// DadoScript's `s[lo..<hi]`: both ends inside the string and in order, else RANGE.
+!u32 str_window(^heap.Heap h, u32 s, i64 lo, i64 hi):
+    if lo < 0 || lo > hi || hi > str_len(h, s):
+        fail RANGE
+    try u32 r = sub(h, s, lo, hi)
+    return r
+
+// `s.slice(lo, hi)`: a negative index counts from the end.
+!u32 str_slice(^heap.Heap h, u32 s, i64 lo, i64 hi):
+    i64 n = str_len(h, s)
+    i64 a = clamp_index(lo, n)
+    i64 b = clamp_index(hi, n)
+    try u32 r = sub(h, s, a, b)
+    return r
+
+// `s.substring(lo, hi)`: negatives are 0 and the ends are swapped into order.
+!u32 str_substring(^heap.Heap h, u32 s, i64 lo, i64 hi):
+    i64 n = str_len(h, s)
+    i64 a = 0 if lo < 0 else (n if lo > n else lo)
+    i64 b = 0 if hi < 0 else (n if hi > n else hi)
+    try u32 r = sub(h, s, b if a > b else a, a if a > b else b)
+    return r
+
+private bool is_space(u16 c):
+    if c <= 32:
+        return c == 32 || (c >= 9 && c <= 13)
+    if c < 0xa0:
+        return false
+    return c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+
+!u32 str_trim(^heap.Heap h, u32 s):
+    []u16 u = str_view(h, s)
+    i64 lo = 0
+    i64 hi = #len(u)
+    for lo < hi && is_space(u[lo]):
+        lo += 1
+    for hi > lo && is_space(u[hi - 1]):
+        hi -= 1
+    try u32 r = sub(h, s, lo, hi)
+    return r
+
+!u32 str_repeat(^heap.Heap h, u32 s, i64 count):
+    i64 n = str_len(h, s)
+    if count < 0 || (n > 0 && count > STR_MAX / n):
+        fail RANGE
+    if n == 0 || count == 0:
+        return str_empty(h)
+    try u32 r = str_alloc(h, n * count, n * count)
+    copy_units(h, r, 0, s, 0, n)
+    i64 done = n
+    for done < n * count:
+        i64 more = done if done < n * count - done else n * count - done
+        copy_units(h, r, done, r, 0, more)
+        done += more
+    return r
+
+// `s.padStart(width, fill)`, or `padEnd` with `end`.
+!u32 str_pad(^heap.Heap h, u32 s, i64 width, u32 fill, bool end):
+    i64 n = str_len(h, s)
+    i64 f = str_len(h, fill)
+    if width <= n || f == 0:
+        return shared(h, s)
+    try u32 r = str_alloc(h, width, width)
+    i64 pad = width - n
+    i64 at = n if end else 0
+    for i in 0..<pad:
+        str_view(h, r)[at + i] = str_view(h, fill)[i % f]
+    copy_units(h, r, 0 if end else pad, s, 0, n)
+    return r

@@ -1,0 +1,726 @@
+// Two facts of a lowered body a shader cannot hold, undone soundly: a whole buffer copied to a
+// temporary, and a 64-bit `int` that only counts or indexes.
+package gl
+
+import "language:check"
+import "language:ir"
+import "language:types"
+
+// Intervals are kept within +-BIG; an end at BIG stands for unbounded.
+private const i64 BIG = 0x10000000000
+private const i64 LEN_MAX = 0x40000000    // a binding of 4-byte elements holds no more
+
+private type Iv:
+    i64 lo
+    i64 hi      // below lo: nothing yet
+
+// One slot's state: values, the slot it copies, the compare a `bool` holds (op * 2 + negated).
+private type Cell:
+    i64 lo
+    i64 hi
+    u32 same
+    u32 fact
+
+// States of `n + 1` cells stacked in `pool`, the last one saying whether it is reached.
+private type States:
+    ref []Cell pool
+    ref []i64 brk       // of each enclosing body, the states leaving it and continuing it
+    ref []i64 cont
+    ref []i64 marks     // where a widened end may stop
+    ref []Iv hull
+    bool record
+    i64 n
+
+private type Wide:
+    ref []u32 up       // union-find over slots
+    ref []Iv iv        // of each slot, every value it may hold
+    ref []Iv all       // at the root: every value the class holds, constants included
+    ref []u32 bad      // an op that needs the value itself, at the root
+    ref []bool high    // at the root: something reads more than the low 32 bits
+
+private bool slice_type(^Shader s, u32 ty):
+    if ty == NONE: return false
+    if s.w.t.tag[ty] == types.T_QUAL: return slice_type(s, s.w.t.b[ty])
+    return s.w.t.tag[ty] == types.T_SLICE
+
+private bool whole(^ir.Fn f, u32 q):
+    return q != NONE && !ir.is_const(q) && f.plo[q] == f.phi[q]
+
+// A temporary assigned once from a whole buffer names that buffer: a shader cannot reassign one.
+private void alias_slices(^Shader s, u32 fi):
+    ^ir.Fn f = &s.code[fi]
+    for sl in f.params..<u32(#len(f.slot_ty)):
+        if !slice_type(s, f.slot_ty[sl]): continue
+        i64 def = -1
+        i64 defs = 0
+        for i in 0..<ir.count(f):
+            u32 d = f.dst[i]
+            if whole(f, d) && f.root[d] == sl:
+                defs += 1
+                def = i
+        if defs != 1 || f.op[u32(def)] != ir.O_SET || !whole(f, f.dst[u32(def)]): continue
+        u32 from = f.a[u32(def)]
+        if !whole(f, from) || (f.root[from] & ir.ROOT_GLOBAL) == 0: continue
+        for q in 0..<u32(#len(f.root)):
+            if f.root[q] == sl: f.root[q] = f.root[from]
+        f.op[u32(def)] = ir.O_SCOPE_END
+        f.dst[u32(def)] = NONE
+        f.alo[u32(def)] = 0
+        f.ahi[u32(def)] = 0
+
+private bool wide_type(^Shader s, u32 ty):
+    if ty == NONE: return false
+    Shape h = shape(s, ty)
+    return h.kind == K_BAD && (h.prim == types.P_I64 || h.prim == types.P_U64)
+
+// The wide slot `q` names whole, or NONE.
+private u32 wide_slot(^Shader s, ^ir.Fn f, u32 q):
+    if !whole(f, q) || (f.root[q] & ir.ROOT_GLOBAL) != 0 || !wide_type(s, f.slot_ty[f.root[q]]): return NONE
+    return f.root[q]
+
+private u32 root_of(^Wide w, u32 x):
+    for w.up[x] != x:
+        x = w.up[x]
+    return x
+
+private void spoil(^Wide w, u32 sl, u32 op):
+    u32 r = root_of(w, sl)
+    if w.bad[r] == NONE: w.bad[r] = op
+
+private bool empty(Iv v):
+    return v.hi < v.lo
+
+private Iv clamped(i64 lo, i64 hi):
+    i64 a = lo if lo > -BIG else -BIG
+    i64 b = hi if hi < BIG else BIG
+    return Iv(a if a < BIG else BIG, b if b > -BIG else -BIG)
+
+private Iv hull(Iv a, Iv b):
+    if empty(a): return b
+    if empty(b): return a
+    return Iv(a.lo if a.lo < b.lo else b.lo, a.hi if a.hi > b.hi else b.hi)
+
+private i64 mag(Iv a):
+    i64 x = 0 - a.lo if a.lo < 0 else a.lo
+    i64 y = 0 - a.hi if a.hi < 0 else a.hi
+    return x if x > y else y
+
+private bool within(Iv a, i64 lo, i64 hi):
+    return empty(a) || a.lo >= lo && a.hi <= hi
+
+private Iv product(Iv a, Iv b):
+    i64 m = mag(a)
+    if m > 0 && mag(b) > BIG / m: return Iv(-BIG, BIG)
+    Iv r = Iv(a.lo * b.lo, a.lo * b.lo)
+    for v in [a.lo * b.hi, a.hi * b.lo, a.hi * b.hi]:
+        r = hull(r, Iv(v, v))
+    return r
+
+private bool unbounded(Iv a):
+    return a.lo <= -BIG || a.hi >= BIG
+
+private Iv arith(u8 sub, Iv a, Iv b):
+    if empty(a) || empty(b): return Iv(1, 0)
+    bool positive = a.lo >= 0 && b.lo >= 0
+    if sub == ir.B_ADD || sub == ir.B_SUB || sub == ir.B_MUL:
+        // Past BIG a 64-bit value may wrap to anything.
+        if unbounded(a) || unbounded(b): return Iv(-BIG, BIG)
+        if sub == ir.B_ADD: return clamped(a.lo + b.lo, a.hi + b.hi)
+        if sub == ir.B_SUB: return clamped(a.lo - b.hi, a.hi - b.lo)
+        return product(a, b)
+    if sub == ir.B_DIV:
+        if positive && !unbounded(a): return Iv(0 if b.lo == 0 || b.hi >= BIG else a.lo / b.hi, a.hi / (b.lo if b.lo > 0 else 1))
+        i64 m = mag(a)
+        return Iv(-m, m)
+    if sub == ir.B_REM:
+        i64 m = mag(b) - 1
+        if m > mag(a): m = mag(a)
+        if m < 0: m = 0
+        return Iv(-m if a.lo < 0 else 0, m if a.hi > 0 else 0)
+    if sub == ir.B_AND || sub == ir.B_OR || sub == ir.B_XOR:
+        if positive:
+            if sub == ir.B_AND: return Iv(0, a.hi if a.hi < b.hi else b.hi)
+            i64 top = 1
+            for top <= mag(a) || top <= mag(b):
+                top *= 2
+            return clamped(0, top - 1)
+        if within(a, -0x80000000, 0x7FFFFFFF) && within(b, -0x80000000, 0x7FFFFFFF): return Iv(-0x80000000, 0x7FFFFFFF)
+    if sub == ir.B_SHR && positive: return Iv(0, a.hi)
+    return Iv(-BIG, BIG)
+
+// The local integer slot `q` names whole, of any width, or NONE.
+private u32 int_slot(^Shader s, ^ir.Fn f, u32 q):
+    if !whole(f, q) || (f.root[q] & ir.ROOT_GLOBAL) != 0: return NONE
+    u32 sl = f.root[q]
+    if wide_type(s, f.slot_ty[sl]): return sl
+    return sl if !empty(range_of(s, f.slot_ty[sl])) else NONE
+
+// What an `i32` or a `u32` can hold; empty for any other type.
+private Iv range_of(^Shader s, u32 ty):
+    if ty == NONE: return Iv(1, 0)
+    Shape h = shape(s, ty)
+    if h.kind == K_SCALAR && h.prim == types.P_I32: return Iv(-0x80000000, 0x7FFFFFFF)
+    if h.kind == K_SCALAR && h.prim == types.P_U32: return Iv(0, 0xFFFFFFFF)
+    return Iv(1, 0)
+
+private Iv constant(^Shader s, u32 x):
+    u32 k = x & ~ir.OPD_CONST
+    if s.w.k.kind[k] != types.C_INT: return Iv(-BIG, BIG)
+    i64 v = i64(s.w.k.w0[k])
+    return clamped(v, v)
+
+// What operand `x` holds when it is no tracked slot.
+private Iv typed(^Shader s, ^ir.Fn f, u32 x):
+    u32 ty = f.place_ty[x]
+    Iv r = range_of(s, ty)
+    if !empty(r): return r
+    Shape h = shape(s, ty) if ty != NONE else Shape(K_BAD, 0, 0, NONE, 0)
+    return Iv(0, 1) if h.kind == K_SCALAR && h.prim == types.P_BOOL else Iv(-BIG, BIG)
+
+// Every value operand `x` may take anywhere, once the states are stable.
+private Iv seen(^Shader s, ^ir.Fn f, ^Wide w, u32 x):
+    if x == NONE: return Iv(-BIG, BIG)
+    if ir.is_const(x): return constant(s, x)
+    u32 other = int_slot(s, f, x)
+    return w.iv[other] if other != NONE else typed(s, f, x)
+
+private Iv now(^Shader s, ^ir.Fn f, ^States w, i64 st, u32 x):
+    if x == NONE: return Iv(-BIG, BIG)
+    if ir.is_const(x): return constant(s, x)
+    u32 sl = int_slot(s, f, x)
+    if sl == NONE || (f.slot_flags[sl] & ir.S_ADDR_TAKEN) != 0: return typed(s, f, x)
+    Cell c = w.pool[st + i64(sl)]
+    return Iv(c.lo, c.hi)
+
+private bool arithmetic(u8 sub):
+    return sub < ir.B_EQ && sub != ir.B_SHL && sub != ir.B_SHR
+
+private bool compares(u8 sub):
+    return sub >= ir.B_EQ && sub <= ir.B_GE
+
+private bool unsigned_wide(^Shader s, ^ir.Fn f, u32 q):
+    if q == NONE || ir.is_const(q) || !wide_type(s, f.place_ty[q]): return false
+    return shape(s, f.place_ty[q]).prim == types.P_U64
+
+// An unsigned 64-bit constant past 2^63 reads as negative here: below zero means anything.
+private Iv as_unsigned(Iv v):
+    return Iv(-BIG, BIG) if !empty(v) && v.lo < 0 else v
+
+// What op `i` puts in the slot it writes.
+private Iv written(^Shader s, ^ir.Fn f, ^States w, i64 st, u32 i):
+    u8 o = f.op[i]
+    if o == ir.O_SET || o == ir.O_CONV: return now(s, f, w, st, f.a[i])
+    if o == ir.O_BIN && !compares(f.sub[i]):
+        Iv a = now(s, f, w, st, f.a[i])
+        Iv b = now(s, f, w, st, f.b[i])
+        if unsigned_wide(s, f, f.a[i]) || unsigned_wide(s, f, f.b[i]) || unsigned_wide(s, f, f.dst[i]):
+            a = as_unsigned(a)
+            b = as_unsigned(b)
+        return arith(f.sub[i], a, b)
+    if o == ir.O_UN && f.sub[i] != ir.U_NOT:
+        Iv a = now(s, f, w, st, f.a[i])
+        if empty(a): return a
+        if unbounded(a): return Iv(-BIG, BIG)
+        return clamped(-a.hi, -a.lo) if f.sub[i] != ir.U_BITNOT else clamped(-a.hi - 1, -a.lo - 1)
+    if o == ir.O_INTRINSIC && f.sub[i] == check.B_LEN: return Iv(0, LEN_MAX)
+    if o == ir.O_INTRINSIC && f.sub[i] >= check.B_POPCOUNT && f.sub[i] <= check.B_CTZ: return Iv(0, 64)
+    return Iv(-BIG, BIG)
+
+// --- states ---------------------------------------------------------------------------------
+
+private bool live(^States w, i64 st):
+    return w.pool[st + w.n].lo == 1
+
+private void kill(^States w, i64 st):
+    w.pool[st + w.n] = Cell(0, 0, NONE, NONE)
+
+private i64 dead(^States w):
+    i64 at = #len(w.pool)
+    for i in 0..<w.n + 1:
+        w.pool = #append(w.pool, Cell(0, 0, NONE, NONE))
+    return at
+
+private i64 copy(^States w, i64 st):
+    i64 at = #len(w.pool)
+    for i in 0..<w.n + 1:
+        Cell c = w.pool[st + i]
+        w.pool = #append(w.pool, c)
+    return at
+
+private void put_state(^States w, i64 to, i64 from):
+    for i in 0..<w.n + 1:
+        Cell c = w.pool[from + i]
+        w.pool[to + i] = c
+
+private void join(^States w, i64 into, i64 from):
+    if !live(w, from): return
+    if !live(w, into):
+        put_state(w, into, from)
+        return
+    for i in 0..<w.n:
+        Cell a = w.pool[into + i]
+        Cell b = w.pool[from + i]
+        w.pool[into + i] = Cell(a.lo if a.lo < b.lo else b.lo, a.hi if a.hi > b.hi else b.hi, a.same if a.same == b.same else NONE, a.fact if a.fact == b.fact else NONE)
+
+private bool alike(^States w, i64 a, i64 b):
+    for i in 0..<w.n + 1:
+        Cell x = w.pool[a + i]
+        Cell y = w.pool[b + i]
+        if x.lo != y.lo || x.hi != y.hi || x.same != y.same || x.fact != y.fact: return false
+    return true
+
+private bool mentions(^ir.Fn f, u32 x, u32 sl):
+    return x != NONE && !ir.is_const(x) && f.root[x] == sl
+
+// Slot `sl` changes: nothing said of it through another slot stays true.
+private void forget(^ir.Fn f, ^States w, i64 st, u32 sl):
+    for i in 0..<w.n:
+        Cell c = w.pool[st + i]
+        bool copy_ = c.same == sl
+        bool fact = c.fact != NONE && (mentions(f, f.a[c.fact / 2], sl) || mentions(f, f.b[c.fact / 2], sl))
+        if copy_ || fact: w.pool[st + i] = Cell(c.lo, c.hi, NONE if copy_ else c.same, NONE if fact else c.fact)
+
+private void transfer(^Shader s, ^ir.Fn f, ^States w, i64 st, u32 i):
+    u32 d = f.dst[i]
+    if d == NONE || ir.is_const(d) || (f.root[d] & ir.ROOT_GLOBAL) != 0: return
+    u32 sl = f.root[d]
+    u32 into = int_slot(s, f, d)
+    u8 o = f.op[i]
+    Iv v = Iv(-BIG, BIG)
+    u32 same = NONE
+    u32 fact = NONE
+    if into != NONE:
+        v = written(s, f, w, st, i)
+        // A 32-bit slot wraps: past its type it may be anything the type holds.
+        Iv type_ = range_of(s, f.slot_ty[into])
+        if !empty(type_) && !within(v, type_.lo, type_.hi): v = type_
+        else if o == ir.O_SET || o == ir.O_CONV:
+            u32 from = int_slot(s, f, f.a[i])
+            if from != into: same = from
+        // Below zero an unsigned 64-bit value is a huge one.
+        Shape h = shape(s, f.slot_ty[into])
+        if h.prim == types.P_U64 && v.lo < 0: v = Iv(-BIG, BIG)
+    else if o == ir.O_BIN && compares(f.sub[i]): fact = i * 2
+    else if (o == ir.O_SET || o == ir.O_UN && f.sub[i] == ir.U_NOT) && whole(f, f.a[i]) && (f.root[f.a[i]] & ir.ROOT_GLOBAL) == 0:
+        fact = w.pool[st + i64(f.root[f.a[i]])].fact
+        if fact != NONE && o == ir.O_UN: fact ~= 1
+    forget(f, w, st, sl)
+    // A part of a slot written says nothing of the whole.
+    if !whole(f, d): v = Iv(-BIG, BIG)
+    // Nor does a compare hold for a value it now stands in.
+    if fact != NONE && (mentions(f, f.a[fact / 2], sl) || mentions(f, f.b[fact / 2], sl)): fact = NONE
+    w.pool[st + i64(sl)] = Cell(v.lo, v.hi, same, fact)
+    if w.record && into != NONE: w.hull[into] = hull(w.hull[into], v)
+
+// --- conditions -----------------------------------------------------------------------------
+
+private void meet_slot(^Shader s, ^ir.Fn f, ^States w, i64 st, u32 x, i64 lo, i64 hi):
+    u32 sl = int_slot(s, f, x) if x != NONE && !ir.is_const(x) else NONE
+    if sl == NONE || (f.slot_flags[sl] & ir.S_ADDR_TAKEN) != 0: return
+    for k in 0..<w.n:
+        Cell c = w.pool[st + i64(sl)]
+        i64 a = c.lo if c.lo > lo else lo
+        i64 b = c.hi if c.hi < hi else hi
+        if b < a:
+            kill(w, st)
+            return
+        w.pool[st + i64(sl)] = Cell(a, b, c.same, c.fact)
+        if c.same == NONE: return
+        sl = c.same
+
+private u8 negated(u8 sub):
+    if sub == ir.B_EQ: return ir.B_NE
+    if sub == ir.B_NE: return ir.B_EQ
+    if sub == ir.B_LT: return ir.B_GE
+    if sub == ir.B_GE: return ir.B_LT
+    return ir.B_GT if sub == ir.B_LE else ir.B_LE
+
+// State `st` given that `cond` is `truth`.
+private void refine(^Shader s, ^ir.Fn f, ^States w, i64 st, u32 cond, bool truth):
+    if cond == NONE || ir.is_const(cond) || !whole(f, cond) || (f.root[cond] & ir.ROOT_GLOBAL) != 0: return
+    u32 fact = w.pool[st + i64(f.root[cond])].fact
+    if fact == NONE: return
+    u32 i = fact / 2
+    u8 sub = f.sub[i]
+    if (fact & 1) == u32(1 if truth else 0): sub = negated(sub)
+    u32 x = f.a[i]
+    u32 y = f.b[i]
+    if sub == ir.B_GT || sub == ir.B_GE:
+        x = f.b[i]
+        y = f.a[i]
+        sub = ir.B_LT if sub == ir.B_GT else ir.B_LE
+    Iv a = now(s, f, w, st, x)
+    Iv b = now(s, f, w, st, y)
+    // Unsigned order says nothing through a value that may be negative as written.
+    if (unsigned_wide(s, f, x) || unsigned_wide(s, f, y)) && (a.lo < 0 || b.lo < 0): return
+    if sub == ir.B_LT || sub == ir.B_LE:
+        i64 gap = 1 if sub == ir.B_LT else 0
+        if b.hi < BIG: meet_slot(s, f, w, st, x, -BIG, b.hi - gap)
+        if a.lo > -BIG: meet_slot(s, f, w, st, y, a.lo + gap, BIG)
+    else if sub == ir.B_EQ:
+        meet_slot(s, f, w, st, x, b.lo, b.hi)
+        meet_slot(s, f, w, st, y, a.lo, a.hi)
+    else:
+        if b.lo == b.hi && a.lo == b.lo: meet_slot(s, f, w, st, x, a.lo + 1, BIG)
+        if b.lo == b.hi && a.hi == b.lo: meet_slot(s, f, w, st, x, -BIG, a.hi - 1)
+
+// --- counted loops --------------------------------------------------------------------------
+
+// Whether a `continue` in `lo..<hi`, `depth` bodies inside a loop, is that loop's.
+private bool resumes(^ir.Fn f, u32 lo, u32 hi, u32 depth):
+    u32 i = lo
+    for i < hi:
+        u32 end = i + 1 + ir.span(f, i)
+        if f.op[i] == ir.O_CONTINUE && f.a[i] == depth: return true
+        if end > i + 1 && resumes(f, i + 1, end, depth + 1): return true
+        i = end
+    return false
+
+private i64 defs_of(^ir.Fn f, u32 lo, u32 hi, u32 sl):
+    i64 n = 0
+    for i in lo..<hi:
+        u32 d = f.dst[i]
+        if d != NONE && !ir.is_const(d) && f.root[d] == sl: n += 1
+    return n
+
+// `n` steps by a constant at op `i`: `n = n + c`, or `t = n + c; n = t`.
+private bool steps(^Shader s, ^ir.Fn f, u32 lo, u32 i, u32 n, ^i64 by):
+    u32 at = i
+    if f.op[i] == ir.O_SET:
+        u32 t = int_slot(s, f, f.a[i])
+        if t == NONE || i == lo || int_slot(s, f, f.dst[i - 1]) != t: return false
+        at = i - 1
+    if f.op[at] != ir.O_BIN || f.sub[at] != ir.B_ADD && f.sub[at] != ir.B_SUB: return false
+    if int_slot(s, f, f.a[at]) != n || f.b[at] == NONE || !ir.is_const(f.b[at]): return false
+    Iv c = constant(s, f.b[at])
+    if empty(c) || c.lo < -0x80000000 || c.hi > 0x7FFFFFFF: return false
+    by^ = c.lo if f.sub[at] == ir.B_ADD else -c.lo
+    return true
+
+// `for i in a..<b` runs at most `b - a` times, bounding what it only steps outside inner loops.
+private void trips(^Shader s, ^ir.Fn f, ^States w, i64 entry, u32 l, ^ref []u32 slots, ^ref []Iv bounds):
+    u32 end = l + 1 + ir.span(f, l)
+    u32 t = l + 1
+    if t + 2 >= end || f.op[t] != ir.O_BIN || f.sub[t] != ir.B_GE: return
+    if f.op[t + 1] != ir.O_IF || f.a[t + 1] != f.dst[t] || f.op[t + 2] != ir.O_BREAK || f.a[t + 2] != 1: return
+    u32 c = int_slot(s, f, f.a[t])
+    if c == NONE || defs_of(f, t, end, c) != 1 || resumes(f, t, end, 0): return
+    u32 b = int_slot(s, f, f.b[t])
+    if b != NONE && defs_of(f, t, end, b) != 0: return
+    // The counter's step stands directly in the loop, so every round takes it.
+    bool stepped = false
+    u32 k = t
+    for k < end:
+        if f.op[k] == ir.O_BIN && f.sub[k] == ir.B_ADD && int_slot(s, f, f.dst[k]) == c && int_slot(s, f, f.a[k]) == c && is_one(s, f.b[k]): stepped = true
+        k += 1 + ir.span(f, k)
+    Iv from = now(s, f, w, entry, f.a[t])
+    Iv to = now(s, f, w, entry, f.b[t])
+    if !stepped || unbounded(from) || unbounded(to): return
+    i64 rounds = to.hi - from.lo if to.hi > from.lo else 0
+    if rounds > 0x100000000: return
+    // Ops inside an inner loop run more than once a round.
+    u32 inner = t
+    ref []bool again
+    for i in t..<end:
+        if f.op[i] == ir.O_LOOP && i + 1 + ir.span(f, i) > inner: inner = i + 1 + ir.span(f, i)
+        again = #append(again, i < inner)
+    for n in 0..<u32(w.n):
+        if int_slot_type(s, f.slot_ty[n]) == false || (f.slot_flags[n] & ir.S_ADDR_TAKEN) != 0: continue
+        i64 up = 0
+        i64 down = 0
+        i64 count_ = 0
+        bool plain = true
+        for i in t..<end:
+            u32 d = f.dst[i]
+            if d == NONE || ir.is_const(d) || f.root[d] != n: continue
+            i64 by = 0
+            if !whole(f, d) || again[i - t] || !steps(s, f, t, i, n, &by):
+                plain = false
+                break
+            count_ += 1
+            if by > 0: up += by
+            else: down += by
+        if !plain || count_ == 0 || up > 0x10000 || down < -0x10000: continue
+        Cell e = w.pool[entry + i64(n)]
+        if e.lo <= -BIG || e.hi >= BIG: continue
+        Iv all = clamped(e.lo + rounds * down, e.hi + rounds * up)
+        // A 32-bit counter that can pass its type wraps, and is then bounded by the type alone.
+        Iv type_ = range_of(s, f.slot_ty[n])
+        if !empty(type_) && !within(all, type_.lo, type_.hi): continue
+        slots^ = #append(slots^, n)
+        bounds^ = #append(bounds^, all)
+    #delete(again)
+
+private bool int_slot_type(^Shader s, u32 ty):
+    return wide_type(s, ty) || !empty(range_of(s, ty))
+
+private void clamp_counted(^States w, i64 st, []u32 slots, []Iv bounds):
+    if !live(w, st): return
+    for i in 0..<#len(slots):
+        Cell c = w.pool[st + i64(slots[i])]
+        i64 lo = c.lo if c.lo > bounds[i].lo else bounds[i].lo
+        i64 hi = c.hi if c.hi < bounds[i].hi else bounds[i].hi
+        w.pool[st + i64(slots[i])] = Cell(lo, hi, c.same, c.fact)
+
+// --- the walk -------------------------------------------------------------------------------
+
+private void widen(^States w, i64 next, i64 head):
+    if !live(w, next) || !live(w, head): return
+    for i in 0..<w.n:
+        Cell a = w.pool[head + i]
+        Cell b = w.pool[next + i]
+        i64 lo = b.lo
+        i64 hi = b.hi
+        if lo < a.lo:
+            lo = -BIG
+            for m in w.marks:
+                if m <= b.lo && m > lo: lo = m
+        if hi > a.hi:
+            hi = BIG
+            for m in w.marks:
+                if m >= b.hi && m < hi: hi = m
+        w.pool[next + i] = Cell(lo, hi, b.same, b.fact)
+
+private void enter(^States w, i64 brk, i64 cont):
+    w.brk = #append(w.brk, brk)
+    w.cont = #append(w.cont, cont)
+
+private void exit_body(^States w):
+    #truncate(w.brk, #len(w.brk) - 1)
+    #truncate(w.cont, #len(w.cont) - 1)
+
+// One round of loop `l` from `head`; `brk` gathers what leaves, the answer what comes round.
+private i64 round_of(^Shader s, ^ir.Fn f, ^States w, i64 head, u32 l, i64 brk):
+    i64 body = copy(w, head)
+    i64 cont = dead(w)
+    enter(w, brk, cont)
+    sweep(s, f, w, body, l + 1, l + 1 + ir.span(f, l))
+    exit_body(w)
+    join(w, cont, body)
+    return cont
+
+private void loop_(^Shader s, ^ir.Fn f, ^States w, i64 st, u32 l):
+    i64 entry = copy(w, st)
+    ref []u32 slots
+    ref []Iv bounds
+    trips(s, f, w, entry, l, &slots, &bounds)
+    i64 head = copy(w, st)
+    i64 brk = dead(w)
+    bool record = w.record
+    w.record = false
+    i64 rounds = 0
+    i64 narrowing = 0
+    for narrowing < 3:
+        i64 mark = #len(w.pool)
+        i64 back = round_of(s, f, w, head, l, brk)
+        i64 next = copy(w, entry)
+        join(w, next, back)
+        clamp_counted(w, next, slots[:], bounds[:])
+        rounds += 1
+        // Widened to a fixed point, then tightened by going round again.
+        bool stable = false
+        if narrowing == 0:
+            if rounds > 3:
+                join(w, next, head)
+                widen(w, next, head)
+                clamp_counted(w, next, slots[:], bounds[:])
+            stable = alike(w, next, head)
+        if narrowing > 0 || stable: narrowing += 1
+        put_state(w, head, next)
+        #truncate(w.pool, mark)
+    w.record = record
+    kill(w, brk)
+    _ = round_of(s, f, w, head, l, brk)
+    put_state(w, st, brk)
+    #truncate(w.pool, entry)
+    #delete(slots)
+    #delete(bounds)
+
+private void sweep(^Shader s, ^ir.Fn f, ^States w, i64 st, u32 lo, u32 hi):
+    u32 i = lo
+    for i < hi && live(w, st):
+        u8 o = f.op[i]
+        u32 end = i + 1 + ir.span(f, i)
+        if o == ir.O_BREAK || o == ir.O_CONTINUE:
+            i64 t = #len(w.brk) - 1 - i64(f.a[i])
+            if t >= 0:
+                i64 to = w.brk[t] if o == ir.O_BREAK else w.cont[t]
+                if to >= 0: join(w, to, st)
+            kill(w, st)
+        else if o == ir.O_RETURN || o == ir.O_RETURN_FAIL || o == ir.O_QUIT: kill(w, st)
+        else if o == ir.O_LOOP: loop_(s, f, w, st, i)
+        else if o == ir.O_BLOCK || o == ir.O_IF:
+            i64 mark = #len(w.pool)
+            i64 out = dead(w)
+            i64 one = copy(w, st)
+            enter(w, out, -1)
+            if o == ir.O_BLOCK: sweep(s, f, w, one, i + 1, end)
+            else:
+                i64 other = copy(w, st)
+                refine(s, f, w, one, f.a[i], true)
+                sweep(s, f, w, one, i + 1, i + 1 + f.b[i])
+                refine(s, f, w, other, f.a[i], false)
+                sweep(s, f, w, other, i + 1 + f.b[i], end)
+                join(w, out, other)
+            exit_body(w)
+            join(w, out, one)
+            put_state(w, st, out)
+            #truncate(w.pool, mark)
+        else: transfer(s, f, w, st, i)
+        i = end
+
+private void stop_at(^States w, i64 v):
+    for m in w.marks:
+        if m == v: return
+    w.marks = #append(w.marks, v)
+
+// Every value each integer slot may hold, into `out`.
+private void intervals(^Shader s, ^ir.Fn f, ^ref []Iv out):
+    States w
+    w.n = #len(f.slot_ty)
+    for v in [i64(0), -1, -0x80000000, LEN_MAX, 0x7FFFFFFF, 0xFFFFFFFF]:
+        stop_at(&w, v)
+    for i in 0..<ir.count(f):
+        [3]u32 abc = [f.a[i], f.b[i], f.c[i]]
+        for k in 0..<3:
+            if ir.field_kind(f.op[i], k) != 'p' || abc[k] == NONE || !ir.is_const(abc[k]): continue
+            Iv c = constant(s, abc[k])
+            if unbounded(c): continue
+            for d in [i64(-1), 0, 1]:
+                stop_at(&w, c.lo + d)
+    i64 st = dead(&w)
+    w.pool[st + w.n] = Cell(1, 1, NONE, NONE)
+    for sl in 0..<u32(w.n):
+        Iv v = Iv(0, 0)
+        w.hull = #append(w.hull, Iv(1, 0))
+        if sl < f.params:
+            Iv r = range_of(s, f.slot_ty[sl])
+            v = r if !empty(r) else Iv(-BIG, BIG)
+            w.hull[sl] = v
+        w.pool[st + i64(sl)] = Cell(v.lo, v.hi, NONE, NONE)
+    w.record = true
+    sweep(s, f, &w, st, 0, ir.count(f))
+    for v in w.hull:
+        out^ = #append(out^, v)
+    #delete(w.pool)
+    #delete(w.brk)
+    #delete(w.cont)
+    #delete(w.marks)
+    #delete(w.hull)
+
+// `x` is computed with `sl`, so they share a type.
+private void meets(^Shader s, ^ir.Fn f, ^Wide w, u32 sl, u32 x, u32 i):
+    if x == NONE: return
+    u32 other = wide_slot(s, f, x)
+    u32 a = root_of(w, sl)
+    if other != NONE:
+        u32 b = root_of(w, other)
+        if a == b: return
+        w.up[b] = a
+        w.all[a] = hull(w.all[a], w.all[b])
+        if w.bad[a] == NONE: w.bad[a] = w.bad[b]
+    else:
+        Iv v = seen(s, f, w, x)
+        w.all[a] = hull(w.all[a], as_unsigned(v) if shape(s, f.slot_ty[sl]).prim == types.P_U64 else v)
+
+private bool is_one(^Shader s, u32 x):
+    if x == NONE || !ir.is_const(x): return false
+    u32 k = x & ~ir.OPD_CONST
+    return s.w.k.kind[k] == types.C_INT && s.w.k.w0[k] == 1
+
+// Whether the low 32 bits of the result follow from the low 32 bits of the operands.
+private bool keeps_low(u8 sub):
+    return sub == ir.B_ADD || sub == ir.B_SUB || sub == ir.B_MUL || sub == ir.B_AND || sub == ir.B_OR || sub == ir.B_XOR
+
+// Whether op `i` reading wide slot `sl` takes its low 32 bits, or passes them to such reads.
+private bool low_read(^Shader s, ^ir.Fn f, u32 i):
+    u8 o = f.op[i]
+    u32 d = f.dst[i]
+    if o == ir.O_SCOPE_END: return true
+    bool wide_out = wide_slot(s, f, d) != NONE
+    if o == ir.O_SET: return wide_out
+    if o == ir.O_BIN: return wide_out && keeps_low(f.sub[i])
+    if o == ir.O_UN: return wide_out && f.sub[i] != ir.U_NOT
+    if o != ir.O_CONV || d == NONE: return false
+    Shape h = shape(s, f.place_ty[d])
+    return h.kind == K_SCALAR && (h.prim == types.P_I32 || h.prim == types.P_U32)
+
+// A 64-bit slot takes a 32-bit type where that changes no result: all its values fit, or only
+// its low 32 bits are ever read. What is left stays 64-bit and is emulated.
+private void narrow(^Shader s, u32 fi):
+    ^ir.Fn f = &s.code[fi]
+    for p in 0..<f.params:
+        if wide_type(s, f.slot_ty[p]): refuse(s, f.file, f.item, "a parameter is a 64-bit `int` here, and a shader has 32 bits: declare it `i32` or `u32`")
+    u32 ret = s.w.t.a[f.ty] if f.ty != NONE else NONE
+    if wide_type(s, ret): refuse(s, f.file, f.item, "the result is a 64-bit `int`, and a shader has 32 bits: return `i32` or `u32`")
+    bool any = false
+    for sl in f.params..<u32(#len(f.slot_ty)):
+        if wide_type(s, f.slot_ty[sl]): any = true
+    if !any || s.failed: return
+    Wide w
+    for sl in 0..<u32(#len(f.slot_ty)):
+        w.up = #append(w.up, sl)
+        w.all = #append(w.all, Iv(1, 0))
+        w.bad = #append(w.bad, NONE)
+        w.high = #append(w.high, false)
+    intervals(s, f, &w.iv)
+    for sl in 0..<u32(#len(f.slot_ty)):
+        w.all[sl] = w.iv[sl]
+    for i in 0..<ir.count(f):
+        u8 o = f.op[i]
+        u32 d = f.dst[i]
+        u32 into = wide_slot(s, f, d)
+        bool compare = o == ir.O_BIN && compares(f.sub[i])
+        if into != NONE:
+            if !within(w.iv[into], -0x80000000, 0xFFFFFFFF): spoil(&w, into, i)
+            if o == ir.O_SET: meets(s, f, &w, into, f.a[i], i)
+            else if o == ir.O_BIN:
+                meets(s, f, &w, into, f.a[i], i)
+                meets(s, f, &w, into, f.b[i], i)
+            else if o == ir.O_UN: meets(s, f, &w, into, f.a[i], i)
+            // A float's integer part is not its low 32 bits.
+            else if o == ir.O_CONV && f.sub[i] != ir.CV_WIDEN && f.sub[i] != ir.CV_WRAP: w.high[root_of(&w, into)] = true
+            // No slot reads a quotient or shift of constants, nor is one made from their low bits.
+            if o == ir.O_BIN && !keeps_low(f.sub[i]) || o == ir.O_INTRINSIC && f.sub[i] != check.B_LEN && (f.sub[i] < check.B_POPCOUNT || f.sub[i] > check.B_CTZ): w.high[root_of(&w, into)] = true
+        [3]u32 abc = [f.a[i], f.b[i], f.c[i]]
+        for k in 0..<3:
+            if ir.field_kind(o, k) != 'p': continue
+            u32 sl = wide_slot(s, f, abc[k])
+            if sl == NONE: continue
+            if !low_read(s, f, i): w.high[root_of(&w, sl)] = true
+            if compare: meets(s, f, &w, sl, abc[1 - k] if k < 2 else NONE, i)
+        for x in ir.args(f, i):
+            u32 sl = wide_slot(s, f, x)
+            if sl != NONE && o != ir.O_SCOPE_END: w.high[root_of(&w, sl)] = true
+    // An index written in a place is read whole, checked or not.
+    for q in 0..<u32(#len(f.root)):
+        for j in f.plo[q]..<f.phi[q]:
+            if f.step[j] != ir.ST_INDEX: continue
+            u32 sl = wide_slot(s, f, f.step_val[j])
+            if sl != NONE: w.high[root_of(&w, sl)] = true
+    // Classes merged after a mark was made hand it to their root.
+    for sl in 0..<u32(#len(f.slot_ty)):
+        if w.high[sl]: w.high[root_of(&w, sl)] = true
+    ref []u32 to
+    for sl in 0..<u32(#len(f.slot_ty)):
+        u32 ty = NONE
+        if sl >= f.params && wide_type(s, f.slot_ty[sl]):
+            u32 r = root_of(&w, sl)
+            if within(w.all[r], -0x80000000, 0x7FFFFFFF): ty = u32(types.P_I32)
+            else if within(w.all[r], 0, 0xFFFFFFFF): ty = u32(types.P_U32)
+            else if !w.high[r]: ty = u32(types.P_U32)
+        to = #append(to, ty)
+    for sl in f.params..<u32(#len(f.slot_ty)):
+        if to[sl] == NONE: continue
+        f.slot_ty[sl] = to[sl]
+        for q in 0..<u32(#len(f.root)):
+            if f.root[q] == sl && f.plo[q] == f.phi[q]: f.place_ty[q] = to[sl]
+    for i in 0..<ir.count(f):
+        u32 d = f.dst[i]
+        if d != NONE && !ir.is_const(d) && wide_type(s, f.ty_of[i]) && (f.root[d] & ir.ROOT_GLOBAL) == 0 && whole(f, d): f.ty_of[i] = f.place_ty[d]
+    #delete(to)
+    #delete(w.up)
+    #delete(w.iv)
+    #delete(w.all)
+    #delete(w.bad)
+    #delete(w.high)
